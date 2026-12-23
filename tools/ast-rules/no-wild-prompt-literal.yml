@@ -1,0 +1,13 @@
+id: no-wild-prompt-literal
+language: TypeScript
+severity: error
+message: "禁止在 src/prompts/** 之外硬编码野生系统提示词，请统一在 src/prompts/catalog/*.prompt.ts 登记并经 renderPrompt() 渲染。"
+files:
+  - "src/**/*.ts"
+ignores:
+  - "src/prompts/**"
+rule:
+  any:
+    - pattern: "{ role: 'system', content: $CONTENT }"
+    - pattern: '{ role: "system", content: $CONTENT }'
+    - pattern: "systemPrompt: $CONTENT"

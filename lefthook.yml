@@ -1,0 +1,33 @@
+# DSHExplore 项目治理守门人（Lefthook）
+# 自动优先使用全局 node，未配置全局 PATH 时自动回退到 DSH 内置 node.exe
+
+pre-commit:
+  parallel: true
+  jobs:
+    - name: 1-openspec-strict
+      run: |
+        NODE_BIN="$(command -v node 2>/dev/null || echo "D:/Program Files/DSH/resources/runtime/primary-runtime/dependencies/node/bin/node.exe")"
+        "$NODE_BIN" node_modules/@fission-ai/openspec/bin/openspec.js validate --all --strict --no-interactive
+
+    - name: 2-typecheck
+      run: |
+        NODE_BIN="$(command -v node 2>/dev/null || echo "D:/Program Files/DSH/resources/runtime/primary-runtime/dependencies/node/bin/node.exe")"
+        "$NODE_BIN" node_modules/typescript/bin/tsc -p tsconfig.json --noEmit --pretty false
+
+    - name: 3-typebox-prompt-governance
+      run: |
+        NODE_BIN="$(command -v node 2>/dev/null || echo "D:/Program Files/DSH/resources/runtime/primary-runtime/dependencies/node/bin/node.exe")"
+        "$NODE_BIN" tools/prompt-sync.mjs --check
+
+    - name: 4-ast-grep-structure
+      run: |
+        if [ -x "./node_modules/@ast-grep/cli/ast-grep.exe" ]; then
+          ./node_modules/@ast-grep/cli/ast-grep.exe scan
+        else
+          ./node_modules/.bin/ast-grep scan
+        fi
+
+    - name: 5-knip-deadcode
+      run: |
+        NODE_BIN="$(command -v node 2>/dev/null || echo "D:/Program Files/DSH/resources/runtime/primary-runtime/dependencies/node/bin/node.exe")"
+        "$NODE_BIN" node_modules/knip/bin/knip.js --production

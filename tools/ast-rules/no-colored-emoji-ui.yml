@@ -1,0 +1,12 @@
+id: no-colored-emoji-ui
+language: TypeScript
+severity: error
+message: "受控源码禁止混入系统彩色卡通 Emoji，请改用 1px 纯几何矢量 SVG 或等宽符号。"
+files:
+  - "src/**/*.ts"
+rule:
+  all:
+    - any:
+        - kind: string
+        - kind: template_string
+    - regex: "[⚡🔥🚀💡✨🎉🤖🧠📌🗑️]"

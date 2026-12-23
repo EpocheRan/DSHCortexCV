@@ -1,0 +1,13 @@
+id: no-raw-prompt-template
+language: TypeScript
+severity: error
+message: "禁止绕过 src/prompts/render.ts 手工替换 {{var}} 提示词占位符，请调用 renderPrompt(def, vars) 以确保 TypeBox 运行时校验。"
+files:
+  - "src/**/*.ts"
+ignores:
+  - "src/prompts/render.ts"
+  - "src/prompts/prompt.schema.ts"
+rule:
+  all:
+    - kind: call_expression
+    - regex: '\.replace\(.*(\{\{|\\\{\\\{)'
