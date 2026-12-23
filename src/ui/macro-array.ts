@@ -1,0 +1,823 @@
+import type { MacroTopologyMode } from '../contracts/bridge.schema.js';
+import type { SectorCluster } from '../contracts/graph.schema.js';
+import {
+  COLLAPSED_CLUSTER_H,
+  COLLAPSED_CLUSTER_W,
+  computeAutoFitCamera,
+  computeGlobalLayoutTargets,
+  type ClusterPositionTarget,
+} from '../core/layout.js';
+import type { CortexStore } from '../core/store.js';
+import { clusterHasBridge, getClusterBridgePartners } from '../core/wafer.js';
+import type { GlobalOpticSource } from './optical-field.js';
+import { bridgeIconHtml, bridgeIconSvgShapes, escapeHtml } from './svg-icons.js';
+
+export const MACRO_BEACON_LOD_THRESHOLD = 0.52;
+
+export function isMacroBeaconMode(k: number): boolean {
+  return k < MACRO_BEACON_LOD_THRESHOLD;
+}
+
+export interface MacroArrayCallbacks {
+  readonly onTeleportClose: (nodeId: string) => void;
+  readonly onToast: (msg: string) => void;
+  readonly onInteract: () => void;
+}
+
+export class MacroArrayView implements GlobalOpticSource {
+  private readonly overlayEl: HTMLElement;
+  private readonly store: CortexStore;
+  private readonly callbacks: MacroArrayCallbacks;
+
+  private topologyMode: MacroTopologyMode = 'matrix';
+  private filterMode: 'all' | 'bridge' = 'all';
+  private selectedNodeId: string;
+  private sweepStartTime = -1;
+  private morphActive = false;
+  private waveTimers: ReturnType<typeof setTimeout>[] = [];
+
+  private readonly centers = new Map<string, { cx: number; cy: number }>();
+  private targets = new Map<string, ClusterPositionTarget>();
+
+  private readonly vp = {
+    tx: 40,
+    ty: 40,
+    k: 0.72,
+    targetTx: 40,
+    targetTy: 40,
+    targetK: 0.72,
+    animating: false,
+  };
+
+  private dragging = false;
+  private dragLastX = 0;
+  private dragLastY = 0;
+  private readonly onWindowMouseUpBound: () => void;
+  private readonly onKeyDownBound: (ev: KeyboardEvent) => void;
+
+  constructor(overlayEl: HTMLElement, store: CortexStore, callbacks: MacroArrayCallbacks) {
+    this.overlayEl = overlayEl;
+    this.store = store;
+    this.callbacks = callbacks;
+    this.selectedNodeId = store.getActiveNode().id;
+
+    this.onWindowMouseUpBound = () => {
+      this.dragging = false;
+    };
+    this.onKeyDownBound = (ev) => {
+      if (ev.key === 'Escape' && this.isOpen()) {
+        this.close();
+      }
+    };
+
+    this.mountSkeleton();
+    this.recomputeLayout(true);
+    this.bindEvents();
+  }
+
+  isOpen(): boolean {
+    return this.overlayEl.classList.contains('open');
+  }
+
+  getCanvas(): HTMLCanvasElement | null {
+    return this.overlayEl.querySelector<HTMLCanvasElement>('.global-optic-canvas');
+  }
+
+  getViewport(): { tx: number; ty: number; k: number } {
+    return { tx: this.vp.tx, ty: this.vp.ty, k: this.vp.k };
+  }
+
+  getTopologyMode(): MacroTopologyMode {
+    return this.topologyMode;
+  }
+
+  getClusterCenter(clusterId: string): { cx: number; cy: number } {
+    const cur = this.centers.get(clusterId);
+    if (cur) return cur;
+    const t = this.targets.get(clusterId);
+    if (t) return { cx: t.tx, cy: t.ty };
+    return { cx: 200, cy: 200 };
+  }
+
+  getSweepStartTime(): number {
+    return this.sweepStartTime;
+  }
+
+  clearSweepIfExpired(nowMs: number): void {
+    if (this.sweepStartTime > 0 && nowMs - this.sweepStartTime > 2200) {
+      this.sweepStartTime = -1;
+      this.overlayEl.querySelector('[data-gl-act="sweep"]')?.classList.remove('sweeping');
+    }
+  }
+
+  open(expandAllImmediately = false): void {
+    this.callbacks.onInteract();
+    this.selectedNodeId = this.store.getActiveNode().id;
+    this.overlayEl.classList.add('open');
+    this.recomputeLayout(true);
+    requestAnimationFrame(() => {
+      if (expandAllImmediately) {
+        this.triggerWaveExpandAll();
+      } else {
+        this.autoFitCamera(false);
+        this.render();
+      }
+    });
+  }
+
+  close(): void {
+    this.clearWaveTimers();
+    this.overlayEl.classList.remove('open');
+  }
+
+  private clearWaveTimers(): void {
+    for (const t of this.waveTimers) clearTimeout(t);
+    this.waveTimers = [];
+  }
+
+  private mountSkeleton(): void {
+    this.overlayEl.innerHTML = `
+      <div class="global-glass">
+        <div class="gl-top">
+          <div class="gl-brand disp">
+            <span>▣</span>
+            <span>CORTEX.CV // MACRO ARRAY</span>
+          </div>
+          <div class="gl-mid">
+            <div class="gl-mid-btns mono">
+              <input class="gl-search-inp mono" type="text" placeholder="⌕ 检索扇区 / 节点…" />
+              <button type="button" class="gl-tool-btn act" data-gl-flt="all">全部</button>
+              <button type="button" class="gl-tool-btn" data-gl-flt="bridge">${bridgeIconHtml()}<span>跨区关联簇</span></button>
+              <span class="gl-divider"></span>
+              <button type="button" class="gl-tool-btn em-expand" data-gl-act="expand-all">[+] 展开全部</button>
+              <button type="button" class="gl-tool-btn" data-gl-act="collapse-all">[−] 全部封装</button>
+              <span class="gl-divider"></span>
+              <button type="button" class="gl-tool-btn act" data-gl-topo="matrix">芯片矩阵</button>
+              <button type="button" class="gl-tool-btn" data-gl-topo="constellation">引力星团</button>
+              <button type="button" class="gl-tool-btn em-sweep" data-gl-act="sweep">◈ 跨区脉冲巡检</button>
+              <button type="button" class="gl-tool-btn" data-gl-act="fit">适屏</button>
+            </div>
+          </div>
+          <div class="gl-top-right mono">
+            <span class="gl-top-stats"></span>
+            <button type="button" class="gl-close-btn mono" data-gl-act="close">[关闭 ESC]</button>
+          </div>
+        </div>
+
+        <div class="gl-stage">
+          <canvas class="optic-canvas global-optic-canvas"></canvas>
+          <svg class="global-graph-svg"></svg>
+          <div class="gl-cursor-probe mono">GLOBAL_XY [0000, 0000] · SCALE 72%</div>
+        </div>
+
+        <div class="gl-inspector-bar">
+          <div class="gl-insp-left">
+            <div class="mono gl-insp-code" style="font-size:8.5px; color:var(--ch-acid); font-weight:900;"></div>
+            <div class="gl-insp-card"></div>
+          </div>
+          <div class="gl-insp-right">
+            <div class="mono" style="display:flex; justify-content:space-between; font-size:8.5px; color:var(--cv-ink-muted); margin-bottom:5px;">
+              <span>SESSION_TRANSCRIPT_PREVIEW</span>
+              <span class="gl-turns-lbl" style="color:var(--ch-bio);"></span>
+            </div>
+            <div class="gl-insp-msg-scroll"></div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  private bindEvents(): void {
+    this.overlayEl.addEventListener('click', (ev) => {
+      const target = ev.target as Element | null;
+      if (!target) return;
+
+      const actEl = target.closest<HTMLElement>('[data-gl-act]');
+      if (actEl) {
+        const act = actEl.dataset.glAct;
+        if (act === 'close') this.close();
+        else if (act === 'expand-all') this.triggerWaveExpandAll();
+        else if (act === 'collapse-all') this.triggerWaveCollapseAll();
+        else if (act === 'sweep') this.triggerNeuralSweep();
+        else if (act === 'fit') this.autoFitCamera(true);
+        else if (act === 'teleport') {
+          this.close();
+          this.callbacks.onTeleportClose(this.selectedNodeId);
+        }
+        return;
+      }
+
+      const fltEl = target.closest<HTMLElement>('[data-gl-flt]');
+      if (fltEl) {
+        const mode = fltEl.dataset.glFlt;
+        if (mode === 'all' || mode === 'bridge') {
+          this.filterMode = mode;
+          this.overlayEl.querySelectorAll<HTMLElement>('[data-gl-flt]').forEach((b) => {
+            b.classList.toggle('act', b.dataset.glFlt === mode);
+          });
+          this.recomputeLayout(false);
+          this.autoFitCamera(true);
+          this.render();
+        }
+        return;
+      }
+
+      const topoEl = target.closest<HTMLElement>('[data-gl-topo]');
+      if (topoEl) {
+        const mode = topoEl.dataset.glTopo;
+        if (mode === 'matrix' || mode === 'constellation') {
+          this.setTopologyMode(mode);
+        }
+        return;
+      }
+
+      const foldBtn = target.closest<Element>('[data-gl-fold]');
+      if (foldBtn) {
+        const cid = foldBtn.getAttribute('data-gl-fold');
+        if (cid) this.toggleSectorFold(cid);
+        return;
+      }
+
+      const nodeEl = target.closest<Element>('[data-gl-node]');
+      if (nodeEl) {
+        const nid = nodeEl.getAttribute('data-gl-node');
+        if (nid) {
+          this.selectedNodeId = nid;
+          this.render();
+        }
+      }
+    });
+
+    this.overlayEl.addEventListener('dblclick', (ev) => {
+      const nodeEl = (ev.target as Element | null)?.closest<Element>('[data-gl-node]');
+      if (!nodeEl) return;
+      const nid = nodeEl.getAttribute('data-gl-node');
+      if (!nid) return;
+      this.close();
+      this.callbacks.onTeleportClose(nid);
+    });
+
+    this.overlayEl
+      .querySelector<HTMLInputElement>('.gl-search-inp')
+      ?.addEventListener('input', () => this.render());
+
+    const stageEl = this.overlayEl.querySelector<HTMLElement>('.gl-stage');
+    if (stageEl) {
+      stageEl.addEventListener(
+        'wheel',
+        (ev) => {
+          ev.preventDefault();
+          this.callbacks.onInteract();
+          this.vp.animating = false;
+          const rect = stageEl.getBoundingClientRect();
+          const mx = ev.clientX - rect.left;
+          const my = ev.clientY - rect.top;
+          const wx = (mx - this.vp.tx) / this.vp.k;
+          const wy = (my - this.vp.ty) / this.vp.k;
+          const newK = Math.max(0.24, Math.min(2.5, this.vp.k * (ev.deltaY < 0 ? 1.13 : 0.885)));
+          this.vp.tx = mx - wx * newK;
+          this.vp.ty = my - wy * newK;
+          this.vp.k = newK;
+          this.applyTransformOnly();
+        },
+        { passive: false },
+      );
+
+      stageEl.addEventListener('mousedown', (ev) => {
+        if ((ev.target as Element | null)?.closest('[data-interactive]')) return;
+        this.callbacks.onInteract();
+        this.vp.animating = false;
+        this.dragging = true;
+        this.dragLastX = ev.clientX;
+        this.dragLastY = ev.clientY;
+      });
+
+      stageEl.addEventListener('mousemove', (ev) => {
+        this.callbacks.onInteract();
+        const rect = stageEl.getBoundingClientRect();
+        if (this.dragging) {
+          this.vp.tx += ev.clientX - this.dragLastX;
+          this.vp.ty += ev.clientY - this.dragLastY;
+          this.dragLastX = ev.clientX;
+          this.dragLastY = ev.clientY;
+          this.applyTransformOnly();
+        }
+        const gx = Math.round((ev.clientX - rect.left - this.vp.tx) / this.vp.k);
+        const gy = Math.round((ev.clientY - rect.top - this.vp.ty) / this.vp.k);
+        const target = ev.target as Element | null;
+        const sectorG = target?.closest<Element>('.gl-sector-g[data-cid]');
+        this.applySectorHoverResonance(sectorG?.getAttribute('data-cid') ?? null);
+
+        const probeEl = this.overlayEl.querySelector('.gl-cursor-probe');
+        if (probeEl) {
+          const tip =
+            target?.closest('[data-probe]')?.getAttribute('data-probe') ??
+            'MACRO_ARRAY // 点「[+] 展开全部」波浪解封 · 悬停扇区点亮跨区共振';
+          const lodTag = isMacroBeaconMode(this.vp.k) ? ' [BEACON LOD]' : '';
+          probeEl.innerHTML = `GLOBAL_XY <span style="color:var(--ch-acid)">[${String(gx).padStart(4, '0')}, ${String(gy).padStart(4, '0')}]</span> · SCALE ${Math.round(this.vp.k * 100)}%${lodTag} // ${escapeHtml(tip)}`;
+        }
+      });
+
+      stageEl.addEventListener('mouseleave', () => {
+        this.applySectorHoverResonance(null);
+      });
+    }
+
+    window.addEventListener('mouseup', this.onWindowMouseUpBound);
+    document.addEventListener('keydown', this.onKeyDownBound);
+  }
+
+  private applySectorHoverResonance(cid: string | null): void {
+    const svg = this.overlayEl.querySelector<SVGSVGElement>('.global-graph-svg');
+    if (!svg) return;
+    if (!cid) {
+      svg.classList.remove('has-gl-hover');
+      svg.querySelectorAll('.gl-hl').forEach((el) => el.classList.remove('gl-hl'));
+      return;
+    }
+    const graph = this.store.getGraph();
+    const partners = getClusterBridgePartners(cid, graph.nodes, graph.edges);
+    partners.add(cid);
+    svg.classList.add('has-gl-hover');
+    svg.querySelectorAll<Element>('.gl-sector-g').forEach((g) => {
+      const gCid = g.getAttribute('data-cid') ?? '';
+      g.classList.toggle('gl-hl', partners.has(gCid));
+    });
+    svg.querySelectorAll<Element>('.gl-cross-g').forEach((cg) => {
+      const ca = cg.getAttribute('data-ca') ?? '';
+      const cb = cg.getAttribute('data-cb') ?? '';
+      cg.classList.toggle('gl-hl', ca === cid || cb === cid);
+    });
+  }
+
+  setTopologyMode(mode: MacroTopologyMode): void {
+    this.topologyMode = mode;
+    this.overlayEl.querySelectorAll<HTMLElement>('[data-gl-topo]').forEach((b) => {
+      b.classList.toggle('act', b.dataset.glTopo === mode);
+    });
+    this.recomputeLayout(false);
+    this.autoFitCamera(true);
+    this.callbacks.onToast(
+      mode === 'constellation'
+        ? 'CONSTELLATION_MORPH // 引力星团拓扑：跨区核心枢纽向内聚拢，独立课题双环排布'
+        : 'DIE_MATRIX_MORPH // 芯片阵列拓扑：6 列弹性行列防重叠对齐',
+    );
+  }
+
+  triggerWaveExpandAll(): void {
+    this.clearWaveTimers();
+    const clusters = this.store.getClusters();
+    const alreadyOpen = new Set(clusters.filter((c) => !c.collapsed).map((c) => c.id));
+    for (const c of clusters) this.store.setClusterCollapsed(c.id, false);
+    this.recomputeLayout(false);
+    this.autoFitCamera(true);
+
+    for (const c of clusters) {
+      if (!alreadyOpen.has(c.id)) this.store.setClusterCollapsed(c.id, true);
+    }
+    clusters.forEach((cl, i) => {
+      const delay = ((i % 6) + Math.floor(i / 6)) * 28;
+      this.waveTimers.push(
+        setTimeout(() => {
+          this.store.setClusterCollapsed(cl.id, false);
+          this.recomputeLayout(false);
+          this.callbacks.onInteract();
+          this.render();
+        }, delay),
+      );
+    });
+
+    this.syncExpandButtons(true);
+    this.callbacks.onToast(
+      `FULL_ARRAY_UNSEALED // 波浪级联解封全部 ${clusters.length} 个扇区 (${this.store.getGraph().nodes.length} 节点在线)`,
+    );
+  }
+
+  triggerWaveCollapseAll(): void {
+    this.clearWaveTimers();
+    const clusters = this.store.getClusters();
+    clusters.forEach((cl, i) => {
+      const delay = Math.max(0, (5 - (i % 6) + (5 - Math.floor(i / 6))) * 18);
+      this.waveTimers.push(
+        setTimeout(() => {
+          this.store.setClusterCollapsed(cl.id, true);
+          this.recomputeLayout(false);
+          if (i === 0) this.autoFitCamera(true);
+          this.callbacks.onInteract();
+          this.render();
+        }, delay),
+      );
+    });
+    this.syncExpandButtons(false);
+    this.callbacks.onToast(`ALL_SEALED // 已将全部 ${clusters.length} 个扇区封装回记忆卡匣`);
+  }
+
+  triggerNeuralSweep(): void {
+    this.sweepStartTime = performance.now();
+    this.callbacks.onInteract();
+    this.overlayEl.querySelector('[data-gl-act="sweep"]')?.classList.add('sweeping');
+    const brCnt = this.store.getGraph().edges.filter((e) => e.cross).length;
+    this.callbacks.onToast(`NEURAL_SWEEP // 声呐扫描脉冲发射，正在巡检 ${brCnt} 条跨扇区通路…`);
+  }
+
+  private toggleSectorFold(cid: string): void {
+    this.callbacks.onInteract();
+    this.store.toggleClusterFold(cid);
+    const clusters = this.store.getClusters();
+    const allOpen = clusters.every((c) => !c.collapsed);
+    this.syncExpandButtons(allOpen);
+    this.recomputeLayout(false);
+    this.render();
+  }
+
+  private syncExpandButtons(allOpen: boolean): void {
+    this.overlayEl.querySelector('[data-gl-act="expand-all"]')?.classList.toggle('act', allOpen);
+    this.overlayEl.querySelector('[data-gl-act="collapse-all"]')?.classList.toggle('act', !allOpen);
+  }
+
+  recomputeLayout(snapImmediate: boolean): void {
+    const graph = this.store.getGraph();
+    const clusters = this.store.getClusters();
+    this.targets = computeGlobalLayoutTargets(clusters, graph.nodes, graph.edges, this.topologyMode);
+    for (const cl of clusters) {
+      const t = this.targets.get(cl.id);
+      if (!t) continue;
+      if (snapImmediate || !this.centers.has(cl.id)) {
+        this.centers.set(cl.id, { cx: t.tx, cy: t.ty });
+      }
+    }
+    if (!snapImmediate) {
+      this.morphActive = true;
+      this.callbacks.onInteract();
+    }
+  }
+
+  autoFitCamera(animate: boolean): void {
+    const stageEl = this.overlayEl.querySelector<HTMLElement>('.gl-stage');
+    if (!stageEl) return;
+    const rect = stageEl.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+
+    const visible = this.getVisibleClusters();
+    const fit = computeAutoFitCamera(visible, this.targets, rect.width, rect.height);
+    if (animate) {
+      this.vp.targetK = fit.k;
+      this.vp.targetTx = fit.tx;
+      this.vp.targetTy = fit.ty;
+      this.vp.animating = true;
+      this.morphActive = true;
+      this.callbacks.onInteract();
+    } else {
+      this.vp.k = fit.k;
+      this.vp.tx = fit.tx;
+      this.vp.ty = fit.ty;
+      this.vp.animating = false;
+      this.applyTransformOnly();
+    }
+  }
+
+  stepMorphIfNeeded(): boolean {
+    if (!this.morphActive) return false;
+    let moving = false;
+    for (const cl of this.store.getClusters()) {
+      const target = this.targets.get(cl.id);
+      const cur = this.centers.get(cl.id);
+      if (!target || !cur) continue;
+      const dx = target.tx - cur.cx;
+      const dy = target.ty - cur.cy;
+      if (Math.abs(dx) > 0.4 || Math.abs(dy) > 0.4) {
+        cur.cx += dx * 0.22;
+        cur.cy += dy * 0.22;
+        moving = true;
+      } else {
+        cur.cx = target.tx;
+        cur.cy = target.ty;
+      }
+    }
+
+    if (this.vp.animating) {
+      const dk = this.vp.targetK - this.vp.k;
+      const dtx = this.vp.targetTx - this.vp.tx;
+      const dty = this.vp.targetTy - this.vp.ty;
+      if (Math.abs(dk) > 0.002 || Math.abs(dtx) > 0.5 || Math.abs(dty) > 0.5) {
+        this.vp.k += dk * 0.2;
+        this.vp.tx += dtx * 0.2;
+        this.vp.ty += dty * 0.2;
+        moving = true;
+      } else {
+        this.vp.k = this.vp.targetK;
+        this.vp.tx = this.vp.targetTx;
+        this.vp.ty = this.vp.targetTy;
+        this.vp.animating = false;
+      }
+    }
+
+    this.render();
+    if (!moving) this.morphActive = false;
+    return moving;
+  }
+
+  private getVisibleClusters(): SectorCluster[] {
+    const graph = this.store.getGraph();
+    const activeCl = this.store.getActiveNode().cluster;
+    return this.store.getClusters().filter((cl) => {
+      if (this.filterMode === 'bridge') {
+        return cl.id === activeCl || clusterHasBridge(cl.id, graph.nodes, graph.edges);
+      }
+      return true;
+    });
+  }
+
+  private applyTransformOnly(): void {
+    const vpG = this.overlayEl.querySelector<SVGGElement>('.global-viewport-g');
+    if (vpG) {
+      vpG.setAttribute(
+        'transform',
+        `translate(${this.vp.tx.toFixed(1)}, ${this.vp.ty.toFixed(1)}) scale(${this.vp.k.toFixed(3)})`,
+      );
+    }
+    const prevBeacon = this.overlayEl.dataset.beaconLod === '1';
+    const nextBeacon = isMacroBeaconMode(this.vp.k);
+    if (prevBeacon !== nextBeacon) {
+      this.render();
+    }
+  }
+
+  private getGlobalEndpoint(nodeId: string): { x: number; y: number } {
+    const node = this.store.getNode(nodeId);
+    if (!node) return { x: 0, y: 0 };
+    const cl = this.store.getCluster(node.cluster);
+    const pos = this.getClusterCenter(node.cluster);
+    if (!cl || cl.collapsed) return { x: pos.cx, y: pos.cy };
+    return { x: pos.cx + node.relGX, y: pos.cy + node.relGY };
+  }
+
+  render(): void {
+    const stageEl = this.overlayEl.querySelector<HTMLElement>('.gl-stage');
+    const svg = this.overlayEl.querySelector<SVGSVGElement>('.global-graph-svg');
+    if (!stageEl || !svg) return;
+
+    const rect = stageEl.getBoundingClientRect();
+    if (rect.width && rect.height) {
+      svg.setAttribute('viewBox', `0 0 ${rect.width} ${rect.height}`);
+    }
+
+    const beaconMode = isMacroBeaconMode(this.vp.k);
+    this.overlayEl.dataset.beaconLod = beaconMode ? '1' : '0';
+
+    const q = (this.overlayEl.querySelector<HTMLInputElement>('.gl-search-inp')?.value ?? '')
+      .trim()
+      .toLowerCase();
+
+    const graph = this.store.getGraph();
+    const activeNode = this.store.getActiveNode();
+    const allClusters = this.store.getClusters();
+    const unsealedCount = allClusters.filter((c) => !c.collapsed).length;
+    const crossEdges = graph.edges.filter((e) => e.cross);
+
+    const fltAllBtn = this.overlayEl.querySelector('[data-gl-flt="all"]');
+    if (fltAllBtn) fltAllBtn.textContent = `全部 (${allClusters.length})`;
+    const statsEl = this.overlayEl.querySelector('.gl-top-stats');
+    if (statsEl) {
+      statsEl.textContent = `${allClusters.length} SECTORS (${unsealedCount} OPEN) · ${graph.nodes.length} NODES · ${crossEdges.length} BRIDGES`;
+    }
+
+    const visibleClusters = this.getVisibleClusters();
+    const visSet = new Set(visibleClusters.map((c) => c.id));
+
+    const parts: string[] = [
+      `<defs>
+        <pattern id="gAcidScan" width="6" height="2" patternUnits="userSpaceOnUse"><rect width="6" height="2" fill="#c8ff00"/><rect width="6" height="0.7" y="1.3" fill="#9ecc00"/></pattern>
+        <pattern id="gBoneScan" width="6" height="2" patternUnits="userSpaceOnUse"><rect width="6" height="2" fill="#e8ece6"/><rect width="6" height="0.7" y="1.3" fill="#cfd6cd"/></pattern>
+      </defs>
+      <g class="global-viewport-g" transform="translate(${this.vp.tx.toFixed(1)}, ${this.vp.ty.toFixed(1)}) scale(${this.vp.k.toFixed(3)})">`,
+    ];
+
+    // 1. Cross-sector amber telemetry buses
+    for (const e of crossEdges) {
+      const aNode = this.store.getNode(e.from);
+      const bNode = this.store.getNode(e.to);
+      if (!aNode || !bNode) continue;
+      if (!visSet.has(aNode.cluster) || !visSet.has(bNode.cluster)) continue;
+      const pA = this.getGlobalEndpoint(e.from);
+      const pB = this.getGlobalEndpoint(e.to);
+      const mx = (pA.x + pB.x) * 0.5;
+      const my = (pA.y + pB.y) * 0.5;
+      const k1x = pA.x + (pB.x - pA.x) * 0.25;
+      const k2x = pA.x + (pB.x - pA.x) * 0.75;
+      const tagW = Math.max(82, e.label.length * 11 + 26);
+
+      parts.push(`
+        <g class="gl-cross-g" data-ca="${escapeHtml(aNode.cluster)}" data-cb="${escapeHtml(bNode.cluster)}">
+          <path d="M ${pA.x.toFixed(1)} ${pA.y.toFixed(1)} L ${k1x.toFixed(1)} ${pA.y.toFixed(1)} L ${k2x.toFixed(1)} ${pB.y.toFixed(1)} L ${pB.x.toFixed(1)} ${pB.y.toFixed(1)}"
+                fill="none" stroke="#ff881a" stroke-width="${beaconMode ? 2.6 : 1.6}" stroke-dasharray="12 3" opacity="0.88"/>
+          <rect x="${(k1x - 2).toFixed(1)}" y="${(pA.y - 2).toFixed(1)}" width="4" height="4" fill="#ff881a"/>
+          <rect x="${(k2x - 2).toFixed(1)}" y="${(pB.y - 2).toFixed(1)}" width="4" height="4" fill="#ff881a"/>
+          ${
+            beaconMode
+              ? ''
+              : `<rect x="${(mx - tagW * 0.5).toFixed(1)}" y="${(my - 10).toFixed(1)}" width="${tagW}" height="20" fill="#080d12" stroke="#ff881a" stroke-width="1.2"/>
+                 <rect x="${(mx - tagW * 0.5).toFixed(1)}" y="${(my - 10).toFixed(1)}" width="3" height="20" fill="#ff881a"/>
+                 ${bridgeIconSvgShapes(mx - tagW * 0.5 + 8, my, '#ff881a')}
+                 <text x="${(mx + 6).toFixed(1)}" y="${(my + 3.2).toFixed(1)}" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="8.4" font-weight="900" fill="#ff881a">${escapeHtml(e.label)}</text>`
+          }
+        </g>
+      `);
+    }
+
+    // 2. Sectors (collapsed cassette OR expanded circuit board)
+    for (const cl of visibleClusters) {
+      const pos = this.getClusterCenter(cl.id);
+      const cNodes = this.store.getClusterNodes(cl.id);
+      const isCurCluster = cl.id === activeNode.cluster;
+      const brCnt = getClusterBridgePartners(cl.id, graph.nodes, graph.edges).size;
+      const matchesQuery =
+        !q ||
+        cl.code.toLowerCase().includes(q) ||
+        cl.shortName.toLowerCase().includes(q) ||
+        cNodes.some((n) => n.id.toLowerCase().includes(q));
+      const dimOp = matchesQuery ? 1 : 0.18;
+
+      if (cl.collapsed) {
+        const w = COLLAPSED_CLUSTER_W;
+        const h = COLLAPSED_CLUSTER_H;
+        const x0 = pos.cx - w * 0.5;
+        const y0 = pos.cy - h * 0.5;
+        const borderCol = isCurCluster ? '#c8ff00' : brCnt > 0 ? '#ff881a' : '#2c4152';
+        const segW = Math.min(18, Math.floor((w - 22) / Math.max(1, cNodes.length)) - 2);
+
+        const pixelBar = cNodes
+          .map((n, idx) => {
+            const m = this.store.getNodeMetrics(n.id);
+            const col =
+              n.id === activeNode.id
+                ? '#c8ff00'
+                : n.isRoot
+                  ? '#e8ece6'
+                  : m.ephemeral
+                    ? '#ff334b'
+                    : '#2ce6a8';
+            return `<rect x="${(x0 + 11 + idx * (segW + 2)).toFixed(1)}" y="${(y0 + h - 13).toFixed(1)}" width="${Math.max(4, segW)}" height="5" fill="${col}"/>`;
+          })
+          .join('');
+
+        parts.push(`
+          <g class="gl-sector-g" data-cid="${escapeHtml(cl.id)}" opacity="${dimOp}">
+            <g data-interactive="1" data-gl-fold="${escapeHtml(cl.id)}" data-probe="CASSETTE [${escapeHtml(cl.code)} ${escapeHtml(cl.shortName)}] · 点击解封展开内部 ${cNodes.length} 个节点" style="cursor:pointer;">
+              <rect x="${x0.toFixed(1)}" y="${y0.toFixed(1)}" width="${w}" height="${h}" fill="#091017" stroke="${borderCol}" stroke-width="${isCurCluster ? 2 : 1.2}"/>
+              <rect x="${x0.toFixed(1)}" y="${y0.toFixed(1)}" width="4" height="${h}" fill="${borderCol}"/>
+              <text x="${(x0 + 11).toFixed(1)}" y="${(y0 + 17).toFixed(1)}" font-family="JetBrains Mono, monospace" font-size="9" font-weight="900" fill="${isCurCluster ? '#c8ff00' : '#e8ece6'}">${escapeHtml(cl.code)} // ${escapeHtml(cl.enTag)}</text>
+              <text x="${(x0 + w - 9).toFixed(1)}" y="${(y0 + 17).toFixed(1)}" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="8.2" font-weight="900" fill="#2ce6a8">[+] ${cNodes.length}N</text>
+              <text x="${(x0 + 11).toFixed(1)}" y="${(y0 + 38).toFixed(1)}" font-family="Bahnschrift, PingFang SC, Microsoft YaHei" font-size="14" font-weight="900" fill="#e8ece6">${escapeHtml(cl.shortName)}</text>
+              ${
+                beaconMode
+                  ? ''
+                  : `<text x="${(x0 + 11).toFixed(1)}" y="${(y0 + 56).toFixed(1)}" font-family="JetBrains Mono, monospace" font-size="8.2" fill="#8297a8">ORIGIN: ${escapeHtml(cl.rootId)}</text>`
+              }
+              ${
+                brCnt > 0
+                  ? `<g transform="translate(${(x0 + w - 42).toFixed(1)}, ${(y0 + 44).toFixed(1)})">${bridgeIconSvgShapes(0, 4, '#ff881a')}<text x="14" y="7" font-family="JetBrains Mono, monospace" font-size="8.2" font-weight="900" fill="#ff881a">${brCnt}</text></g>`
+                  : ''
+              }
+              ${pixelBar}
+            </g>
+          </g>
+        `);
+        continue;
+      }
+
+      // Expanded sector envelope + internal 45° circuits + nodes
+      const w = cl.w;
+      const h = cl.h;
+      const x0 = pos.cx - w * 0.5;
+      const y0 = pos.cy - h * 0.5;
+      const borderCol = isCurCluster ? '#c8ff00' : brCnt > 0 ? '#ff881a' : '#2ce6a8';
+      const innerParts: string[] = [
+        `<g class="gl-sector-g" data-cid="${escapeHtml(cl.id)}" opacity="${dimOp}">`,
+        `<rect x="${x0.toFixed(1)}" y="${y0.toFixed(1)}" width="${w}" height="${h}" fill="rgba(7, 13, 19, 0.92)" stroke="${borderCol}" stroke-width="${isCurCluster ? 1.8 : 1.1}" stroke-dasharray="14 3"/>`,
+        `<rect x="${x0.toFixed(1)}" y="${(y0 - 22).toFixed(1)}" width="${w}" height="22" fill="#0d161f" stroke="${borderCol}" stroke-width="1"/>`,
+        `<text x="${(x0 + 8).toFixed(1)}" y="${(y0 - 7.5).toFixed(1)}" font-family="JetBrains Mono, monospace" font-size="9" font-weight="900" fill="${borderCol}">${escapeHtml(cl.code)} // ${escapeHtml(cl.shortName)} (${cNodes.length}N)</text>`,
+        `<g data-interactive="1" data-gl-fold="${escapeHtml(cl.id)}" data-probe="封装 ${escapeHtml(cl.code)} 为记忆卡匣" style="cursor:pointer;">
+           <rect x="${(x0 + w - 44).toFixed(1)}" y="${(y0 - 19).toFixed(1)}" width="38" height="16" fill="#060a0e" stroke="${borderCol}" stroke-width="0.9"/>
+           <text x="${(x0 + w - 25).toFixed(1)}" y="${(y0 - 8).toFixed(1)}" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="8" font-weight="900" fill="#e8ece6">[−]</text>
+         </g>`,
+      ];
+
+      const cNodeIds = new Set(cNodes.map((n) => n.id));
+      for (const e of graph.edges) {
+        if (e.cross || !cNodeIds.has(e.from) || !cNodeIds.has(e.to)) continue;
+        const a = this.store.getNode(e.from);
+        const b = this.store.getNode(e.to);
+        if (!a || !b) continue;
+        const ax = pos.cx + a.relGX;
+        const ay = pos.cy + a.relGY;
+        const bx = pos.cx + b.relGX;
+        const by = pos.cy + b.relGY;
+        const my = (ay + by) * 0.5;
+        innerParts.push(
+          `<path d="M ${ax.toFixed(1)} ${ay.toFixed(1)} L ${ax.toFixed(1)} ${my.toFixed(1)} L ${bx.toFixed(1)} ${my.toFixed(1)} L ${bx.toFixed(1)} ${by.toFixed(1)}" fill="none" stroke="#2ce6a8" stroke-width="1.2" opacity="0.68"/>`,
+        );
+      }
+
+      for (const n of cNodes) {
+        const ngx = pos.cx + n.relGX;
+        const ngy = pos.cy + n.relGY;
+        const isSel = n.id === this.selectedNodeId;
+        const isAct = n.id === activeNode.id;
+        const m = this.store.getNodeMetrics(n.id);
+        const nw = 132;
+        const nh = 42;
+        const nx0 = ngx - nw * 0.5;
+        const ny0 = ngy - nh * 0.5;
+        let fill = '#0b131b';
+        let stroke = '#2ce6a8';
+        let txt = '#e8ece6';
+        let sub = '#2ce6a8';
+        if (isAct) {
+          fill = 'url(#gAcidScan)';
+          stroke = '#c8ff00';
+          txt = '#050804';
+          sub = '#1c2400';
+        } else if (n.isRoot) {
+          fill = 'url(#gBoneScan)';
+          stroke = '#e8ece6';
+          txt = '#05080b';
+          sub = '#2b353d';
+        } else if (m.ephemeral) {
+          fill = '#18080c';
+          stroke = '#ff334b';
+          txt = '#ffd0d6';
+          sub = '#ff334b';
+        }
+
+        const shortName = n.id.length > 7 ? `${n.id.slice(0, 7)}…` : n.id;
+        innerParts.push(`
+          <g data-interactive="1" data-gl-node="${escapeHtml(n.id)}" data-probe="NODE [${escapeHtml(cl.code)} · ${escapeHtml(n.code)} ${escapeHtml(n.id)}] · 单击预览 · 双击迁入会话" style="cursor:pointer;">
+            ${isSel ? `<rect x="${(nx0 - 4).toFixed(1)}" y="${(ny0 - 4).toFixed(1)}" width="${nw + 8}" height="${nh + 8}" fill="none" stroke="#c8ff00" stroke-width="1.8"/>` : ''}
+            <rect x="${nx0.toFixed(1)}" y="${ny0.toFixed(1)}" width="${nw}" height="${nh}" fill="${fill}" stroke="${stroke}" stroke-width="0.65" stroke-dasharray="${m.ephemeral ? '5 3' : '16 2 6 2'}"/>
+            <path d="M ${nx0.toFixed(1)} ${(ny0 + 14).toFixed(1)} L ${nx0.toFixed(1)} ${ny0.toFixed(1)} L ${(nx0 + 22).toFixed(1)} ${ny0.toFixed(1)} M ${(nx0 + nw - 20).toFixed(1)} ${(ny0 + nh).toFixed(1)} L ${(nx0 + nw).toFixed(1)} ${(ny0 + nh).toFixed(1)} L ${(nx0 + nw).toFixed(1)} ${(ny0 + nh - 14).toFixed(1)}" fill="none" stroke="${stroke}" stroke-width="2.2"/>
+            ${
+              beaconMode
+                ? ''
+                : `<text x="${(nx0 + 8).toFixed(1)}" y="${(ny0 + 13).toFixed(1)}" font-family="JetBrains Mono, monospace" font-size="7.4" font-weight="900" fill="${sub}">${n.isRoot ? '◆ L0' : `L${m.depth}`} · ${m.ephemeral ? '0T' : `${n.userTurns}T`} · ~${m.tokenEstimate}t</text>`
+            }
+            <text x="${(nx0 + 8).toFixed(1)}" y="${(ny0 + 31.5).toFixed(1)}" font-family="Bahnschrift, PingFang SC, Microsoft YaHei" font-size="13" font-weight="900" fill="${txt}">${escapeHtml(shortName)}</text>
+          </g>
+        `);
+      }
+
+      innerParts.push('</g>');
+      parts.push(innerParts.join(''));
+    }
+
+    parts.push('</g>');
+    svg.innerHTML = parts.join('');
+    this.renderInspector();
+  }
+
+  private renderInspector(): void {
+    const node = this.store.getNode(this.selectedNodeId) ?? this.store.getActiveNode();
+    const cl = this.store.getCluster(node.cluster);
+    if (!cl) return;
+    const m = this.store.getNodeMetrics(node.id);
+    const tr = this.store.getTranscript(node.sessionId);
+
+    const codeEl = this.overlayEl.querySelector('.gl-insp-code');
+    if (codeEl) {
+      codeEl.textContent = `${cl.code} (${cl.idx}/${this.store.getClusters().length}) // ${node.code}`;
+    }
+    const cardEl = this.overlayEl.querySelector('.gl-insp-card');
+    if (cardEl) {
+      cardEl.innerHTML = `
+        <div class="disp" style="font-size:17px; font-weight:900; color:var(--ch-bone);">${escapeHtml(node.id)}</div>
+        <div class="mono" style="font-size:8.5px; color:${m.ephemeral ? 'var(--ch-decay)' : 'var(--ch-bio)'}; margin:2px 0 4px;">
+          ${escapeHtml(cl.code)} ${escapeHtml(cl.shortName)} · ${node.isRoot ? 'ORIGIN (L0)' : `L${m.depth}`} · 下级:${m.childrenCount} · 跨区:${m.crossCount}
+        </div>
+        <button type="button" class="gls-teleport-btn mono" data-gl-act="teleport">迁入此独立会话 ↗</button>
+      `;
+    }
+
+    const turnsEl = this.overlayEl.querySelector('.gl-turns-lbl');
+    if (turnsEl) turnsEl.textContent = `${tr.messages.length} MSGS · ~${m.tokenEstimate} TOK`;
+
+    const scrollEl = this.overlayEl.querySelector('.gl-insp-msg-scroll');
+    if (scrollEl) {
+      scrollEl.innerHTML = tr.messages
+        .map(
+          (msg) => `
+          <div style="margin-bottom:6px; padding-bottom:6px; border-bottom:1px dashed #1d2a36;">
+            <span class="mono" style="font-size:8px; color:${msg.role === 'user' ? 'var(--ch-acid)' : 'var(--ch-bio)'}; margin-right:6px;">${msg.role.toUpperCase()}</span>
+            <span>${escapeHtml(msg.text)}</span>
+          </div>
+        `,
+        )
+        .join('');
+    }
+  }
+
+  destroy(): void {
+    this.clearWaveTimers();
+    window.removeEventListener('mouseup', this.onWindowMouseUpBound);
+    document.removeEventListener('keydown', this.onKeyDownBound);
+  }
+}

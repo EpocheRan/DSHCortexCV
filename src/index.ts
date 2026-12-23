@@ -178,6 +178,24 @@ export {
 } from './ui/concept-engine.js';
 
 export {
+  HOT_FRAME_INTERVAL_MS,
+  HOT_WINDOW_MS,
+  IDLE_FRAME_INTERVAL_MS,
+  OpticalFieldEngine,
+  computeOpticFrameIntervalMs,
+  type GlobalOpticSource,
+} from './ui/optical-field.js';
+
+export {
+  MACRO_BEACON_LOD_THRESHOLD,
+  MacroArrayView,
+  isMacroBeaconMode,
+  type MacroArrayCallbacks,
+} from './ui/macro-array.js';
+
+export { CortexApp, type CortexAppOptions } from './ui/cortex-app.js';
+
+export {
   PromptDefinitionSchema,
   PromptModelTierSchema,
   PromptOutputContractSchema,

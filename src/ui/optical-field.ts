@@ -1,0 +1,544 @@
+import type { MacroTopologyMode } from '../contracts/bridge.schema.js';
+import {
+  buildCVPolyline,
+  COLLAPSED_CLUSTER_H,
+  COLLAPSED_CLUSTER_W,
+  computeFractalLOD,
+  evalPolyline,
+} from '../core/layout.js';
+import type { CortexStore } from '../core/store.js';
+import { getClusterBridgePartners } from '../core/wafer.js';
+import type { LocalVisorView } from './local-visor.js';
+
+export const HOT_WINDOW_MS = 950;
+export const HOT_FRAME_INTERVAL_MS = 14;
+export const IDLE_FRAME_INTERVAL_MS = 36;
+
+export function computeOpticFrameIntervalMs(params: {
+  readonly isHot: boolean;
+  readonly monitorOn: boolean;
+  readonly documentHidden: boolean;
+  readonly isSpineAndGlobalClosed: boolean;
+}): number | null {
+  if (!params.monitorOn || params.documentHidden || params.isSpineAndGlobalClosed) {
+    return null;
+  }
+  return params.isHot ? HOT_FRAME_INTERVAL_MS : IDLE_FRAME_INTERVAL_MS;
+}
+
+export interface GlobalOpticSource {
+  readonly isOpen: () => boolean;
+  readonly getCanvas: () => HTMLCanvasElement | null;
+  readonly getViewport: () => { tx: number; ty: number; k: number };
+  readonly getTopologyMode: () => MacroTopologyMode;
+  readonly getClusterCenter: (clusterId: string) => { cx: number; cy: number };
+  readonly getSweepStartTime: () => number;
+  readonly clearSweepIfExpired: (nowMs: number) => void;
+  readonly stepMorphIfNeeded: () => boolean;
+}
+
+export class OpticalFieldEngine {
+  private readonly store: CortexStore;
+  private readonly localVisor: LocalVisorView;
+  private readonly globalSource: GlobalOpticSource;
+
+  private monitorOn = true;
+  private rafId: number | null = null;
+  private lastInteractionTs = performance.now();
+  private lastFrameTs = 0;
+  private grainTile: HTMLCanvasElement | null = null;
+
+  constructor(
+    store: CortexStore,
+    localVisor: LocalVisorView,
+    globalSource: GlobalOpticSource,
+  ) {
+    this.store = store;
+    this.localVisor = localVisor;
+    this.globalSource = globalSource;
+  }
+
+  markInteractiveWake(): void {
+    this.lastInteractionTs = performance.now();
+  }
+
+  setMonitorEnabled(enabled: boolean): void {
+    this.monitorOn = enabled;
+    if (enabled) {
+      this.markInteractiveWake();
+      this.start();
+    }
+  }
+
+  start(): void {
+    if (this.rafId !== null) return;
+    const loop = (now: number) => {
+      this.rafId = requestAnimationFrame(loop);
+      this.tick(now);
+    };
+    this.rafId = requestAnimationFrame(loop);
+  }
+
+  stop(): void {
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+  }
+
+  private tick(now: number): void {
+    const globalOpen = this.globalSource.isOpen();
+    const isSpineAndGlobalClosed = this.localVisor.getCurrentTier() === 'spine' && !globalOpen;
+    const layoutMoving = globalOpen ? this.globalSource.stepMorphIfNeeded() : false;
+    const isHot =
+      layoutMoving ||
+      this.globalSource.getSweepStartTime() > 0 ||
+      now - this.lastInteractionTs < HOT_WINDOW_MS ||
+      this.localVisor.isReticleAnimating();
+
+    const interval = computeOpticFrameIntervalMs({
+      isHot,
+      monitorOn: this.monitorOn,
+      documentHidden: typeof document !== 'undefined' && document.hidden,
+      isSpineAndGlobalClosed,
+    });
+    if (interval === null) return;
+    if (now - this.lastFrameTs < interval) return;
+    this.lastFrameTs = now;
+
+    if (this.localVisor.getCurrentTier() !== 'spine') {
+      this.drawLocalOpticField(now);
+    }
+    if (globalOpen) {
+      this.drawGlobalOpticField(now);
+    }
+  }
+
+  private ensureGrainTile(): HTMLCanvasElement {
+    if (this.grainTile) return this.grainTile;
+    const tile = document.createElement('canvas');
+    tile.width = 128;
+    tile.height = 128;
+    const ctx = tile.getContext('2d');
+    if (ctx) {
+      ctx.fillStyle = '#060a0e';
+      ctx.fillRect(0, 0, 128, 128);
+      const img = ctx.getImageData(0, 0, 128, 128);
+      let seed = 1337;
+      for (let i = 0; i < img.data.length; i += 4) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        const n = ((seed >>> 24) & 0xff) % 10;
+        img.data[i] = 6 + n;
+        img.data[i + 1] = 10 + n;
+        img.data[i + 2] = 14 + n;
+        img.data[i + 3] = 255;
+      }
+      ctx.putImageData(img, 0, 0);
+    }
+    this.grainTile = tile;
+    return tile;
+  }
+
+  private syncHiDPI(canvas: HTMLCanvasElement): { cssW: number; cssH: number; dpr: number } | null {
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const targetW = Math.round(rect.width * dpr);
+    const targetH = Math.round(rect.height * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    return { cssW: rect.width, cssH: rect.height, dpr };
+  }
+
+  private drawLocalOpticField(nowMs: number): void {
+    const cvs = this.localVisor.getOpticCanvas();
+    if (!cvs) return;
+    const dim = this.syncHiDPI(cvs);
+    if (!dim) return;
+    const { cssW, cssH, dpr } = dim;
+    const ctx = cvs.getContext('2d');
+    if (!ctx) return;
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const tSec = nowMs * 0.001;
+
+    // 1. Pre-baked 128x128 micro-noise background
+    const pattern = ctx.createPattern(this.ensureGrainTile(), 'repeat');
+    if (pattern) {
+      ctx.fillStyle = pattern;
+      ctx.fillRect(0, 0, cssW, cssH);
+    } else {
+      ctx.fillStyle = '#060a0e';
+      ctx.fillRect(0, 0, cssW, cssH);
+    }
+
+    const { txEff, tyEff } = this.localVisor.getCameraOffsets(cssW, cssH);
+    const effK = this.localVisor.vp.k;
+    const toSX = (wx: number) => txEff + wx * effK;
+    const toSY = (wy: number) => tyEff + wy * effK;
+    const toWX = (sx: number) => (sx - txEff) / effK;
+    const toWY = (sy: number) => (sy - tyEff) / effK;
+
+    const graph = this.store.getGraph();
+    const cur = this.store.getActiveNode();
+
+    // 2. Z-1 parallax (0.36) neighbor cluster silhouettes (up to 3)
+    const partnerIds = [...getClusterBridgePartners(cur.cluster, graph.nodes, graph.edges)];
+    const allClusters = this.store.getClusters();
+    for (const cl of allClusters) {
+      if (partnerIds.length >= 3) break;
+      if (cl.id !== cur.cluster && !partnerIds.includes(cl.id)) partnerIds.push(cl.id);
+    }
+    const z1Clusters = partnerIds.slice(0, 3);
+    ctx.save();
+    ctx.strokeStyle = 'rgba(130, 160, 178, 0.075)';
+    ctx.fillStyle = 'rgba(130, 160, 178, 0.045)';
+    ctx.lineWidth = 0.8;
+    z1Clusters.forEach((cid, idx) => {
+      const cNodes = this.store.getClusterNodes(cid);
+      const offsetX = (idx - 1) * 190 + this.localVisor.vp.tx * 0.36;
+      const offsetY = (idx % 2 === 0 ? -40 : 65) + this.localVisor.vp.ty * 0.36;
+      for (const n of cNodes) {
+        const sx = cssW * 0.5 + (n.lx - 204) * 0.65 * effK + offsetX;
+        const sy = cssH * 0.5 + (n.ly - 220) * 0.65 * effK + offsetY;
+        ctx.strokeRect(sx - 34, sy - 12, 68, 24);
+        ctx.fillRect(sx - 34, sy - 12, 68, 24);
+      }
+    });
+    ctx.restore();
+
+    // 3. Fractal LOD grid + cursor-proximity illuminated crosshairs
+    const lod = computeFractalLOD(effK);
+    const wxMin = toWX(0);
+    const wxMax = toWX(cssW);
+    const wyMin = toWY(0);
+    const wyMax = toWY(cssH);
+    const probeSX = this.localVisor.pointer.insideLocal
+      ? toSX(this.localVisor.pointer.wx)
+      : toSX(this.localVisor.reticle.x);
+    const probeSY = this.localVisor.pointer.insideLocal
+      ? toSY(this.localVisor.pointer.wy)
+      : toSY(this.localVisor.reticle.y);
+
+    if (lod.frac > 0.06) {
+      ctx.strokeStyle = `rgba(120, 150, 168, ${(lod.frac * 0.072).toFixed(3)})`;
+      ctx.lineWidth = 0.65;
+      const sX = Math.floor(wxMin / lod.subStep) * lod.subStep;
+      const sY = Math.floor(wyMin / lod.subStep) * lod.subStep;
+      ctx.beginPath();
+      for (let wx = sX; wx <= wxMax; wx += lod.subStep) {
+        if (Math.abs(wx % lod.majorStep) < 0.001) continue;
+        const sx = Math.round(toSX(wx)) + 0.5;
+        ctx.moveTo(sx, 15);
+        ctx.lineTo(sx, cssH);
+      }
+      for (let wy = sY; wy <= wyMax; wy += lod.subStep) {
+        if (Math.abs(wy % lod.majorStep) < 0.001) continue;
+        const sy = Math.round(toSY(wy)) + 0.5;
+        ctx.moveTo(16, sy);
+        ctx.lineTo(cssW, sy);
+      }
+      ctx.stroke();
+    }
+
+    const mX = Math.floor(wxMin / lod.majorStep) * lod.majorStep;
+    const mY = Math.floor(wyMin / lod.majorStep) * lod.majorStep;
+    ctx.strokeStyle = 'rgba(130, 156, 174, 0.055)';
+    ctx.lineWidth = 0.75;
+    ctx.beginPath();
+    for (let wx = mX; wx <= wxMax; wx += lod.majorStep) {
+      const sx = Math.round(toSX(wx)) + 0.5;
+      ctx.moveTo(sx, 15);
+      ctx.lineTo(sx, cssH);
+    }
+    for (let wy = mY; wy <= wyMax; wy += lod.majorStep) {
+      const sy = Math.round(toSY(wy)) + 0.5;
+      ctx.moveTo(16, sy);
+      ctx.lineTo(cssW, sy);
+    }
+    ctx.stroke();
+
+    for (let wx = mX; wx <= wxMax; wx += lod.majorStep) {
+      const sx = Math.round(toSX(wx));
+      for (let wy = mY; wy <= wyMax; wy += lod.majorStep) {
+        const sy = Math.round(toSY(wy));
+        const boost = Math.max(0, 1 - Math.hypot(sx - probeSX, sy - probeSY) / 145);
+        const a = 0.16 + boost * 0.34;
+        ctx.strokeStyle =
+          boost > 0.25
+            ? `rgba(200,255,0,${(a * 0.85).toFixed(3)})`
+            : `rgba(170,192,206,${a.toFixed(3)})`;
+        ctx.lineWidth = 0.85;
+        ctx.beginPath();
+        ctx.moveTo(sx - 3.5, sy + 0.5);
+        ctx.lineTo(sx + 4.5, sy + 0.5);
+        ctx.moveTo(sx + 0.5, sy - 3.5);
+        ctx.lineTo(sx + 0.5, sy + 4.5);
+        ctx.stroke();
+      }
+    }
+
+    // 4. Strata depth dashed lines (L0/L1/L2/L3)
+    const visibleNodes = this.store
+      .getClusterNodes(cur.cluster)
+      .filter((n) => !this.store.getNodeMetrics(n.id).hiddenByFold);
+    const visIds = new Set(visibleNodes.map((n) => n.id));
+    const strataMap = new Map<number, number>();
+    for (const n of visibleNodes) {
+      const d = this.store.getNodeMetrics(n.id).depth;
+      if (!strataMap.has(d)) strataMap.set(d, n.ly);
+    }
+    const strataNames = ['L0 // 起源层', 'L1 // 一级分化', 'L2 // 二级深潜', 'L3 // 三级推演'];
+    ctx.save();
+    ctx.setLineDash([3, 6]);
+    for (const [d, wy] of strataMap.entries()) {
+      const sy = Math.round(toSY(wy)) + 0.5;
+      if (sy < 18 || sy > cssH - 12) continue;
+      ctx.strokeStyle = 'rgba(150, 170, 184, 0.11)';
+      ctx.lineWidth = 0.75;
+      ctx.beginPath();
+      ctx.moveTo(18, sy);
+      ctx.lineTo(cssW - 8, sy);
+      ctx.stroke();
+      if (cssW >= 280) {
+        ctx.fillStyle = 'rgba(150, 170, 184, 0.36)';
+        ctx.font = '800 7px "JetBrains Mono", monospace';
+        ctx.fillText(strataNames[d] ?? `L${d}`, 21, sy - 4);
+      }
+    }
+    ctx.restore();
+
+    // 5. Token-radius dot-matrix breathing field
+    const pitch = 6;
+    visibleNodes.forEach((n, nIdx) => {
+      const metrics = this.store.getNodeMetrics(n.id);
+      const sx = toSX(n.lx);
+      const sy = toSY(n.ly);
+      const isAct = n.id === cur.id;
+      const worldRadius = metrics.ephemeral
+        ? 54
+        : Math.min(165, 74 + metrics.tokenEstimate * 0.23);
+      const screenRadius = worldRadius * effK;
+      if (
+        sx + screenRadius < 0 ||
+        sx - screenRadius > cssW ||
+        sy + screenRadius < 0 ||
+        sy - screenRadius > cssH
+      ) {
+        return;
+      }
+
+      const minGX = Math.max(18, Math.floor((sx - screenRadius) / pitch) * pitch);
+      const maxGX = Math.min(cssW - 4, Math.ceil((sx + screenRadius) / pitch) * pitch);
+      const minGY = Math.max(18, Math.floor((sy - screenRadius) / pitch) * pitch);
+      const maxGY = Math.min(cssH - 4, Math.ceil((sy + screenRadius) / pitch) * pitch);
+      const phase = isAct
+        ? -tSec * 2.1
+        : metrics.ephemeral
+          ? tSec * 4.5 + nIdx
+          : Math.sin(tSec * 1.15 + nIdx * 1.7) * 1.25;
+      const waveLenWorld = effK > 1.45 ? 14 : 22;
+
+      for (let gy = minGY; gy <= maxGY; gy += pitch) {
+        for (let gx = minGX; gx <= maxGX; gx += pitch) {
+          const distS = Math.hypot(gx - sx, gy - sy);
+          if (distS > screenRadius || distS < 18 * Math.min(1.2, effK)) continue;
+          const wave = Math.cos(((distS / effK) / waveLenWorld) * Math.PI * 2 + phase);
+          const th = metrics.ephemeral ? 0.86 : 0.7;
+          if (wave <= th) continue;
+          if (
+            metrics.ephemeral &&
+            Math.sin(gx * 12.9898 + gy * 78.233 + Math.floor(tSec * 7)) < 0.25
+          ) {
+            continue;
+          }
+          const intensity = ((wave - th) / (1 - th)) * (1 - distS / screenRadius);
+          const alpha = Math.min(0.3, (isAct ? 0.27 : 0.18) * intensity + 0.03);
+          ctx.fillStyle = isAct
+            ? intensity > 0.55
+              ? `rgba(200,255,0,${alpha.toFixed(3)})`
+              : `rgba(232,236,230,${(alpha * 0.75).toFixed(3)})`
+            : metrics.ephemeral
+              ? `rgba(255,51,75,${(alpha * 0.9).toFixed(3)})`
+              : n.isRoot
+                ? `rgba(232,236,230,${(alpha * 0.85).toFixed(3)})`
+                : `rgba(44,230,168,${alpha.toFixed(3)})`;
+          ctx.fillRect(gx, gy, isAct && intensity > 0.6 ? 2 : 1.3, 1.2);
+        }
+      }
+    });
+
+    // 6. Wire signal photons
+    graph.edges.forEach((e, eIdx) => {
+      if (e.cross || !visIds.has(e.from) || !visIds.has(e.to)) return;
+      const a = this.store.getNode(e.from);
+      const b = this.store.getNode(e.to);
+      if (!a || !b) return;
+      const pw = buildCVPolyline(
+        a.lx,
+        a.ly,
+        a.isRoot ? 52 : 46,
+        b.lx,
+        b.ly,
+        b.isRoot ? 52 : 46,
+      );
+      const bDecay = this.store.getNodeMetrics(b.id).ephemeral;
+      const touchesCur = e.from === cur.id || e.to === cur.id;
+      const speed = touchesCur ? 0.42 : 0.27;
+      const count = touchesCur ? 2 : 1;
+      for (let k = 0; k < count; k++) {
+        const prog = (tSec * speed + eIdx * 0.37 + k * 0.5) % 1;
+        if (bDecay && Math.sin(tSec * 9 + eIdx) < -0.2) continue;
+        const [wx, wy] = evalPolyline(pw.pts, prog);
+        ctx.fillStyle = bDecay
+          ? 'rgba(255,51,75,0.55)'
+          : touchesCur
+            ? 'rgba(200,255,0,0.72)'
+            : 'rgba(44,230,168,0.52)';
+        ctx.fillRect(toSX(wx) - 1.5, toSY(wy) - 1.5, 3, 3);
+      }
+    });
+
+    // 7. Subtle cursor optical ring
+    if (this.localVisor.pointer.insideLocal) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(200, 255, 0, 0.14)';
+      ctx.lineWidth = 0.75;
+      ctx.setLineDash([2, 4]);
+      ctx.beginPath();
+      ctx.arc(probeSX, probeSY, 24, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  private drawGlobalOpticField(nowMs: number): void {
+    const cvs = this.globalSource.getCanvas();
+    if (!cvs) return;
+    const dim = this.syncHiDPI(cvs);
+    if (!dim) return;
+    const { cssW, cssH, dpr } = dim;
+    const ctx = cvs.getContext('2d');
+    if (!ctx) return;
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const tSec = nowMs * 0.001;
+    const pattern = ctx.createPattern(this.ensureGrainTile(), 'repeat');
+    ctx.fillStyle = pattern ?? '#060a0e';
+    ctx.fillRect(0, 0, cssW, cssH);
+
+    const vp = this.globalSource.getViewport();
+    const effK = vp.k;
+    const toSX = (wx: number) => vp.tx + wx * effK;
+    const toSY = (wy: number) => vp.ty + wy * effK;
+    const wxMin = -vp.tx / effK;
+    const wxMax = (cssW - vp.tx) / effK;
+    const wyMin = -vp.ty / effK;
+    const wyMax = (cssH - vp.ty) / effK;
+
+    // 1. Fractal LOD grid
+    const lod = computeFractalLOD(effK);
+    const mX = Math.floor(wxMin / lod.majorStep) * lod.majorStep;
+    const mY = Math.floor(wyMin / lod.majorStep) * lod.majorStep;
+    ctx.strokeStyle = 'rgba(130, 156, 174, 0.055)';
+    ctx.lineWidth = 0.75;
+    ctx.beginPath();
+    for (let wx = mX; wx <= wxMax; wx += lod.majorStep) {
+      const sx = Math.round(toSX(wx)) + 0.5;
+      ctx.moveTo(sx, 0);
+      ctx.lineTo(sx, cssH);
+    }
+    for (let wy = mY; wy <= wyMax; wy += lod.majorStep) {
+      const sy = Math.round(toSY(wy)) + 0.5;
+      ctx.moveTo(0, sy);
+      ctx.lineTo(cssW, sy);
+    }
+    ctx.stroke();
+
+    // 2. Constellation orbital guide rings
+    if (this.globalSource.getTopologyMode() === 'constellation') {
+      const ocx = toSX(1180);
+      const ocy = toSY(820);
+      ctx.save();
+      ctx.setLineDash([4, 8]);
+      ctx.strokeStyle = 'rgba(255, 136, 26, 0.14)';
+      ctx.beginPath();
+      ctx.arc(ocx, ocy, 330 * effK, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(150, 170, 184, 0.09)';
+      ctx.beginPath();
+      ctx.arc(ocx, ocy, 680 * effK, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(ocx, ocy, 990 * effK, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 3. Cross-sector bridge photons across global network
+    const graph = this.store.getGraph();
+    graph.edges.forEach((e, idx) => {
+      if (!e.cross) return;
+      const a = this.store.getNode(e.from);
+      const b = this.store.getNode(e.to);
+      if (!a || !b) return;
+      const ca = this.store.getCluster(a.cluster);
+      const cb = this.store.getCluster(b.cluster);
+      if (!ca || !cb) return;
+      const posA = this.globalSource.getClusterCenter(ca.id);
+      const posB = this.globalSource.getClusterCenter(cb.id);
+      const ax = ca.collapsed ? posA.cx : posA.cx + a.relGX;
+      const ay = ca.collapsed ? posA.cy : posA.cy + a.relGY;
+      const bx = cb.collapsed ? posB.cx : posB.cx + b.relGX;
+      const by = cb.collapsed ? posB.cy : posB.cy + b.relGY;
+      const prog = (tSec * 0.28 + idx * 0.19) % 1;
+      const px = toSX(ax + (bx - ax) * prog);
+      const py = toSY(ay + (by - ay) * prog);
+      ctx.fillStyle = 'rgba(255, 136, 26, 0.85)';
+      ctx.fillRect(px - 2, py - 2, 4, 4);
+    });
+
+    // 4. Sonar neural sweep shockwave ring
+    const sweepStart = this.globalSource.getSweepStartTime();
+    if (sweepStart > 0) {
+      const elapsed = nowMs - sweepStart;
+      if (elapsed > 2200) {
+        this.globalSource.clearSweepIfExpired(nowMs);
+      } else {
+        const curCl = this.store.getActiveNode().cluster;
+        const origin = this.globalSource.getClusterCenter(curCl);
+        const ox = toSX(origin.cx);
+        const oy = toSY(origin.cy);
+        const radius = (elapsed / 2200) * Math.max(cssW, cssH) * 1.45;
+        const alpha = Math.max(0, 1 - elapsed / 2200);
+        ctx.save();
+        ctx.strokeStyle = `rgba(200, 255, 0, ${(alpha * 0.72).toFixed(3)})`;
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.arc(ox, oy, radius, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Highlight bridged sectors swept by the wave crest
+        for (const cl of this.store.getClusters()) {
+          if (getClusterBridgePartners(cl.id, graph.nodes, graph.edges).size === 0) continue;
+          const pos = this.globalSource.getClusterCenter(cl.id);
+          const cx = toSX(pos.cx);
+          const cy = toSY(pos.cy);
+          const d = Math.hypot(cx - ox, cy - oy);
+          const diff = Math.abs(d - radius);
+          if (diff < 220 * effK) {
+            const flashA = (1 - diff / (220 * effK)) * 0.65;
+            const bw = (cl.collapsed ? COLLAPSED_CLUSTER_W + 8 : cl.w + 12) * effK;
+            const bh = (cl.collapsed ? COLLAPSED_CLUSTER_H + 8 : cl.h + 12) * effK;
+            ctx.strokeStyle = `rgba(200, 255, 0, ${flashA.toFixed(3)})`;
+            ctx.lineWidth = 2.5;
+            ctx.strokeRect(cx - bw * 0.5, cy - bh * 0.5, bw, bh);
+          }
+        }
+        ctx.restore();
+      }
+    }
+  }
+}

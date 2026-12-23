@@ -4,6 +4,7 @@
     "src/index.ts!",
     "src/host/index.ts!",
     "src/client/index.ts!",
+    "src/workbench/main.ts!",
     "tools/*.mjs!"
   ],
   "project": [

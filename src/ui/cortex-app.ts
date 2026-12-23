@@ -1,0 +1,520 @@
+import type { ResponsiveTier } from '../contracts/bridge.schema.js';
+import type { SessionTranscript, WorkspaceGraph } from '../contracts/graph.schema.js';
+import type { CortexStore } from '../core/store.js';
+import type { LlmInvokeFn } from '../host/prompt-pipeline.js';
+import {
+  bindSelectionActionPill,
+  ConceptBranchController,
+  renderHighlightedTextHtml,
+  type SelectionPillController,
+} from './concept-engine.js';
+import { LocalVisorView } from './local-visor.js';
+import { MacroArrayView } from './macro-array.js';
+import { OpticalFieldEngine } from './optical-field.js';
+import { mountFluidSplitters, type SplitterController } from './shell-splitters.js';
+import { ensureCortexStylesInjected } from './styles.js';
+import { escapeHtml } from './svg-icons.js';
+
+export interface CortexAppOptions {
+  readonly container: HTMLElement;
+  readonly store: CortexStore;
+  readonly mode: 'workbench' | 'sidebar-panel';
+  readonly invokeLlm?: LlmInvokeFn;
+  readonly onPersist?: (
+    graph: WorkspaceGraph,
+    transcripts: Record<string, SessionTranscript>,
+  ) => void;
+  readonly onHostSessionSwitch?: (sessionId: string) => void;
+}
+
+export class CortexApp {
+  private readonly container: HTMLElement;
+  private readonly store: CortexStore;
+  private readonly mode: 'workbench' | 'sidebar-panel';
+  private readonly options: CortexAppOptions;
+
+  private monitorOn = true;
+  private localVisor!: LocalVisorView;
+  private macroArray!: MacroArrayView;
+  private opticalField!: OpticalFieldEngine;
+  private branchController: ConceptBranchController;
+  private splitters: SplitterController | null = null;
+  private selectionPill: SelectionPillController | null = null;
+  private overlayEl!: HTMLElement;
+  private toastEl!: HTMLElement;
+  private toastTimer: ReturnType<typeof setTimeout> | null = null;
+  private unsubscribeStore: (() => void) | null = null;
+
+  constructor(options: CortexAppOptions) {
+    this.container = options.container;
+    this.store = options.store;
+    this.mode = options.mode;
+    this.options = options;
+    this.branchController = new ConceptBranchController(options.store, options.invokeLlm);
+
+    ensureCortexStylesInjected();
+    this.mount();
+  }
+
+  private mount(): void {
+    this.toastEl = document.createElement('div');
+    this.toastEl.className = 'crt-toast mono';
+    document.body.appendChild(this.toastEl);
+
+    this.overlayEl = document.createElement('div');
+    this.overlayEl.className = 'global-overlay';
+    document.body.appendChild(this.overlayEl);
+
+    let rightPanelEl: HTMLElement;
+
+    if (this.mode === 'workbench') {
+      this.container.innerHTML = `
+        <div class="dsh-app cortex-root kb-on">
+          <header class="dsh-menubar">
+            <div class="mb-left">
+              <span class="mb-brand">DeepSeek Harness</span>
+              <span class="mb-menu">文件</span>
+              <span class="mb-menu">编辑</span>
+              <span class="mb-menu">视图</span>
+              <span class="mb-menu">工作区</span>
+            </div>
+            <div class="mb-right">
+              <button type="button" class="mon-power-btn mono on" data-wb-act="toggle-power" title="一键开关 CORTEX.CV（关闭即 0% 渲染开销并隐藏正文高亮）">
+                <i class="mps-led"></i>
+                <span>CORTEX.CV</span>
+                <span class="mps-val">[ON]</span>
+              </button>
+            </div>
+          </header>
+
+          <div class="resize-hud mono"></div>
+
+          <div class="dsh-grid">
+            <aside class="dsh-left">
+              <div class="left-head">
+                <div class="left-head-row">
+                  <span>ORIGIN 会话</span>
+                  <span class="left-origin-badge mono left-root-total">32</span>
+                </div>
+                <input class="left-filter-inp mono" type="text" placeholder="⌕ 过滤 ORIGIN / C-编号…" />
+              </div>
+              <div class="left-root-list"></div>
+            </aside>
+
+            <div class="pane-splitter left-splitter" title="拖动调整左侧会话栏宽度"></div>
+
+            <main class="dsh-center">
+              <div class="chat-head">
+                <div class="chat-head-title"></div>
+                <div class="chat-head-meta mono"></div>
+              </div>
+              <div class="sel-pill">
+                <button type="button" class="sel-native" data-sel-act="quote">引用</button>
+                <button type="button" class="sel-crt-cell mono" data-sel-act="branch">[+ 划词分化新节点 ↗]</button>
+              </div>
+              <div class="chat-stream">
+                <div class="stream-inner"></div>
+              </div>
+              <div class="dsh-composer-wrap">
+                <div class="dsh-composer-inner">
+                  <div class="dsh-composer-card">
+                    <textarea class="dsh-textarea" placeholder="在当前独立节点会话中继续追问（Enter 发送，Shift+Enter 换行）…"></textarea>
+                    <div class="dsh-comp-footer">
+                      <div class="comp-left">
+                        <span class="comp-ws-pill mono">WS // .dsh-knowledge</span>
+                        <button type="button" class="comp-quick-pill" data-wb-act="quick-ask">一键追问示例</button>
+                      </div>
+                      <button type="button" class="comp-send" data-wb-act="send" title="发送追问">↑</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </main>
+
+            <div class="pane-splitter right-splitter" title="拖动调整光学腔宽度（<150px 吸附 48px 脊柱，双击切换）"></div>
+
+            <aside class="dsh-right" data-tier="md"></aside>
+          </div>
+        </div>
+      `;
+
+      const appEl = this.container.querySelector<HTMLElement>('.dsh-app')!;
+      rightPanelEl = this.container.querySelector<HTMLElement>('.dsh-right')!;
+      const leftSplitter = this.container.querySelector<HTMLElement>('.left-splitter')!;
+      const rightSplitter = this.container.querySelector<HTMLElement>('.right-splitter')!;
+      const hudEl = this.container.querySelector<HTMLElement>('.resize-hud');
+
+      this.splitters = mountFluidSplitters({
+        rootEl: appEl,
+        rightPanelEl,
+        leftSplitterEl: leftSplitter,
+        rightSplitterEl: rightSplitter,
+        hudEl,
+        onTierChange: (tier: ResponsiveTier) => {
+          this.localVisor?.setTier(tier);
+          this.opticalField?.markInteractiveWake();
+        },
+        onResizeEnd: () => {
+          this.localVisor?.applyTransform();
+          this.opticalField?.markInteractiveWake();
+        },
+      });
+    } else {
+      this.container.innerHTML = `
+        <div class="cortex-root kb-on" style="height:100%; width:100%; display:flex; flex-direction:column;">
+          <div style="display:flex; align-items:center; justify-content:space-between; padding:4px 8px; background:#090d12; border-bottom:1px solid #18232c; flex-shrink:0;">
+            <span class="mono" style="font-size:9px; font-weight:900; color:var(--ch-bone);">CORTEX.CV // SIDEBAR_HOST</span>
+            <button type="button" class="mon-power-btn mono on" data-wb-act="toggle-power">
+              <i class="mps-led"></i>
+              <span class="mps-val">[ON]</span>
+            </button>
+          </div>
+          <aside class="dsh-right" data-tier="md" style="flex:1; min-height:0;"></aside>
+        </div>
+      `;
+      rightPanelEl = this.container.querySelector<HTMLElement>('.dsh-right')!;
+    }
+
+    this.localVisor = new LocalVisorView(rightPanelEl, this.store, {
+      onOpenGlobal: (expandAll) => this.macroArray.open(expandAll),
+      onExpandFromSpine: () => this.splitters?.toggleSpineCollapse(),
+      onWakeFromNative: () => this.setPowerEnabled(true),
+      onToast: (msg) => this.showToast(msg),
+      onInteract: () => this.opticalField?.markInteractiveWake(),
+      onNodeActivated: (nodeId) => {
+        const node = this.store.getNode(nodeId);
+        if (node) this.options.onHostSessionSwitch?.(node.sessionId);
+        this.renderWorkbenchChrome(true);
+      },
+    });
+
+    this.macroArray = new MacroArrayView(this.overlayEl, this.store, {
+      onTeleportClose: (nodeId) => {
+        const prev = this.store.getActiveNode();
+        const res = this.store.teleportTo(nodeId);
+        if (res.switchedCluster) {
+          this.localVisor.vp.tx = 0;
+          this.localVisor.vp.ty = 0;
+        }
+        const next = this.store.getActiveNode();
+        this.options.onHostSessionSwitch?.(next.sessionId);
+        this.localVisor.render(true);
+        this.localVisor.launchReticleTo(prev, next);
+        this.renderWorkbenchChrome(true);
+        this.showToast(`TELEPORTED // 已从星域迁入 【${next.id}】`);
+      },
+      onToast: (msg) => this.showToast(msg),
+      onInteract: () => this.opticalField?.markInteractiveWake(),
+    });
+
+    this.opticalField = new OpticalFieldEngine(this.store, this.localVisor, this.macroArray);
+    this.opticalField.start();
+
+    this.unsubscribeStore = this.store.subscribe(() => {
+      const snap = this.store.getSnapshot();
+      this.options.onPersist?.(snap.graph, snap.transcripts);
+      this.renderWorkbenchChrome(false);
+    });
+
+    this.bindChromeEvents();
+    this.renderWorkbenchChrome(false);
+  }
+
+  private bindChromeEvents(): void {
+    this.container.addEventListener('click', (ev) => {
+      const target = ev.target as HTMLElement | null;
+      if (!target) return;
+
+      const wbAct = target.closest<HTMLElement>('[data-wb-act]')?.dataset.wbAct;
+      if (wbAct === 'toggle-power') {
+        this.setPowerEnabled(!this.monitorOn);
+        return;
+      }
+      if (wbAct === 'send') {
+        void this.sendComposerMessage();
+        return;
+      }
+      if (wbAct === 'quick-ask') {
+        const cur = this.store.getActiveNode();
+        const tr = this.store.getTranscript(cur.sessionId);
+        const ta = this.container.querySelector<HTMLTextAreaElement>('.dsh-textarea');
+        if (ta) {
+          ta.value = tr.quickAsk ?? `请进一步展开「${cur.id}」的关键推导。`;
+          void this.sendComposerMessage();
+        }
+        return;
+      }
+
+      const rootItem = target.closest<HTMLElement>('.root-item[data-root-id]');
+      if (rootItem?.dataset.rootId) {
+        this.teleportFromChrome(rootItem.dataset.rootId);
+        return;
+      }
+
+      const backBtn = target.closest<HTMLElement>('[data-back-parent]');
+      if (backBtn?.dataset.backParent) {
+        this.teleportFromChrome(backBtn.dataset.backParent);
+        return;
+      }
+
+      const termEl = target.closest<HTMLElement>('.term[data-term]');
+      if (termEl?.dataset.term && this.monitorOn) {
+        void this.handleTermBranchOrTeleport(termEl.dataset.term, '点词分化');
+      }
+    });
+
+    if (this.mode === 'workbench') {
+      const filterInp = this.container.querySelector<HTMLInputElement>('.left-filter-inp');
+      filterInp?.addEventListener('input', () => this.renderLeftRoots());
+
+      const ta = this.container.querySelector<HTMLTextAreaElement>('.dsh-textarea');
+      ta?.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' && !ev.shiftKey) {
+          ev.preventDefault();
+          void this.sendComposerMessage();
+        }
+      });
+
+      const streamEl = this.container.querySelector<HTMLElement>('.chat-stream');
+      const centerEl = this.container.querySelector<HTMLElement>('.dsh-center');
+      const pillEl = this.container.querySelector<HTMLElement>('.sel-pill');
+      if (streamEl && centerEl && pillEl) {
+        this.selectionPill = bindSelectionActionPill({
+          streamEl,
+          containerEl: centerEl,
+          pillEl,
+          isPluginEnabled: () => this.monitorOn,
+          onQuote: (txt) => {
+            if (ta) {
+              ta.value = `针对“${txt}”，能再展开解释一下吗？`;
+              ta.focus();
+            }
+          },
+          onBranch: (term, excerpt) => {
+            void this.handleTermBranchOrTeleport(term, '划词分化', excerpt);
+          },
+        });
+      }
+    }
+  }
+
+  setPowerEnabled(enabled: boolean): void {
+    this.monitorOn = enabled;
+    const rootEl = this.container.querySelector<HTMLElement>('.cortex-root');
+    const gridEl = this.container.querySelector<HTMLElement>('.dsh-grid');
+    const btn = this.container.querySelector<HTMLElement>('[data-wb-act="toggle-power"]');
+    const val = btn?.querySelector('.mps-val');
+
+    rootEl?.classList.toggle('kb-on', enabled);
+    rootEl?.classList.toggle('kb-off', !enabled);
+    gridEl?.classList.toggle('right-native', !enabled);
+    btn?.classList.toggle('on', enabled);
+    if (val) val.textContent = enabled ? '[ON]' : '[OFF]';
+
+    if (!enabled) {
+      this.macroArray.close();
+      this.selectionPill?.hide();
+    }
+    this.localVisor.setMonitorEnabled(enabled);
+    this.opticalField.setMonitorEnabled(enabled);
+    this.showToast(
+      enabled
+        ? 'CORTEX.CV // 光学监视腔与正文识词已激活'
+        : 'CORTEX.CV // 已完整撤退休眠 (0% 渲染开销)',
+    );
+  }
+
+  getRightWidth(): number {
+    return this.splitters?.getRightWidth() ?? 496;
+  }
+
+  setRightWidth(widthPx: number): void {
+    this.splitters?.setRightWidth(widthPx);
+  }
+
+  openMacroArray(expandAll = false): void {
+    this.macroArray.open(expandAll);
+  }
+
+  private teleportFromChrome(targetId: string): void {
+    const prev = this.store.getActiveNode();
+    const res = this.store.teleportTo(targetId);
+    if (res.switchedCluster) {
+      this.localVisor.vp.tx = 0;
+      this.localVisor.vp.ty = 0;
+    }
+    const next = this.store.getActiveNode();
+    this.options.onHostSessionSwitch?.(next.sessionId);
+    this.localVisor.render(true);
+    this.localVisor.launchReticleTo(prev, next);
+    this.renderWorkbenchChrome(true);
+  }
+
+  private async handleTermBranchOrTeleport(
+    term: string,
+    spawnKind: string,
+    excerpt?: string,
+  ): Promise<void> {
+    if (!this.monitorOn) this.setPowerEnabled(true);
+    const prev = this.store.getActiveNode();
+    const res = await this.branchController.branchOrTeleport(term, spawnKind, excerpt);
+    const next = this.store.getActiveNode();
+    if (prev.cluster !== next.cluster) {
+      this.localVisor.vp.tx = 0;
+      this.localVisor.vp.ty = 0;
+    }
+    this.options.onHostSessionSwitch?.(next.sessionId);
+    this.localVisor.render(true);
+    this.localVisor.launchReticleTo(prev, next);
+    this.renderWorkbenchChrome(true);
+    this.showToast(
+      res.created
+        ? `SPAWNED // 已通过 [${res.promptId}] 隔离创建 0 轮节点【${res.nodeId}】`
+        : `TELEPORTED // 已瞬移切入【${res.nodeId}】`,
+    );
+  }
+
+  private async sendComposerMessage(): Promise<void> {
+    const ta = this.container.querySelector<HTMLTextAreaElement>('.dsh-textarea');
+    if (!ta) return;
+    const text = ta.value.trim();
+    if (!text) return;
+
+    const cur = this.store.getActiveNode();
+    const cl = this.store.getCluster(cur.cluster);
+    ta.value = '';
+
+    const reply = `收到！在 [${cl?.code ?? cur.cluster}]【${cur.id}】的独立会话中继续推演“${text}”：当前上下文与其他扇区严格隔离。相关核心概念可进一步下钻至「事件视界」、测地线或跨区对照全息原理与信息熵。`;
+    const turn = this.store.recordUserTurn(cur.id, text, reply);
+    this.opticalField.markInteractiveWake();
+    this.localVisor.render(false);
+    this.renderWorkbenchChrome(false);
+
+    if (turn.stabilized) {
+      this.showToast(`STABILIZED // 【${cur.id}】已转为存活节点`);
+    }
+
+    // Stage 3 async post-reply concept extraction via controlled prompt pipeline
+    const extracted = await this.branchController.extractConceptsAsync(
+      cur.id,
+      turn.assistantMessageId,
+      reply,
+    );
+    if (extracted.concepts.length > 0) {
+      this.renderCenterChat(false);
+    }
+  }
+
+  private renderWorkbenchChrome(animateChat: boolean): void {
+    if (this.mode !== 'workbench') return;
+    this.renderLeftRoots();
+    this.renderCenterChat(animateChat);
+  }
+
+  private renderLeftRoots(): void {
+    const totalEl = this.container.querySelector('.left-root-total');
+    const listEl = this.container.querySelector('.left-root-list');
+    if (!listEl) return;
+
+    const query = this.container.querySelector<HTMLInputElement>('.left-filter-inp')?.value ?? '';
+    const allRoots = this.store.getRootNodes();
+    const filtered = this.store.getRootNodes(query);
+    if (totalEl) totalEl.textContent = String(allRoots.length);
+
+    const active = this.store.getActiveNode();
+    listEl.innerHTML = filtered
+      .map((r) => {
+        const cl = this.store.getCluster(r.cluster);
+        const cnt = this.store.getClusterNodes(r.cluster).length;
+        const isAct = active.cluster === r.cluster;
+        return `
+          <div class="root-item ${isAct ? 'active' : ''}" data-root-id="${escapeHtml(r.id)}" title="[${escapeHtml(cl?.code ?? r.cluster)}] ${escapeHtml(r.title)}">
+            <span class="root-title">
+              <span class="mono" style="font-size:10px; color:#6d7888;">${escapeHtml(cl?.code ?? '')}</span>
+              <span>${escapeHtml(r.id)}</span>
+            </span>
+            <span class="root-cnt mono">${cnt}</span>
+          </div>
+        `;
+      })
+      .join('');
+  }
+
+  private renderCenterChat(animateChat: boolean): void {
+    const cur = this.store.getActiveNode();
+    const cl = this.store.getCluster(cur.cluster);
+    const m = this.store.getNodeMetrics(cur.id);
+    const tr = this.store.getTranscript(cur.sessionId);
+
+    const headTitle = this.container.querySelector('.chat-head-title');
+    const headMeta = this.container.querySelector('.chat-head-meta');
+    if (headTitle) headTitle.textContent = cur.title;
+    if (headMeta) {
+      headMeta.textContent = `${cl?.code ?? cur.cluster} // ${cur.code} · SESSION ${cur.sessionId.slice(0, 18)}`;
+    }
+
+    const inner = this.container.querySelector<HTMLElement>('.stream-inner');
+    if (!inner) return;
+    if (animateChat) {
+      inner.classList.remove('teleport-swap');
+      void inner.offsetWidth;
+      inner.classList.add('teleport-swap');
+    }
+
+    const existingNodeIds = new Set(this.store.getGraph().nodes.map((n) => n.id));
+    const originStrip = !cur.isRoot && cur.parent
+      ? `<div class="session-origin-strip ${m.ephemeral ? 'ephem' : ''} mono">
+           <span>${m.ephemeral ? `◌ 0轮待定节点 · 分化自【${escapeHtml(cur.parent)}】` : `▣ 存活分支会话 · 分化自【${escapeHtml(cur.parent)}】(~${m.tokenEstimate} tok)`}</span>
+           <button type="button" class="origin-back-btn mono" data-back-parent="${escapeHtml(cur.parent)}">← 返回【${escapeHtml(cur.parent)}】</button>
+         </div>`
+      : '';
+
+    const msgHtml = tr.messages
+      .map((msg) => {
+        if (msg.role === 'user') {
+          return `<div class="user-turn"><div class="user-bubble">${escapeHtml(msg.text)}</div><div class="user-time">刚刚</div></div>`;
+        }
+        const highlighted = renderHighlightedTextHtml(
+          msg.text,
+          msg.concepts ?? [],
+          existingNodeIds,
+          cur.id,
+        );
+        return `
+          <div class="ai-turn">
+            <div class="ai-status-row">
+              <span>已完成 ⌄</span>
+              <span class="mono" style="font-size:10px; color:#687280;">点击青/红词瞬移或衍生 · 划词可一键开分支</span>
+            </div>
+            <p>${highlighted}</p>
+          </div>
+        `;
+      })
+      .join('');
+
+    inner.innerHTML = originStrip + msgHtml;
+    const stream = this.container.querySelector<HTMLElement>('.chat-stream');
+    if (stream) stream.scrollTop = stream.scrollHeight;
+  }
+
+  private showToast(msg: string): void {
+    this.toastEl.textContent = msg;
+    this.toastEl.classList.add('show');
+    if (this.toastTimer !== null) clearTimeout(this.toastTimer);
+    this.toastTimer = setTimeout(() => {
+      this.toastEl.classList.remove('show');
+    }, 2600);
+  }
+
+  destroy(): void {
+    if (this.toastTimer !== null) clearTimeout(this.toastTimer);
+    this.unsubscribeStore?.();
+    this.selectionPill?.destroy();
+    this.splitters?.destroy();
+    this.opticalField.stop();
+    this.localVisor.destroy();
+    this.macroArray.destroy();
+    this.overlayEl.remove();
+    this.toastEl.remove();
+  }
+}
