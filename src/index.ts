@@ -123,8 +123,11 @@ export {
 } from './host/session-adapter.js';
 
 export {
+  CORTEX_API_ROUTE,
+  apply,
   apply as applyHostPlugin,
   createCortexHostController,
+  name,
   name as HOST_PLUGIN_NAME,
   type CortexHostConfig,
   type CortexHostController,
