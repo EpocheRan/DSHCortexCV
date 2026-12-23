@@ -4,12 +4,54 @@
   "private": true,
   "type": "module",
   "description": "DSHExplore — CORTEX.CV 图状会话插件工程与提示词全生命周期治理基线",
+  "icon": "./icon.svg",
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.0.0",
+    "dsh": ">=0.2.0-rc.1 <0.4.0"
+  },
+  "main": "dist/host/index.js",
+  "types": "dist/host/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./host": {
+      "types": "./dist/host/index.d.ts",
+      "default": "./dist/host/index.js"
+    },
+    "./client": {
+      "default": "./dist/client.js"
+    },
+    "./locale/zh.json": "./locale/zh.json",
+    "./locale/en.json": "./locale/en.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "locale/*.json",
+    "icon.svg",
+    "cordis.patch.yml",
+    "workbench/index.html"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
+      ]
+    }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "node tools/build.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test tests/*.test.mjs",
     "prompts:sync": "node tools/prompt-sync.mjs",
     "prompts:check": "node tools/prompt-sync.mjs --check",
     "lint:ast": "ast-grep scan",
@@ -25,6 +67,7 @@
     "@ast-grep/cli": "^0.51.3",
     "@fission-ai/openspec": "^2.3.0",
     "@types/node": "^24.10.1",
+    "esbuild": "0.28.2",
     "knip": "^6.51.0",
     "lefthook": "^2.2.4",
     "typescript": "^5.9.3"

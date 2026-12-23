@@ -2,12 +2,12 @@
 
 ## Purpose
 
-定义 CORTEX.CV 图状会话插件的核心图谱数据契约、节点生命周期规则与宿主零污染边界，为工程实现与提示词协作提供统一基线。
+定义 CORTEX.CV 图状会话插件的核心图谱数据契约、节点生命周期规则、宿主整合边界、局部光学监视腔、正文识词分化闭环与全屏宏观星域阵列，为工程实现与提示词协作提供单一事实来源。
 
 ## Requirements
 
 ### Requirement: 强类型工作区图谱数据契约
-系统 SHALL 通过 `src/contracts/graph.schema.ts` 使用 TypeBox 声明 `WorkspaceGraphSchema`、`SectorClusterSchema`、`GraphNodeSchema` 与 `GraphEdgeSchema`，并导出运行时校验函数；所有落盘至 `.dsh-knowledge/graph.json` 的图谱快照 MUST 通过该 Schema 运行时校验。
+系统 SHALL 通过 `src/contracts/graph.schema.ts` 使用 TypeBox 声明 `WorkspaceGraphSchema`、`SectorClusterSchema`、`GraphNodeSchema`、`GraphEdgeSchema` 与 `SessionTranscriptSchema`，并导出运行时校验函数；所有落盘至 `.dsh-knowledge/graph.json` 的图谱快照 MUST 通过该 Schema 运行时校验。
 
 #### Scenario: 合法图谱快照通过校验
 - **WHEN** 输入包含有效 `clusters`、`nodes`、`edges` 与 `activeNodeId` 的工作区图谱对象
@@ -34,3 +34,25 @@
 #### Scenario: 源码引入彩色 Emoji 被语法树规则阻断
 - **WHEN** 任意 `src/**/*.ts` 字符串字面量包含被禁止的彩色 Emoji 字符
 - **THEN** `ast-grep scan` 命中 `no-colored-emoji-ui` 规则并返回非零退出码
+
+### Requirement: 宿主桥接契约与原子化本地持久化
+系统 SHALL 通过 `src/contracts/bridge.schema.ts` 使用 TypeBox 锁死宿主桥接消息、会话切换与提示词输出契约；工作区图谱持久化 MUST 原子写入 `<workspace>/.dsh-knowledge/graph.json`（先写临时文件再替换），读写两侧均执行 Schema 校验；当宿主原生会话或 LLM 接口不可用时，隔离适配层 MUST 无缝降级到本地持久化与确定性回退实现。
+
+#### Scenario: 原子读写工作区图谱快照
+- **WHEN** 将合法的 `WorkspaceGraph` 保存到工作区 `.dsh-knowledge/graph.json` 后重新加载
+- **THEN** 加载结果与保存快照深度一致且不残留临时文件
+
+#### Scenario: 宿主不可用时适配层平滑降级
+- **WHEN** 插件在未注入原生 DSH `sessions` 或 `llm` 服务的环境下初始化
+- **THEN** `LocalFallbackHostAdapter` 接管会话创建、切换与持久化且不抛出未捕获异常
+
+### Requirement: 一键完整撤退与 5 档流体分栏响应式形态
+系统 SHALL 提供 `CORTEX.CV [ON/OFF]` 电源开关与右侧流体分栏宽度自适应机制：关闭插件时隐藏光学监视腔与正文识词下划线并完全休眠渲染循环；右侧分栏宽度 SHALL 按 `<165px`（`spine`，拖动 `<150px` 自动吸附 `48px`）、`165px–299px`（`xs`）、`300px–419px`（`sm`）、`420px–619px`（`md`）、`>=620px`（`xl`）连续映射至 `data-tier`，左侧会话栏仅展示各 Sector 的 `ORIGIN` 起源母体并支持实时检索过滤。
+
+#### Scenario: 分栏宽度精确映射到 5 档形态与脊柱吸附
+- **WHEN** 右侧分栏宽度依次设置为 `48px`、`140px`、`240px`、`360px`、`496px`、`680px`
+- **THEN** 响应式档位分别解析为 `spine`、`spine`（吸附 `48px`）、`xs`、`sm`、`md`、`xl`
+
+#### Scenario: 左侧栏收敛仅展示 ORIGIN 节点
+- **WHEN** 工作区包含多个扇区及衍生子节点
+- **THEN** 左侧会话栏仅渲染 `isRoot === true` 的起源母体节点并显示各扇区总节点数徽标

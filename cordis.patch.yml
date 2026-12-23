@@ -1,0 +1,6 @@
+# CORTEX.CV DSH Cordis bundle patch
+# Mounts the host persistence & prompt-governance plugin; client UI composes via package.json dsh.client
+- insert:
+    - id: cortex-cv
+      name: 'dsh-explore'
+      config: {}

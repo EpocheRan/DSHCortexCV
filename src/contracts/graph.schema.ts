@@ -63,10 +63,42 @@ export const WorkspaceGraphSchema = Type.Object(
   { additionalProperties: false },
 );
 
+export const ChatMessageSchema = Type.Object(
+  {
+    id: Type.String({ minLength: 1 }),
+    role: Type.Union([Type.Literal('user'), Type.Literal('assistant')]),
+    text: Type.String(),
+    createdAt: Type.Integer({ minimum: 0 }),
+    concepts: Type.Optional(
+      Type.Array(
+        Type.Object(
+          {
+            term: Type.String({ minLength: 1 }),
+            reason: Type.String(),
+          },
+          { additionalProperties: false },
+        ),
+      ),
+    ),
+  },
+  { additionalProperties: false },
+);
+
+export const SessionTranscriptSchema = Type.Object(
+  {
+    sessionId: Type.String({ minLength: 1 }),
+    quickAsk: Type.Optional(Type.String()),
+    messages: Type.Array(ChatMessageSchema),
+  },
+  { additionalProperties: false },
+);
+
 export type SectorCluster = Static<typeof SectorClusterSchema>;
 export type GraphNode = Static<typeof GraphNodeSchema>;
 export type GraphEdge = Static<typeof GraphEdgeSchema>;
 export type WorkspaceGraph = Static<typeof WorkspaceGraphSchema>;
+export type ChatMessage = Static<typeof ChatMessageSchema>;
+export type SessionTranscript = Static<typeof SessionTranscriptSchema>;
 
 export function assertValidWorkspaceGraph(input: unknown): WorkspaceGraph {
   if (Value.Check(WorkspaceGraphSchema, input)) {
@@ -78,6 +110,16 @@ export function assertValidWorkspaceGraph(input: unknown): WorkspaceGraph {
   throw new Error(`WorkspaceGraph contract violation: ${issues}`);
 }
 
+export function assertValidSessionTranscript(input: unknown): SessionTranscript {
+  if (Value.Check(SessionTranscriptSchema, input)) {
+    return input;
+  }
+  const issues = [...Value.Errors(SessionTranscriptSchema, input)]
+    .map((err) => `${err.path || '/'}: ${err.message}`)
+    .join('; ');
+  throw new Error(`SessionTranscript contract violation: ${issues}`);
+}
+
 export function isEphemeralNode(
   node: GraphNode,
   allNodes: readonly GraphNode[],
@@ -86,4 +128,67 @@ export function isEphemeralNode(
     return false;
   }
   return !allNodes.some((candidate) => candidate.parent === node.id);
+}
+
+export function computeNodeDepth(
+  node: GraphNode,
+  nodeMap: ReadonlyMap<string, GraphNode>,
+): number {
+  let depth = 0;
+  let cur: GraphNode | undefined = node;
+  const visited = new Set<string>();
+  while (cur && cur.parent !== null) {
+    if (visited.has(cur.id)) break;
+    visited.add(cur.id);
+    depth += 1;
+    cur = nodeMap.get(cur.parent);
+  }
+  return depth;
+}
+
+export function isHiddenByFold(
+  node: GraphNode,
+  nodeMap: ReadonlyMap<string, GraphNode>,
+): boolean {
+  let cur: GraphNode | undefined = node;
+  const visited = new Set<string>();
+  while (cur && cur.parent !== null) {
+    if (visited.has(cur.id)) break;
+    visited.add(cur.id);
+    const parentNode = nodeMap.get(cur.parent);
+    if (parentNode?.folded) return true;
+    cur = parentNode;
+  }
+  return false;
+}
+
+export function getNodeChildrenCount(
+  nodeId: string,
+  allNodes: readonly GraphNode[],
+): number {
+  let count = 0;
+  for (const n of allNodes) {
+    if (n.parent === nodeId) count += 1;
+  }
+  return count;
+}
+
+export function getNodeCrossCount(
+  nodeId: string,
+  allEdges: readonly GraphEdge[],
+): number {
+  let count = 0;
+  for (const e of allEdges) {
+    if (e.cross && (e.from === nodeId || e.to === nodeId)) count += 1;
+  }
+  return count;
+}
+
+export function estimateTranscriptTokens(transcript: SessionTranscript | undefined): number {
+  if (!transcript || transcript.messages.length === 0) return 16;
+  let chars = 0;
+  for (const m of transcript.messages) {
+    chars += m.text.trim().length;
+  }
+  return Math.max(16, Math.round(chars * 1.45));
 }

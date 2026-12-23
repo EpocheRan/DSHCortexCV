@@ -1,0 +1,583 @@
+import {
+  assertValidWorkspaceGraph,
+  computeNodeDepth,
+  estimateTranscriptTokens,
+  getNodeChildrenCount,
+  getNodeCrossCount,
+  isEphemeralNode,
+  isHiddenByFold,
+  type ChatMessage,
+  type GraphEdge,
+  type GraphNode,
+  type SectorCluster,
+  type SessionTranscript,
+  type WorkspaceGraph,
+} from '../contracts/graph.schema.js';
+import type { ExtractedConcept } from '../contracts/bridge.schema.js';
+import { findCleanLocalPosition } from './layout.js';
+
+export type CortexStoreListener = (event: CortexStoreChangeEvent) => void;
+
+export interface CortexStoreChangeEvent {
+  readonly kind:
+    | 'hydrate'
+    | 'teleport'
+    | 'spawn'
+    | 'turn'
+    | 'concepts'
+    | 'pin'
+    | 'fold'
+    | 'edge'
+    | 'gc'
+    | 'prune'
+    | 'cluster-fold'
+    | 'sector-create';
+  readonly prevNodeId?: string | null;
+  readonly activeNodeId: string;
+  readonly affectedIds?: readonly string[];
+}
+
+export interface SpawnNodeOptions {
+  readonly term: string;
+  readonly spawnKind: string;
+  readonly initialAssistantText?: string;
+  readonly quickAsk?: string;
+  readonly sessionId?: string;
+  readonly concepts?: readonly ExtractedConcept[];
+}
+
+export interface SpawnNodeResult {
+  readonly created: boolean;
+  readonly node: GraphNode;
+  readonly prevNodeId: string;
+}
+
+export class CortexStore {
+  private graph: WorkspaceGraph;
+  private transcripts: Map<string, SessionTranscript>;
+  private prevVisitedNodeId: string | null = null;
+  private listeners = new Set<CortexStoreListener>();
+  private edgeSeq: number;
+  private nodeSeq: number;
+
+  constructor(
+    initialGraph: WorkspaceGraph,
+    initialTranscripts: Readonly<Record<string, SessionTranscript>> = {},
+  ) {
+    this.graph = assertValidWorkspaceGraph(structuredClone(initialGraph));
+    this.transcripts = new Map(
+      Object.entries(initialTranscripts).map(([sid, tr]) => [sid, structuredClone(tr)]),
+    );
+    this.edgeSeq = this.graph.edges.length + 1;
+    this.nodeSeq = this.graph.nodes.length + 1;
+  }
+
+  subscribe(listener: CortexStoreListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emit(event: CortexStoreChangeEvent): void {
+    for (const listener of this.listeners) {
+      listener(event);
+    }
+  }
+
+  getGraph(): WorkspaceGraph {
+    return this.graph;
+  }
+
+  getSnapshot(): { graph: WorkspaceGraph; transcripts: Record<string, SessionTranscript> } {
+    const transcriptsObj: Record<string, SessionTranscript> = {};
+    for (const [sid, tr] of this.transcripts.entries()) {
+      transcriptsObj[sid] = structuredClone(tr);
+    }
+    return {
+      graph: assertValidWorkspaceGraph(structuredClone(this.graph)),
+      transcripts: transcriptsObj,
+    };
+  }
+
+  hydrate(
+    graph: WorkspaceGraph,
+    transcripts: Readonly<Record<string, SessionTranscript>>,
+  ): void {
+    this.graph = assertValidWorkspaceGraph(structuredClone(graph));
+    this.transcripts = new Map(
+      Object.entries(transcripts).map(([sid, tr]) => [sid, structuredClone(tr)]),
+    );
+    this.prevVisitedNodeId = null;
+    this.emit({ kind: 'hydrate', activeNodeId: this.graph.activeNodeId });
+  }
+
+  getNodeMap(): Map<string, GraphNode> {
+    return new Map(this.graph.nodes.map((n) => [n.id, n]));
+  }
+
+  getNode(id: string): GraphNode | undefined {
+    return this.graph.nodes.find((n) => n.id === id);
+  }
+
+  getActiveNode(): GraphNode {
+    const active = this.getNode(this.graph.activeNodeId) ?? this.graph.nodes[0];
+    if (!active) {
+      throw new Error('WorkspaceGraph has no nodes');
+    }
+    return active;
+  }
+
+  getPrevVisitedNode(): GraphNode | null {
+    if (!this.prevVisitedNodeId) return null;
+    const hit = this.getNode(this.prevVisitedNodeId);
+    if (!hit || hit.id === this.graph.activeNodeId) return null;
+    return hit;
+  }
+
+  getCluster(clusterId: string): SectorCluster | undefined {
+    return this.graph.clusters[clusterId];
+  }
+
+  getClusters(): SectorCluster[] {
+    return Object.values(this.graph.clusters).sort((a, b) => a.idx - b.idx);
+  }
+
+  getClusterNodes(clusterId: string): GraphNode[] {
+    return this.graph.nodes.filter((n) => n.cluster === clusterId);
+  }
+
+  getRootNodes(query = ''): GraphNode[] {
+    const q = query.trim().toLowerCase();
+    return this.graph.nodes
+      .filter((n) => {
+        if (!n.isRoot) return false;
+        if (!q) return true;
+        const cl = this.graph.clusters[n.cluster];
+        return (
+          n.id.toLowerCase().includes(q) ||
+          n.title.toLowerCase().includes(q) ||
+          (cl?.code.toLowerCase().includes(q) ?? false) ||
+          (cl?.shortName.toLowerCase().includes(q) ?? false)
+        );
+      })
+      .sort((a, b) => {
+        const ca = this.graph.clusters[a.cluster]?.idx ?? 9999;
+        const cb = this.graph.clusters[b.cluster]?.idx ?? 9999;
+        return ca - cb;
+      });
+  }
+
+  getTranscript(sessionId: string): SessionTranscript {
+    const existing = this.transcripts.get(sessionId);
+    if (existing) return existing;
+    const blank: SessionTranscript = { sessionId, messages: [] };
+    this.transcripts.set(sessionId, blank);
+    return blank;
+  }
+
+  getNodeMetrics(nodeId: string): {
+    depth: number;
+    ephemeral: boolean;
+    hiddenByFold: boolean;
+    childrenCount: number;
+    crossCount: number;
+    tokenEstimate: number;
+    messageCount: number;
+  } {
+    const nodeMap = this.getNodeMap();
+    const node = nodeMap.get(nodeId);
+    if (!node) {
+      return {
+        depth: 0,
+        ephemeral: false,
+        hiddenByFold: false,
+        childrenCount: 0,
+        crossCount: 0,
+        tokenEstimate: 0,
+        messageCount: 0,
+      };
+    }
+    const transcript = this.transcripts.get(node.sessionId);
+    return {
+      depth: computeNodeDepth(node, nodeMap),
+      ephemeral: isEphemeralNode(node, this.graph.nodes),
+      hiddenByFold: isHiddenByFold(node, nodeMap),
+      childrenCount: getNodeChildrenCount(node.id, this.graph.nodes),
+      crossCount: getNodeCrossCount(node.id, this.graph.edges),
+      tokenEstimate: estimateTranscriptTokens(transcript),
+      messageCount: transcript?.messages.length ?? 0,
+    };
+  }
+
+  teleportTo(targetId: string): { changed: boolean; prevNodeId: string; switchedCluster: boolean } {
+    const target = this.getNode(targetId);
+    const prev = this.getActiveNode();
+    if (!target) {
+      return { changed: false, prevNodeId: prev.id, switchedCluster: false };
+    }
+    // Unfold any collapsed ancestors so target becomes visible
+    let cursor: GraphNode | undefined = target;
+    while (cursor && cursor.parent !== null) {
+      const parentNode = this.getNode(cursor.parent);
+      if (parentNode && parentNode.folded) {
+        parentNode.folded = false;
+      }
+      cursor = parentNode;
+    }
+
+    const switchedCluster = prev.cluster !== target.cluster;
+    if (prev.id !== target.id) {
+      this.prevVisitedNodeId = prev.id;
+    }
+    this.graph.activeNodeId = target.id;
+    this.emit({ kind: 'teleport', prevNodeId: prev.id, activeNodeId: target.id });
+    return { changed: prev.id !== target.id, prevNodeId: prev.id, switchedCluster };
+  }
+
+  jumpBackPrev(): boolean {
+    const prev = this.getPrevVisitedNode();
+    if (!prev) return false;
+    this.teleportTo(prev.id);
+    return true;
+  }
+
+  spawnOrTeleport(options: SpawnNodeOptions): SpawnNodeResult {
+    const cleanTerm = options.term.trim();
+    const prev = this.getActiveNode();
+    if (!cleanTerm) {
+      return { created: false, node: prev, prevNodeId: prev.id };
+    }
+
+    const existing = this.getNode(cleanTerm);
+    if (existing) {
+      this.teleportTo(existing.id);
+      return { created: false, node: existing, prevNodeId: prev.id };
+    }
+
+    const clusterPeers = this.getClusterNodes(prev.cluster);
+    const [lx, ly] = findCleanLocalPosition(prev, clusterPeers);
+    const now = Date.now();
+    const nextCodeNum = clusterPeers.length + 1;
+    const code = `N-${String(nextCodeNum).padStart(2, '0')}`;
+    const sessionId = options.sessionId ?? `sess-${prev.cluster}-${this.nodeSeq++}-${now}`;
+
+    const relGX = Math.max(-120, Math.min(120, Math.round((lx - 194) * 0.65)));
+    const relGY = Math.max(-60, Math.min(115, Math.round((ly - 210) * 0.52)));
+
+    const newNode: GraphNode = {
+      id: cleanTerm,
+      sessionId,
+      code,
+      cluster: prev.cluster,
+      isRoot: false,
+      parent: prev.id,
+      title: `${cleanTerm}（0轮待定节点 · 未追问）`,
+      lx,
+      ly,
+      relGX,
+      relGY,
+      userTurns: 0,
+      pinned: false,
+      folded: false,
+      spawnKind: options.spawnKind,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const newEdge: GraphEdge = {
+      id: `e-${String(this.edgeSeq++).padStart(3, '0')}`,
+      from: prev.id,
+      to: newNode.id,
+      label: options.spawnKind,
+      cross: false,
+    };
+
+    // Expand cluster envelope if needed
+    const cl = this.graph.clusters[prev.cluster];
+    if (cl) {
+      cl.w = Math.max(cl.w, Math.abs(relGX) * 2 + 168);
+      cl.h = Math.max(cl.h, Math.abs(relGY) * 2 + 120);
+    }
+
+    this.graph.nodes.push(newNode);
+    this.graph.edges.push(newEdge);
+
+    const initialText =
+      options.initialAssistantText ??
+      `【全新独立会话 · 0轮待定】已就「${cleanTerm}」隔离出独立上下文（分化自 ${prev.id}）。直接追问或点击「钉住固化」即可转为存活节点。`;
+
+    const msg: ChatMessage = {
+      id: `m-${sessionId}-init`,
+      role: 'assistant',
+      text: initialText,
+      createdAt: now,
+      ...(options.concepts && options.concepts.length > 0
+        ? { concepts: [...options.concepts] }
+        : { concepts: [{ term: prev.id, reason: '返回来源父节点' }] }),
+    };
+
+    this.transcripts.set(sessionId, {
+      sessionId,
+      quickAsk: options.quickAsk ?? `关于「${cleanTerm}」，能结合直觉案例再展开一步吗？`,
+      messages: [msg],
+    });
+
+    this.prevVisitedNodeId = prev.id;
+    this.graph.activeNodeId = newNode.id;
+    this.emit({
+      kind: 'spawn',
+      prevNodeId: prev.id,
+      activeNodeId: newNode.id,
+      affectedIds: [newNode.id],
+    });
+    return { created: true, node: newNode, prevNodeId: prev.id };
+  }
+
+  recordUserTurn(
+    nodeId: string,
+    userText: string,
+    assistantText: string,
+    concepts?: readonly ExtractedConcept[],
+  ): { stabilized: boolean; assistantMessageId: string } {
+    const node = this.getNode(nodeId);
+    if (!node) {
+      throw new Error(`Node not found: ${nodeId}`);
+    }
+    const wasEphemeral = isEphemeralNode(node, this.graph.nodes);
+    const now = Date.now();
+    const tr = this.getTranscript(node.sessionId);
+
+    const userMsg: ChatMessage = {
+      id: `m-${node.sessionId}-u-${tr.messages.length + 1}`,
+      role: 'user',
+      text: userText,
+      createdAt: now,
+    };
+    const assistantMsgId = `m-${node.sessionId}-a-${tr.messages.length + 2}`;
+    const assistantMsg: ChatMessage = {
+      id: assistantMsgId,
+      role: 'assistant',
+      text: assistantText,
+      createdAt: now + 1,
+      ...(concepts && concepts.length > 0 ? { concepts: [...concepts] } : {}),
+    };
+
+    tr.messages.push(userMsg, assistantMsg);
+    node.userTurns += 1;
+    node.updatedAt = now;
+    node.title = node.title.replace(/（0轮[^）]*）/, '（独立节点会话）');
+
+    const parentEdge = this.graph.edges.find((e) => e.to === node.id && !e.cross);
+    if (parentEdge && (parentEdge.label.includes('0轮') || parentEdge.label.includes('速查'))) {
+      parentEdge.label = '点词固化';
+    }
+
+    this.emit({ kind: 'turn', activeNodeId: this.graph.activeNodeId, affectedIds: [node.id] });
+    return { stabilized: wasEphemeral && !isEphemeralNode(node, this.graph.nodes), assistantMessageId: assistantMsgId };
+  }
+
+  attachAssistantConcepts(
+    nodeId: string,
+    messageId: string,
+    concepts: readonly ExtractedConcept[],
+  ): void {
+    const node = this.getNode(nodeId);
+    if (!node) return;
+    const tr = this.transcripts.get(node.sessionId);
+    if (!tr) return;
+    const msg = tr.messages.find((m) => m.id === messageId);
+    if (!msg) return;
+    msg.concepts = [...concepts];
+    this.emit({ kind: 'concepts', activeNodeId: this.graph.activeNodeId, affectedIds: [nodeId] });
+  }
+
+  togglePin(nodeId = this.graph.activeNodeId): boolean {
+    const node = this.getNode(nodeId);
+    if (!node || node.isRoot) return false;
+    node.pinned = !node.pinned;
+    node.updatedAt = Date.now();
+    const pe = this.graph.edges.find((e) => e.to === node.id && !e.cross);
+    if (pe) {
+      pe.label = node.pinned ? '钉住留存' : (node.spawnKind ?? '0轮速查');
+    }
+    this.emit({ kind: 'pin', activeNodeId: this.graph.activeNodeId, affectedIds: [node.id] });
+    return node.pinned;
+  }
+
+  toggleFold(nodeId = this.graph.activeNodeId): boolean {
+    const node = this.getNode(nodeId);
+    if (!node || getNodeChildrenCount(node.id, this.graph.nodes) === 0) return false;
+    node.folded = !node.folded;
+    node.updatedAt = Date.now();
+    this.emit({ kind: 'fold', activeNodeId: this.graph.activeNodeId, affectedIds: [node.id] });
+    return node.folded;
+  }
+
+  addManualEdge(fromId: string, toId: string, label = '手动连线'): GraphEdge | null {
+    if (fromId === toId) return null;
+    const a = this.getNode(fromId);
+    const b = this.getNode(toId);
+    if (!a || !b) return null;
+
+    const exists = this.graph.edges.some(
+      (e) => (e.from === fromId && e.to === toId) || (e.from === toId && e.to === fromId),
+    );
+    if (exists) return null;
+
+    const edge: GraphEdge = {
+      id: `e-${String(this.edgeSeq++).padStart(3, '0')}`,
+      from: fromId,
+      to: toId,
+      label,
+      cross: a.cluster !== b.cluster,
+    };
+    this.graph.edges.push(edge);
+    this.emit({
+      kind: 'edge',
+      activeNodeId: this.graph.activeNodeId,
+      affectedIds: [fromId, toId],
+    });
+    return edge;
+  }
+
+  runAutoGC(clusterId?: string): string[] {
+    const targetCluster = clusterId ?? this.getActiveNode().cluster;
+    const victims = this.graph.nodes
+      .filter((n) => n.cluster === targetCluster && isEphemeralNode(n, this.graph.nodes))
+      .map((n) => n.id);
+    if (victims.length === 0) return [];
+
+    const victimSet = new Set(victims);
+    this.graph.nodes = this.graph.nodes.filter((n) => !victimSet.has(n.id));
+    this.graph.edges = this.graph.edges.filter(
+      (e) => !victimSet.has(e.from) && !victimSet.has(e.to),
+    );
+
+    if (!this.getNode(this.graph.activeNodeId)) {
+      const cl = this.graph.clusters[targetCluster];
+      if (cl) this.graph.activeNodeId = cl.rootId;
+    }
+
+    this.emit({ kind: 'gc', activeNodeId: this.graph.activeNodeId, affectedIds: victims });
+    return victims;
+  }
+
+  pruneActiveNode(nodeId = this.graph.activeNodeId): string[] {
+    const target = this.getNode(nodeId);
+    if (!target || target.isRoot) return [];
+
+    const fallback = target.parent ?? this.graph.clusters[target.cluster]?.rootId ?? this.graph.activeNodeId;
+    const toDelete = new Set<string>([target.id]);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const candidate of this.graph.nodes) {
+        if (candidate.parent !== null && toDelete.has(candidate.parent) && !toDelete.has(candidate.id)) {
+          toDelete.add(candidate.id);
+          changed = true;
+        }
+      }
+    }
+
+    this.graph.nodes = this.graph.nodes.filter((n) => !toDelete.has(n.id));
+    this.graph.edges = this.graph.edges.filter(
+      (e) => !toDelete.has(e.from) && !toDelete.has(e.to),
+    );
+    this.graph.activeNodeId = fallback;
+
+    const deleted = [...toDelete];
+    this.emit({ kind: 'prune', activeNodeId: this.graph.activeNodeId, affectedIds: deleted });
+    return deleted;
+  }
+
+  toggleClusterFold(clusterId: string): boolean {
+    const cl = this.graph.clusters[clusterId];
+    if (!cl) return false;
+    cl.collapsed = !cl.collapsed;
+    this.emit({
+      kind: 'cluster-fold',
+      activeNodeId: this.graph.activeNodeId,
+      affectedIds: [clusterId],
+    });
+    return cl.collapsed;
+  }
+
+  setClusterCollapsed(clusterId: string, collapsed: boolean): void {
+    const cl = this.graph.clusters[clusterId];
+    if (!cl || cl.collapsed === collapsed) return;
+    cl.collapsed = collapsed;
+    this.emit({
+      kind: 'cluster-fold',
+      activeNodeId: this.graph.activeNodeId,
+      affectedIds: [clusterId],
+    });
+  }
+
+  createSector(rootName: string, shortName: string, enTag: string): SectorCluster {
+    const clusters = this.getClusters();
+    const nextIdx = (clusters[clusters.length - 1]?.idx ?? 0) + 1;
+    const id = `c${nextIdx}`;
+    const code = `C-${String(nextIdx).padStart(2, '0')}`;
+    const cleanRoot = rootName.trim() || `课题-${nextIdx}`;
+    const finalRootId = this.getNode(cleanRoot) ? `${cleanRoot}-${nextIdx}` : cleanRoot;
+    const sessionId = `sess-${id}-root`;
+    const now = Date.now();
+
+    const cl: SectorCluster = {
+      id,
+      idx: nextIdx,
+      code,
+      shortName: shortName.trim() || finalRootId,
+      enTag: enTag.trim().toUpperCase() || `SEC-${nextIdx}`,
+      slogan: `${enTag.trim().toUpperCase() || `SEC-${nextIdx}`} // ${shortName.trim() || finalRootId}`,
+      rootId: finalRootId,
+      collapsed: false,
+      w: 280,
+      h: 186,
+    };
+
+    const rootNode: GraphNode = {
+      id: finalRootId,
+      sessionId,
+      code: 'N-01',
+      cluster: id,
+      isRoot: true,
+      parent: null,
+      title: `${finalRootId}（起源母体会话）`,
+      lx: 204,
+      ly: 120,
+      relGX: 0,
+      relGY: -42,
+      userTurns: 0,
+      pinned: false,
+      folded: false,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    this.graph.clusters[id] = cl;
+    this.graph.nodes.push(rootNode);
+    this.transcripts.set(sessionId, {
+      sessionId,
+      quickAsk: `请给出「${finalRootId}」的核心框架与最值得下钻的 3 个方向。`,
+      messages: [
+        {
+          id: `m-${sessionId}-init`,
+          role: 'assistant',
+          text: `[${code} ORIGIN] 已建立新主题扇区「${finalRootId}」。开始提问以展开拓扑图谱。`,
+          createdAt: now,
+        },
+      ],
+    });
+
+    this.prevVisitedNodeId = this.graph.activeNodeId;
+    this.graph.activeNodeId = rootNode.id;
+    this.emit({
+      kind: 'sector-create',
+      activeNodeId: rootNode.id,
+      affectedIds: [id, rootNode.id],
+    });
+    return cl;
+  }
+}
