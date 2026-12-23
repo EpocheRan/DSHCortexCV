@@ -1,0 +1,132 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import {
+  ConceptBranchController,
+  CortexStore,
+  createSeedWorkspace,
+  renderHighlightedTextHtml,
+  segmentHighlightedText,
+} from '../dist/index.js';
+
+test('Stage 3: inline concept highlighter separates existing nodes (cyan) vs unspawned terms (red dashed) & escapes HTML', () => {
+  const existing = new Set(['黑洞', '测地线', '全息原理']);
+  const text = '穿过 <script>事件视界</script> 后，光线沿测地线坠落，并与全息原理产生面积律联系。';
+  const concepts = [
+    { term: '事件视界', reason: '因果单向边界' },
+    { term: '测地线', reason: '弯曲时空惯性线' },
+    { term: '全息原理', reason: '跨区边界面积律' },
+  ];
+
+  const segments = segmentHighlightedText(text, concepts, existing, '黑洞');
+  assert.ok(segments.some((s) => s.kind === 'spawn' && s.term === '事件视界'));
+  assert.ok(segments.some((s) => s.kind === 'exists' && s.term === '测地线'));
+  assert.ok(segments.some((s) => s.kind === 'exists' && s.term === '全息原理'));
+
+  const html = renderHighlightedTextHtml(text, concepts, existing, '黑洞');
+  assert.doesNotMatch(html, /<script>/);
+  assert.match(html, /&lt;script&gt;/);
+  assert.match(html, /class="term term-spawn" data-term="事件视界"/);
+  assert.match(html, /class="term term-exists" data-term="测地线"/);
+  assert.match(html, /class="term term-exists" data-term="全息原理"/);
+});
+
+test('Stage 3: selection branching avoids collisions and routes strictly through cortex.origin-anchor', async () => {
+  const { graph, transcripts } = createSeedWorkspace('stage3-branch-ws');
+  const store = new CortexStore(graph, transcripts);
+
+  const renderedPromptIds = [];
+  const mockLlm = async (rendered) => {
+    renderedPromptIds.push(rendered.id);
+    return `【受控锚定回复】已隔离探讨「${rendered.id}」。`;
+  };
+
+  const controller = new ConceptBranchController(store, mockLlm);
+
+  // Branch 3 new concepts from 黑洞 without colliding
+  const terms = ['事件视界', '史瓦西半径', '克尔旋转黑洞'];
+  const coords = [];
+  for (const term of terms) {
+    store.teleportTo('黑洞');
+    const res = await controller.branchOrTeleport(term, '划词分化', `摘录自正文：${term}`);
+    assert.equal(res.created, true);
+    assert.equal(res.promptId, 'cortex.origin-anchor');
+    const node = store.getNode(term);
+    assert.ok(node);
+    coords.push([node.lx, node.ly]);
+  }
+  assert.deepEqual(renderedPromptIds, [
+    'cortex.origin-anchor',
+    'cortex.origin-anchor',
+    'cortex.origin-anchor',
+  ]);
+
+  // Verify no two newly spawned nodes overlap tightly
+  for (let i = 0; i < coords.length; i++) {
+    for (let j = i + 1; j < coords.length; j++) {
+      const dx = Math.abs(coords[i][0] - coords[j][0]);
+      const dy = Math.abs(coords[i][1] - coords[j][1]);
+      assert.ok(dx >= 100 || dy >= 50, `Nodes ${i} and ${j} collided: (${dx}, ${dy})`);
+    }
+  }
+
+  // Clicking an existing cross-sector node teleports rather than duplicating
+  const nodeCountBefore = store.getGraph().nodes.length;
+  const teleportRes = await controller.branchOrTeleport('全息原理', '点词分化');
+  assert.equal(teleportRes.created, false);
+  assert.equal(teleportRes.nodeId, '全息原理');
+  assert.equal(store.getActiveNode().id, '全息原理');
+  assert.equal(store.getGraph().nodes.length, nodeCountBefore);
+});
+
+test('Stage 3: async post-reply concept extraction & cross-sector bridge discovery use controlled prompts + fallback', async () => {
+  const { graph, transcripts } = createSeedWorkspace('stage3-extract-ws');
+  const store = new CortexStore(graph, transcripts);
+
+  // 1. Live LLM JSON response path
+  const liveController = new ConceptBranchController(store, async (rendered) => {
+    if (rendered.id === 'cortex.concept-extract') {
+      return JSON.stringify([
+        { term: '史瓦西半径', reason: '静态黑洞临界半径' },
+        { term: '全息原理', reason: '跨区边界面积律' },
+      ]);
+    }
+    if (rendered.id === 'cortex.cross-sector-bridge') {
+      return JSON.stringify([
+        { targetNodeId: '信息熵', label: '熵面积等价', confidence: 0.91 },
+      ]);
+    }
+    return '';
+  });
+
+  const turn = store.recordUserTurn(
+    '黑洞',
+    '为什么史瓦西半径与全息原理有关？',
+    '当物质坍缩进史瓦西半径后，表面积通过全息原理对应边界自由度与信息熵。',
+  );
+  const extracted = await liveController.extractConceptsAsync(
+    '黑洞',
+    turn.assistantMessageId,
+    '当物质坍缩进史瓦西半径后，表面积通过全息原理对应边界自由度与信息熵。',
+  );
+  assert.equal(extracted.promptId, 'cortex.concept-extract');
+  assert.equal(extracted.usedFallback, false);
+  assert.equal(extracted.concepts.length, 2);
+
+  const bridges = await liveController.discoverCrossSectorBridges('黑洞');
+  assert.equal(bridges.promptId, 'cortex.cross-sector-bridge');
+  assert.equal(bridges.usedFallback, false);
+  assert.equal(bridges.suggestions[0]?.targetNodeId, '信息熵');
+
+  // 2. Deterministic offline fallback path (no LLM provided)
+  const fallbackController = new ConceptBranchController(store);
+  const fallbackRes = await fallbackController.extractConceptsAsync(
+    '黑洞',
+    turn.assistantMessageId,
+    '在事件视界附近，测地线偏离与霍金辐射共同揭示黑洞信息悖论。',
+  );
+  assert.equal(fallbackRes.promptId, 'cortex.concept-extract');
+  assert.equal(fallbackRes.usedFallback, true);
+  assert.ok(fallbackRes.concepts.some((c) => c.term === '事件视界'));
+  assert.ok(fallbackRes.concepts.some((c) => c.term === '测地线'));
+});

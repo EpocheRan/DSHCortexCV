@@ -168,6 +168,16 @@ export {
 } from './ui/local-visor.js';
 
 export {
+  ConceptBranchController,
+  bindSelectionActionPill,
+  renderHighlightedTextHtml,
+  segmentHighlightedText,
+  type ConceptBranchResult,
+  type HighlightSegment,
+  type SelectionPillController,
+} from './ui/concept-engine.js';
+
+export {
   PromptDefinitionSchema,
   PromptModelTierSchema,
   PromptOutputContractSchema,
