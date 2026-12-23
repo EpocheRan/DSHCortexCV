@@ -1,0 +1,179 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import {
+  CortexStore,
+  buildCVPolyline,
+  buildSemanticMatrix3x3Svg,
+  buildTurnGaugeBarsSvg,
+  buildWaferBank,
+  createSeedWorkspace,
+  evalPolyline,
+  renderCrossSectorStubSvg,
+  renderDynamicRulersMarkup,
+  renderPhysicalCVEdgeSvg,
+  renderPhysicalCVNodeSvg,
+  renderReticleSvgMarkup,
+  renderWaferBadgeSvgInner,
+} from '../dist/index.js';
+
+test('Stage 2: 5-channel node card encodes 138x52 root / 126x46 child, 4-bar turn gauge, and 3x3 semantic matrix', () => {
+  const { graph, transcripts } = createSeedWorkspace('stage2-ws');
+  const store = new CortexStore(graph, transcripts);
+
+  const root = store.getNode('黑洞');
+  assert.ok(root);
+  const rootSvg = renderPhysicalCVNodeSvg(root, store.getNodeMetrics(root.id), root.id, true);
+  assert.match(rootSvg, /width="138" height="52"/);
+  assert.match(rootSvg, /ACTIVE \/\/ L0/);
+  assert.match(rootSvg, /cv-scan-sweep/);
+
+  const child = store.getNode('测地线');
+  assert.ok(child);
+  store.toggleFold('测地线');
+  const childSvg = renderPhysicalCVNodeSvg(child, store.getNodeMetrics(child.id), root.id, false);
+  assert.match(childSvg, /width="126" height="46"/);
+  assert.match(childSvg, /\+2 封装/);
+
+  // 4-bar gauge: 2 turns lights 2 of 4 bars
+  const gaugeSvg = buildTurnGaugeBarsSvg(2, 10, 10, '#2ce6a8');
+  const litBars = (gaugeSvg.match(/opacity="0\.96"/g) ?? []).length;
+  const dimBars = (gaugeSvg.match(/opacity="0\.18"/g) ?? []).length;
+  assert.equal(litBars, 2);
+  assert.equal(dimBars, 2);
+
+  // 3x3 matrix: depth=1 (2 lit), userTurns=2 (2 lit), kids=1 & cross=1 (2 lit) => 6 lit, 3 dim
+  const matSvg = buildSemanticMatrix3x3Svg(
+    { depth: 1, childrenCount: 1, crossCount: 1 },
+    2,
+    0,
+    0,
+    3.1,
+    '#2ce6a8',
+  );
+  assert.equal((matSvg.match(/opacity="0\.95"/g) ?? []).length, 6);
+  assert.equal((matSvg.match(/opacity="0\.16"/g) ?? []).length, 3);
+});
+
+test('Stage 2: reticle draws ONLY left/right micro horizontal aim lines and pulse packet during slew', () => {
+  const poly = buildCVPolyline(194, 116, 52, 112, 248, 46);
+  const mid = evalPolyline(poly.pts, 0.5);
+  assert.ok(Number.isFinite(mid[0]) && Number.isFinite(mid[1]));
+
+  const slewingMarkup = renderReticleSvgMarkup(
+    {
+      x: 150,
+      y: 180,
+      w: 126,
+      h: 46,
+      tx: 112,
+      ty: 248,
+      tw: 126,
+      th: 46,
+      spread: 8,
+      packetT: 0.45,
+      polyPts: poly.pts,
+    },
+    78,
+  );
+
+  // Left and right micro aim lines present with stroke-width="1.4"
+  assert.match(slewingMarkup, /class="reticle-aim-h-left"[^>]*stroke-width="1\.4"/);
+  assert.match(slewingMarkup, /class="reticle-aim-h-right"[^>]*stroke-width="1\.4"/);
+  assert.equal((slewingMarkup.match(/stroke-width="1\.4"/g) ?? []).length, 2);
+  assert.match(slewingMarkup, /SLEW Δ078px/);
+  assert.match(slewingMarkup, /class="reticle-pulse-packet"/);
+
+  const settledMarkup = renderReticleSvgMarkup(
+    {
+      x: 112,
+      y: 248,
+      w: 126,
+      h: 46,
+      tx: 112,
+      ty: 248,
+      tw: 126,
+      th: 46,
+      spread: 0,
+      packetT: 1,
+      polyPts: null,
+    },
+    0,
+  );
+  assert.match(settledMarkup, /XY \[112, 248\]/);
+  assert.doesNotMatch(settledMarkup, /reticle-pulse-packet/);
+});
+
+test('Stage 2: 45-deg edge, cross-sector stub, wafer SVG, and dynamic vernier rulers render cleanly', () => {
+  const { graph, transcripts } = createSeedWorkspace('stage2-edge-ws');
+  const store = new CortexStore(graph, transcripts);
+
+  const a = store.getNode('黑洞');
+  const b = store.getNode('测地线');
+  const ext = store.getNode('全息原理');
+  assert.ok(a && b && ext);
+
+  const edge = graph.edges.find((e) => e.from === a.id && e.to === b.id);
+  const crossEdge = graph.edges.find((e) => e.cross && e.from === a.id);
+  assert.ok(edge && crossEdge);
+
+  const edgeSvg = renderPhysicalCVEdgeSvg(edge, a, b, a.id, false);
+  assert.match(edgeSvg, /class="edge-group"/);
+  assert.match(edgeSvg, /\/点词分化/);
+
+  const stubSvg = renderCrossSectorStubSvg(
+    crossEdge,
+    a,
+    ext,
+    store.getCluster(ext.cluster),
+    0,
+    false,
+  );
+  assert.match(stubSvg, /C-07 \/\/ 边界面积律/);
+  assert.match(stubSvg, /↗ 全息原理/);
+
+  const bank = buildWaferBank(store.getClusters(), 'c1', graph.nodes, graph.edges);
+  const waferSvg = renderWaferBadgeSvgInner(bank);
+  assert.match(waferSvg, /#c8ff00/);
+  assert.match(waferSvg, /#d45500/);
+
+  const rulers = renderDynamicRulersMarkup(480, 520, 40, 60, 1.0);
+  assert.match(rulers.topViewBox, /^0 0 464 15$/);
+  assert.match(rulers.leftViewBox, /^0 0 16 505$/);
+  assert.match(rulers.lodLabel, /^LOD:/);
+});
+
+test('Stage 2: Consciousness Dock operations (flashback, pin, fold, manual link, auto-GC, recursive prune)', () => {
+  const { graph, transcripts } = createSeedWorkspace('stage2-dock-ws');
+  const store = new CortexStore(graph, transcripts);
+
+  // Flashback across sectors
+  store.teleportTo('全息原理');
+  assert.equal(store.getActiveNode().id, '全息原理');
+  assert.equal(store.jumpBackPrev(), true);
+  assert.equal(store.getActiveNode().id, '黑洞');
+
+  // Pin protects 0-turn leaf from auto-GC
+  assert.equal(store.getNodeMetrics('奇点定理').ephemeral, true);
+  store.togglePin('奇点定理');
+  assert.equal(store.getNodeMetrics('奇点定理').ephemeral, false);
+  assert.deepEqual(store.runAutoGC('c1'), []);
+
+  // Unpin restores ephemeral state and auto-GC removes it cleanly
+  store.togglePin('奇点定理');
+  assert.equal(store.getNodeMetrics('奇点定理').ephemeral, true);
+  assert.deepEqual(store.runAutoGC('c1'), ['奇点定理']);
+  assert.equal(store.getNode('奇点定理'), undefined);
+
+  // Manual cross-sector link
+  const manual = store.addManualEdge('测地线', '信息熵', '手动连线');
+  assert.ok(manual);
+  assert.equal(manual.cross, true);
+
+  // Recursive prune removes node and its descendants, cannot prune ORIGIN
+  assert.deepEqual(store.pruneActiveNode('黑洞'), []);
+  const pruned = store.pruneActiveNode('测地线');
+  assert.ok(pruned.includes('测地线'));
+  assert.ok(pruned.includes('黎曼曲率张量'));
+  assert.equal(store.getActiveNode().id, '黑洞');
+});

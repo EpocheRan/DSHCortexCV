@@ -136,6 +136,37 @@ export {
   type SplitterMountOptions,
 } from './ui/shell-splitters.js';
 
+export { CORTEX_STYLES, ensureCortexStylesInjected } from './ui/styles.js';
+
+export {
+  bridgeIconHtml,
+  bridgeIconSvgShapes,
+  cortexGlyphActiveSvg,
+  cortexGlyphPrevSvg,
+  escapeHtml,
+  renderWaferBadgeSvgInner,
+  transferRailSvg,
+} from './ui/svg-icons.js';
+
+export {
+  buildSemanticMatrix3x3Svg,
+  buildTurnGaugeBarsSvg,
+  renderCrossSectorStubSvg,
+  renderDynamicRulersMarkup,
+  renderPhysicalCVEdgeSvg,
+  renderPhysicalCVNodeSvg,
+  renderReticleSvgMarkup,
+  type NodeRenderMetrics,
+  type ReticleState,
+} from './ui/local-svg.js';
+
+export {
+  LocalVisorView,
+  type LocalPointerState,
+  type LocalViewportState,
+  type LocalVisorCallbacks,
+} from './ui/local-visor.js';
+
 export {
   PromptDefinitionSchema,
   PromptModelTierSchema,

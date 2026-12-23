@@ -1,0 +1,1168 @@
+import type { ResponsiveTier } from '../contracts/bridge.schema.js';
+import type { GraphNode, SectorCluster } from '../contracts/graph.schema.js';
+import { buildCVPolyline, resolveResponsiveTier } from '../core/layout.js';
+import type { CortexStore } from '../core/store.js';
+import {
+  buildWaferBank,
+  clusterHasBridge,
+  getClusterBridgePartners,
+} from '../core/wafer.js';
+import {
+  renderCrossSectorStubSvg,
+  renderDynamicRulersMarkup,
+  renderPhysicalCVEdgeSvg,
+  renderPhysicalCVNodeSvg,
+  renderReticleSvgMarkup,
+  type ReticleState,
+} from './local-svg.js';
+import {
+  bridgeIconHtml,
+  cortexGlyphActiveSvg,
+  cortexGlyphPrevSvg,
+  escapeHtml,
+  renderWaferBadgeSvgInner,
+  transferRailSvg,
+} from './svg-icons.js';
+
+export interface LocalViewportState {
+  tx: number;
+  ty: number;
+  k: number;
+}
+
+export interface LocalPointerState {
+  insideLocal: boolean;
+  wx: number;
+  wy: number;
+  hoveredNodeId: string | null;
+  hoveredExtTarget: string | null;
+}
+
+export interface LocalVisorCallbacks {
+  readonly onOpenGlobal: (expandAll: boolean) => void;
+  readonly onExpandFromSpine?: () => void;
+  readonly onWakeFromNative?: () => void;
+  readonly onToast: (msg: string) => void;
+  readonly onInteract?: () => void;
+  readonly onNodeActivated?: (nodeId: string, prevNodeId: string | null) => void;
+}
+
+export class LocalVisorView {
+  private readonly hostEl: HTMLElement;
+  private readonly store: CortexStore;
+  private readonly callbacks: LocalVisorCallbacks;
+
+  private drawerOpen = false;
+  private drawerFilter: 'all' | 'bridge' | 'multi' = 'all';
+  private narrowTopoOpen = false;
+  private linkFromId: string | null = null;
+  private currentTier: ResponsiveTier = 'md';
+  private monitorOn = true;
+
+  readonly vp: LocalViewportState = { tx: 0, ty: 0, k: 1 };
+  readonly pointer: LocalPointerState = {
+    insideLocal: false,
+    wx: 194,
+    wy: 116,
+    hoveredNodeId: null,
+    hoveredExtTarget: null,
+  };
+  readonly reticle: ReticleState = {
+    x: 194,
+    y: 116,
+    w: 138,
+    h: 52,
+    tx: 194,
+    ty: 116,
+    tw: 138,
+    th: 52,
+    spread: 0,
+    packetT: 1,
+    polyPts: null,
+  };
+  private reticleRafId: number | null = null;
+  private resizeObserver: ResizeObserver | null = null;
+  private dragging = false;
+  private dragLastX = 0;
+  private dragLastY = 0;
+
+  private readonly onWindowMouseMoveBound: (ev: MouseEvent) => void;
+  private readonly onWindowMouseUpBound: () => void;
+  private readonly onKeyDownBound: (ev: KeyboardEvent) => void;
+
+  constructor(hostEl: HTMLElement, store: CortexStore, callbacks: LocalVisorCallbacks) {
+    this.hostEl = hostEl;
+    this.store = store;
+    this.callbacks = callbacks;
+
+    this.onWindowMouseMoveBound = (ev) => this.handleWindowMouseMove(ev);
+    this.onWindowMouseUpBound = () => {
+      this.dragging = false;
+    };
+    this.onKeyDownBound = (ev) => {
+      if (ev.key === 'Escape') {
+        if (this.drawerOpen) this.toggleDrawer(false);
+        if (this.linkFromId) {
+          this.cancelLinkMode();
+          this.render(false);
+        }
+      }
+    };
+
+    this.mountSkeleton();
+    this.bindEvents();
+    const active = this.store.getActiveNode();
+    this.reticle.x = active.lx;
+    this.reticle.y = active.ly;
+    this.reticle.tx = active.lx;
+    this.reticle.ty = active.ly;
+    this.reticle.w = active.isRoot ? 138 : 126;
+    this.reticle.h = active.isRoot ? 52 : 46;
+    this.reticle.tw = this.reticle.w;
+    this.reticle.th = this.reticle.h;
+    this.render(false);
+  }
+
+  getOpticCanvas(): HTMLCanvasElement | null {
+    return this.hostEl.querySelector<HTMLCanvasElement>('.local-optic-canvas');
+  }
+
+  getStageElement(): HTMLElement | null {
+    return this.hostEl.querySelector<HTMLElement>('.bio-visor-stage');
+  }
+
+  getCurrentTier(): ResponsiveTier {
+    return this.currentTier;
+  }
+
+  isReticleAnimating(): boolean {
+    return this.reticleRafId !== null;
+  }
+
+  setMonitorEnabled(enabled: boolean): void {
+    this.monitorOn = enabled;
+    if (enabled) {
+      this.render(false);
+    }
+  }
+
+  setTier(tier: ResponsiveTier): void {
+    const prev = this.currentTier;
+    this.currentTier = tier;
+    this.hostEl.dataset.tier = tier;
+    if (prev !== tier) {
+      this.render(false);
+    }
+  }
+
+  getCameraOffsets(cssW: number, cssH: number): {
+    txEff: number;
+    tyEff: number;
+    anchorWX: number;
+    anchorWY: number;
+  } {
+    const cur = this.store.getActiveNode();
+    const anchorWX = this.currentTier === 'xs' ? cur.lx : 204;
+    const anchorWY = this.currentTier === 'xs' ? cur.ly : 228;
+    const txEff = cssW * 0.5 - anchorWX * this.vp.k + this.vp.tx;
+    const tyEff = cssH * 0.5 - anchorWY * this.vp.k + this.vp.ty;
+    return { txEff, tyEff, anchorWX, anchorWY };
+  }
+
+  resetView(notify = false): void {
+    this.vp.tx = 0;
+    this.vp.ty = 0;
+    this.vp.k = 1;
+    this.applyTransform();
+    if (notify) this.callbacks.onToast('CV_AXIS // 视界已归位 1:1');
+  }
+
+  launchReticleTo(fromNode: GraphNode | null, toNode: GraphNode): void {
+    this.callbacks.onInteract?.();
+    this.reticle.tx = toNode.lx;
+    this.reticle.ty = toNode.ly;
+    this.reticle.tw = toNode.isRoot ? 138 : 126;
+    this.reticle.th = toNode.isRoot ? 52 : 46;
+    this.reticle.spread = 15;
+
+    if (fromNode && fromNode.cluster === toNode.cluster && fromNode.id !== toNode.id) {
+      this.reticle.polyPts = buildCVPolyline(
+        fromNode.lx,
+        fromNode.ly,
+        fromNode.isRoot ? 52 : 46,
+        toNode.lx,
+        toNode.ly,
+        toNode.isRoot ? 52 : 46,
+      ).pts;
+      this.reticle.packetT = 0;
+    } else {
+      this.reticle.x = toNode.lx;
+      this.reticle.y = toNode.ly;
+      this.reticle.polyPts = null;
+      this.reticle.packetT = 1;
+    }
+
+    this.updateReticleDom(
+      Math.hypot(this.reticle.tx - this.reticle.x, this.reticle.ty - this.reticle.y),
+    );
+    if (this.reticleRafId === null) {
+      this.reticleRafId = requestAnimationFrame(() => this.stepReticle());
+    }
+  }
+
+  private stepReticle(): void {
+    this.reticleRafId = null;
+    let active = false;
+    const dx = this.reticle.tx - this.reticle.x;
+    const dy = this.reticle.ty - this.reticle.y;
+    const dw = this.reticle.tw - this.reticle.w;
+    const dh = this.reticle.th - this.reticle.h;
+    const dist = Math.hypot(dx, dy);
+
+    if (dist > 0.35 || Math.abs(dw) > 0.3 || Math.abs(dh) > 0.3 || this.reticle.spread > 0.25) {
+      this.reticle.x += dx * 0.27;
+      this.reticle.y += dy * 0.27;
+      this.reticle.w += dw * 0.27;
+      this.reticle.h += dh * 0.27;
+      this.reticle.spread *= 0.77;
+      active = true;
+    } else {
+      this.reticle.x = this.reticle.tx;
+      this.reticle.y = this.reticle.ty;
+      this.reticle.w = this.reticle.tw;
+      this.reticle.h = this.reticle.th;
+      this.reticle.spread = 0;
+    }
+
+    if (this.reticle.packetT < 1) {
+      this.reticle.packetT = Math.min(1, this.reticle.packetT + 0.085);
+      active = true;
+    }
+
+    this.updateReticleDom(dist);
+    this.syncVernierAndReadout();
+    if (active) {
+      this.reticleRafId = requestAnimationFrame(() => this.stepReticle());
+    }
+  }
+
+  private updateReticleDom(dist = 0): void {
+    const rg = this.hostEl.querySelector<SVGGElement>('.reticle-group');
+    if (!rg) return;
+    rg.innerHTML = renderReticleSvgMarkup(this.reticle, dist);
+  }
+
+  private mountSkeleton(): void {
+    this.hostEl.innerHTML = `
+      <div class="native-right-panel">
+        <div class="native-card">
+          <div class="native-card-title">DSH 原生工作区环境面板</div>
+          <div class="native-row"><span>状态</span><span class="mono">CORTEX.CV HIBERNATED</span></div>
+          <div class="native-row"><span>画布渲染开销</span><span class="mono">0% (IDLE)</span></div>
+          <div class="native-row"><span>持久化路径</span><span class="mono">.dsh-knowledge/graph.json</span></div>
+        </div>
+        <button type="button" class="native-wake mono" data-act="wake-native">[ 唤醒 CORTEX.CV 光学拓扑监视腔 ]</button>
+      </div>
+
+      <div class="tactical-spine">
+        <button type="button" class="sp-wafer-btn" data-act="spine-wafer" title="展开扇区寻址">
+          <svg class="meh-wafer-svg spine-wafer-svg" viewBox="0 0 24 24"></svg>
+          <span class="sp-code mono spine-code">C-01</span>
+        </button>
+        <div class="sp-ladder mono"></div>
+        <div class="sp-bot-btns">
+          <button type="button" class="sp-act-btn mono" data-act="open-global" title="打开全屏宏观星域阵列">✦</button>
+          <button type="button" class="sp-act-btn mono" data-act="spine-expand" title="展开右侧光学监视腔">◫</button>
+        </div>
+      </div>
+
+      <div class="marathon-shell">
+        <div class="m-editorial-head">
+          <button type="button" class="meh-badge" data-act="toggle-drawer" title="展开 8×8 晶圆扇区寻址抽屉">
+            <svg class="meh-wafer-svg header-wafer-svg" viewBox="0 0 24 24"></svg>
+            <div class="meh-id-stack mono">
+              <div class="meh-code-row">
+                <span class="meh-code">C-01</span>
+                <span class="meh-caret">▾</span>
+              </div>
+              <span class="meh-sub meh-slot-idx">01 / 32</span>
+            </div>
+          </button>
+
+          <div class="meh-manifesto">
+            <div class="meh-row-top">
+              <span class="meh-slogan disp">GRAVITY // 广义相对论</span>
+              <span class="meh-telemetry mono"></span>
+            </div>
+            <div class="cv-channel-key mono">
+              <span class="ck-item"><i class="ck-pip" style="background:var(--ch-bone)"></i><span class="ck-txt">起源</span></span>
+              <span class="ck-item"><i class="ck-pip" style="background:var(--ch-acid)"></i><span class="ck-txt">栖居</span></span>
+              <span class="ck-item"><i class="ck-pip" style="background:var(--ch-bio)"></i><span class="ck-txt">存活</span></span>
+              <span class="ck-item"><i class="ck-pip" style="background:var(--ch-decay)"></i><span class="ck-txt">0轮</span></span>
+              <span class="ck-item"><i class="ck-pip" style="background:var(--ch-bridge)"></i><span class="ck-txt">跨区</span></span>
+            </div>
+          </div>
+
+          <div class="meh-actions mono">
+            <button type="button" class="meh-btn" data-act="reset-view" title="视野归位 1:1">1:1</button>
+            <button type="button" class="meh-btn full" data-act="open-global">星域(32)↗</button>
+          </div>
+        </div>
+
+        <div class="sector-drawer">
+          <div class="sd-top">
+            <div class="sd-title-row mono">
+              <span class="sd-title-stats">WAFER_BANK_01</span>
+              <button type="button" class="sd-close mono" data-act="close-drawer">[收起 ×]</button>
+            </div>
+            <div class="sd-wafer-bar">
+              <div class="sd-big-wafer"></div>
+              <div class="sd-wafer-preview mono">悬停左侧任意晶圆地址格预览对应 Sector…</div>
+            </div>
+            <div class="sd-controls">
+              <input class="sd-search mono" type="text" placeholder="⌕ 输入关键词或 C-编号 (如 C-07 / 全息)…" />
+              <div class="sd-filters mono">
+                <button type="button" class="sd-flt act" data-flt="all">全部</button>
+                <button type="button" class="sd-flt" data-flt="bridge">${bridgeIconHtml()}<span>跨区枢纽</span></button>
+                <button type="button" class="sd-flt" data-flt="multi">多分支</button>
+              </div>
+            </div>
+          </div>
+          <div class="sd-list"></div>
+        </div>
+
+        <div class="bio-visor-stage">
+          <canvas class="optic-canvas local-optic-canvas"></canvas>
+
+          <div class="cv-corner-zero mono">XY</div>
+          <div class="cv-ruler-top">
+            <svg class="ruler-svg ruler-top-svg"></svg>
+            <div class="vernier-x"><span class="vernier-x-lbl mono">194</span></div>
+          </div>
+          <div class="cv-ruler-left">
+            <svg class="ruler-svg ruler-left-svg"></svg>
+            <div class="vernier-y"></div>
+          </div>
+
+          <div class="cv-sensor-stamp mono">
+            <span class="hi stamp-mount">MOUNT // .dsh-knowledge</span><br/>
+            CTX: <span class="stamp-ctx-tok">~620</span> TOK · <span class="lod-pill stamp-lod">LOD:100u</span> · <span class="tier-pill stamp-tier">FOV:MD</span>
+          </div>
+
+          <button type="button" class="topo-toggle-chip mono" data-act="toggle-narrow-topo">≡ 拓扑</button>
+          <div class="topology-outline mono"></div>
+
+          <div class="link-mode-banner mono">MANUAL_LINK // 点击目标节点建立连线（ESC 取消）</div>
+
+          <svg class="local-graph-svg"></svg>
+
+          <div class="visor-chroma-readout mono"></div>
+
+          <div class="stage-zoom-hud mono">
+            <span class="local-zoom-pct">100%</span>
+            <button type="button" class="zoom-reset-btn mono" data-act="reset-view">归位</button>
+          </div>
+        </div>
+
+        <div class="marathon-dock">
+          <div class="transfer-strip">
+            <button type="button" class="prev-shell-btn mono" data-act="jump-prev" disabled title="一键闪回上一次所在的节点会话">
+              ${cortexGlyphPrevSvg()}
+              <span class="prev-shell-lbl">起始点</span>
+            </button>
+            <div class="transfer-track">
+              ${transferRailSvg()}
+              <div class="transfer-meta-row mono">
+                <span class="tm-path transfer-caption">MOUNTED</span>
+                <span class="tm-live transfer-stats">0条</span>
+              </div>
+            </div>
+            ${cortexGlyphActiveSvg()}
+          </div>
+
+          <div class="dock-identity">
+            <div class="dock-name-col">
+              <div class="dock-big-row">
+                <div class="dock-big-name disp"></div>
+                <span class="dock-code mono"></span>
+              </div>
+              <div class="dock-sub mono"></div>
+            </div>
+            <div class="dock-badge root mono"></div>
+          </div>
+
+          <div class="editorial-keys mono"></div>
+        </div>
+      </div>
+    `;
+  }
+
+  private bindEvents(): void {
+    this.hostEl.addEventListener('click', (ev) => {
+      const target = ev.target as HTMLElement | null;
+      if (!target) return;
+
+      const actBtn = target.closest<HTMLElement>('[data-act]');
+      if (actBtn) {
+        const act = actBtn.dataset.act;
+        if (act === 'toggle-drawer') this.toggleDrawer();
+        else if (act === 'close-drawer') this.toggleDrawer(false);
+        else if (act === 'reset-view') this.resetView(true);
+        else if (act === 'open-global') this.callbacks.onOpenGlobal(false);
+        else if (act === 'spine-expand') this.callbacks.onExpandFromSpine?.();
+        else if (act === 'spine-wafer') {
+          this.callbacks.onExpandFromSpine?.();
+          this.toggleDrawer(true);
+        } else if (act === 'wake-native') this.callbacks.onWakeFromNative?.();
+        else if (act === 'toggle-narrow-topo') {
+          this.narrowTopoOpen = !this.narrowTopoOpen;
+          this.hostEl
+            .querySelector('.topology-outline')
+            ?.classList.toggle('force-open', this.narrowTopoOpen);
+        } else if (act === 'jump-prev') this.handleJumpPrev();
+        else if (act === 'pin') this.handleTogglePin();
+        else if (act === 'fold') this.handleToggleFold();
+        else if (act === 'link') this.handleToggleLinkMode();
+        else if (act === 'gc') this.handleAutoGC();
+        else if (act === 'prune') this.handlePruneBranch();
+        return;
+      }
+
+      const fltBtn = target.closest<HTMLElement>('.sd-flt');
+      if (fltBtn) {
+        const flt = fltBtn.dataset.flt;
+        if (flt === 'all' || flt === 'bridge' || flt === 'multi') {
+          this.drawerFilter = flt;
+          this.hostEl.querySelectorAll<HTMLElement>('.sd-flt').forEach((b) => {
+            b.classList.toggle('act', b.dataset.flt === flt);
+          });
+          this.renderDrawerList();
+        }
+        return;
+      }
+
+      const wfCell = target.closest<HTMLElement>('.wf-cell[data-cid]');
+      if (wfCell?.dataset.cid) {
+        this.selectSectorFromDrawer(wfCell.dataset.cid);
+        return;
+      }
+
+      const sdItem = target.closest<HTMLElement>('.sd-item[data-cid]');
+      if (sdItem?.dataset.cid) {
+        this.selectSectorFromDrawer(sdItem.dataset.cid);
+        return;
+      }
+
+      const topoRow = target.closest<HTMLElement>('.topo-row[data-node-id]');
+      if (topoRow?.dataset.nodeId) {
+        this.handleNodeClick(topoRow.dataset.nodeId);
+        return;
+      }
+
+      const spinePip = target.closest<HTMLElement>('.sp-node-pip[data-node-id]');
+      if (spinePip?.dataset.nodeId) {
+        this.handleNodeClick(spinePip.dataset.nodeId);
+        return;
+      }
+
+      const nodeGroup = target.closest<Element>('.node-group[data-node-id]');
+      if (nodeGroup) {
+        const nid = nodeGroup.getAttribute('data-node-id');
+        if (nid) this.handleNodeClick(nid);
+        return;
+      }
+
+      const extStub = target.closest<Element>('.cross-stub-group[data-ext-target]');
+      if (extStub) {
+        const tid = extStub.getAttribute('data-ext-target');
+        if (tid) this.handleNodeClick(tid);
+      }
+    });
+
+    const searchInp = this.hostEl.querySelector<HTMLInputElement>('.sd-search');
+    searchInp?.addEventListener('input', () => this.renderDrawerList());
+
+    const bigWafer = this.hostEl.querySelector<HTMLElement>('.sd-big-wafer');
+    bigWafer?.addEventListener('mouseover', (ev) => {
+      const cell = (ev.target as HTMLElement | null)?.closest<HTMLElement>('.wf-cell[data-cid]');
+      if (cell?.dataset.cid) this.previewWaferSlot(cell.dataset.cid);
+    });
+
+    const stageEl = this.getStageElement();
+    if (stageEl) {
+      stageEl.addEventListener(
+        'wheel',
+        (ev) => {
+          ev.preventDefault();
+          this.callbacks.onInteract?.();
+          const rect = stageEl.getBoundingClientRect();
+          if (!rect.width || !rect.height) return;
+          const mx = ev.clientX - rect.left;
+          const my = ev.clientY - rect.top;
+          const { txEff, tyEff, anchorWX, anchorWY } = this.getCameraOffsets(
+            rect.width,
+            rect.height,
+          );
+          const wx = (mx - txEff) / this.vp.k;
+          const wy = (my - tyEff) / this.vp.k;
+          const newK = Math.max(0.38, Math.min(2.8, this.vp.k * (ev.deltaY < 0 ? 1.13 : 0.885)));
+          this.vp.tx = mx - rect.width * 0.5 + (anchorWX - wx) * newK;
+          this.vp.ty = my - rect.height * 0.5 + (anchorWY - wy) * newK;
+          this.vp.k = newK;
+          this.pointer.wx = wx;
+          this.pointer.wy = wy;
+          this.applyTransform();
+        },
+        { passive: false },
+      );
+
+      stageEl.addEventListener('mousedown', (ev) => {
+        const el = ev.target as Element | null;
+        if (el?.closest('[data-interactive]') || el?.closest('button')) return;
+        if (this.drawerOpen) this.toggleDrawer(false);
+        this.callbacks.onInteract?.();
+        this.dragging = true;
+        this.dragLastX = ev.clientX;
+        this.dragLastY = ev.clientY;
+      });
+
+      stageEl.addEventListener('mousemove', (ev) => {
+        this.callbacks.onInteract?.();
+        const rect = stageEl.getBoundingClientRect();
+        if (!rect.width) return;
+        this.pointer.insideLocal = true;
+        const { txEff, tyEff } = this.getCameraOffsets(rect.width, rect.height);
+        this.pointer.wx = (ev.clientX - rect.left - txEff) / this.vp.k;
+        this.pointer.wy = (ev.clientY - rect.top - tyEff) / this.vp.k;
+
+        const target = ev.target as Element | null;
+        const nodeEl = target?.closest('.node-group[data-node-id]');
+        const extEl = target?.closest('.cross-stub-group[data-ext-target]');
+        const nextNodeHover = nodeEl?.getAttribute('data-node-id') ?? null;
+        const nextExtHover = extEl?.getAttribute('data-ext-target') ?? null;
+        if (nextNodeHover !== this.pointer.hoveredNodeId) {
+          this.applyHoverSpotlight(nextNodeHover);
+        }
+        this.pointer.hoveredExtTarget = nextExtHover;
+        this.syncVernierAndReadout();
+      });
+
+      stageEl.addEventListener('mouseleave', () => {
+        this.pointer.insideLocal = false;
+        this.pointer.hoveredExtTarget = null;
+        this.applyHoverSpotlight(null);
+        this.syncVernierAndReadout();
+      });
+
+      stageEl.addEventListener('dblclick', (ev) => {
+        const el = ev.target as Element | null;
+        if (el?.closest('[data-interactive]') || el?.closest('button')) return;
+        this.resetView(true);
+      });
+    }
+
+    window.addEventListener('mousemove', this.onWindowMouseMoveBound);
+    window.addEventListener('mouseup', this.onWindowMouseUpBound);
+    document.addEventListener('keydown', this.onKeyDownBound);
+
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver((entries) => {
+        const w = entries[0]?.contentRect.width;
+        if (typeof w === 'number' && w > 0) {
+          const nextTier = resolveResponsiveTier(w);
+          if (nextTier !== this.currentTier) {
+            this.currentTier = nextTier;
+            this.hostEl.dataset.tier = nextTier;
+            this.render(false);
+          } else {
+            this.applyTransform();
+          }
+        }
+      });
+      this.resizeObserver.observe(this.hostEl);
+    }
+  }
+
+  private handleWindowMouseMove(ev: MouseEvent): void {
+    if (!this.dragging) return;
+    this.callbacks.onInteract?.();
+    this.vp.tx += ev.clientX - this.dragLastX;
+    this.vp.ty += ev.clientY - this.dragLastY;
+    this.dragLastX = ev.clientX;
+    this.dragLastY = ev.clientY;
+    this.applyTransform();
+  }
+
+  private handleNodeClick(targetId: string): void {
+    if (this.linkFromId) {
+      if (this.linkFromId !== targetId) {
+        const edge = this.store.addManualEdge(this.linkFromId, targetId, '手动连线');
+        if (edge) {
+          this.callbacks.onToast(`MANUAL_LINK // 已建立关联连线 [${this.linkFromId} ⇢ ${targetId}]`);
+        }
+      }
+      this.cancelLinkMode();
+      this.render(false);
+      return;
+    }
+
+    const prevNode = this.store.getActiveNode();
+    const res = this.store.teleportTo(targetId);
+    if (res.switchedCluster) {
+      this.vp.tx = 0;
+      this.vp.ty = 0;
+    }
+    const targetNode = this.store.getActiveNode();
+    const cl = this.store.getCluster(targetNode.cluster);
+    this.render(true);
+    this.launchReticleTo(prevNode, targetNode);
+    this.callbacks.onNodeActivated?.(targetNode.id, prevNode.id);
+    this.callbacks.onToast(`SWITCHED // 已切入 [${cl?.code ?? targetNode.cluster}] 【${targetNode.id}】`);
+  }
+
+  private handleJumpPrev(): void {
+    const prevNode = this.store.getActiveNode();
+    const ok = this.store.jumpBackPrev();
+    if (!ok) return;
+    const nextNode = this.store.getActiveNode();
+    if (prevNode.cluster !== nextNode.cluster) {
+      this.vp.tx = 0;
+      this.vp.ty = 0;
+    }
+    this.render(true);
+    this.launchReticleTo(prevNode, nextNode);
+    this.callbacks.onNodeActivated?.(nextNode.id, prevNode.id);
+  }
+
+  private handleTogglePin(): void {
+    const active = this.store.getActiveNode();
+    const pinned = this.store.togglePin(active.id);
+    this.render(false);
+    this.callbacks.onToast(
+      pinned ? `PINNED // 已固化【${active.id}】` : `UNPINNED // 【${active.id}】恢复 0 轮待定`,
+    );
+  }
+
+  private handleToggleFold(): void {
+    const active = this.store.getActiveNode();
+    const folded = this.store.toggleFold(active.id);
+    this.render(false);
+    this.callbacks.onToast(
+      folded ? `SEALED // 已封装【${active.id}】下级分支` : `UNSEALED // 已解封【${active.id}】下级分支`,
+    );
+  }
+
+  private handleToggleLinkMode(): void {
+    if (this.linkFromId) {
+      this.cancelLinkMode();
+      this.render(false);
+      return;
+    }
+    this.linkFromId = this.store.getActiveNode().id;
+    this.hostEl.querySelector('.link-mode-banner')?.classList.add('show');
+    this.renderDock();
+  }
+
+  private cancelLinkMode(): void {
+    this.linkFromId = null;
+    this.hostEl.querySelector('.link-mode-banner')?.classList.remove('show');
+  }
+
+  private handleAutoGC(): void {
+    const victims = this.store.runAutoGC();
+    if (victims.length === 0) {
+      this.callbacks.onToast('CLEAN // 当前扇区无 0 轮待定节点');
+      return;
+    }
+    const cur = this.store.getActiveNode();
+    this.render(true);
+    this.launchReticleTo(null, cur);
+    this.callbacks.onToast(`PURGED // 已清退 [${victims.join(', ')}]`);
+  }
+
+  private handlePruneBranch(): void {
+    const active = this.store.getActiveNode();
+    if (active.isRoot) return;
+    const removed = this.store.pruneActiveNode(active.id);
+    if (removed.length === 0) return;
+    const cur = this.store.getActiveNode();
+    this.render(true);
+    this.launchReticleTo(null, cur);
+    this.callbacks.onToast(`EXCISED // 已切除【${active.id}】及下属分支 (${removed.length} 节点)`);
+  }
+
+  private toggleDrawer(force?: boolean): void {
+    this.drawerOpen = typeof force === 'boolean' ? force : !this.drawerOpen;
+    this.hostEl.querySelector('.sector-drawer')?.classList.toggle('open', this.drawerOpen);
+    this.hostEl.querySelector('.meh-badge')?.classList.toggle('drawer-open', this.drawerOpen);
+    if (this.drawerOpen) {
+      this.renderDrawerWafer();
+      this.renderDrawerList();
+      this.hostEl.querySelector<HTMLInputElement>('.sd-search')?.focus();
+    }
+  }
+
+  private selectSectorFromDrawer(cid: string): void {
+    const cl = this.store.getCluster(cid);
+    if (!cl) return;
+    this.toggleDrawer(false);
+    this.handleNodeClick(cl.rootId);
+  }
+
+  private renderDrawerWafer(): void {
+    const graph = this.store.getGraph();
+    const cur = this.store.getActiveNode();
+    const clusters = this.store.getClusters();
+    const bank = buildWaferBank(clusters, cur.cluster, graph.nodes, graph.edges);
+
+    const statsEl = this.hostEl.querySelector('.sd-title-stats');
+    if (statsEl) {
+      statsEl.textContent = `WAFER_BANK_${String(bank.bankIndex + 1).padStart(2, '0')} // ${clusters.length} ACTIVE SECTORS (${graph.nodes.length} NODES · CAPACITY 64/BANK)`;
+    }
+
+    const waferEl = this.hostEl.querySelector('.sd-big-wafer');
+    if (waferEl) {
+      waferEl.innerHTML = bank.slots
+        .map((slot) => {
+          if (!slot.cluster) {
+            return `<div class="wf-cell empty-slot" title="未分配晶圆地址 #${String(slot.slotIndex + 1).padStart(2, '0')}"></div>`;
+          }
+          const cls = [
+            'wf-cell',
+            'populated',
+            slot.isCurrent ? 'is-cur' : '',
+            slot.hasBridge ? 'has-bridge' : '',
+            slot.hasPending ? 'has-pending' : '',
+          ]
+            .filter(Boolean)
+            .join(' ');
+          return `<div class="${cls}" data-cid="${escapeHtml(slot.cluster.id)}" title="${escapeHtml(slot.cluster.code)} ${escapeHtml(slot.cluster.shortName)}"></div>`;
+        })
+        .join('');
+    }
+    this.previewWaferSlot(cur.cluster);
+  }
+
+  private previewWaferSlot(cid: string): void {
+    const cl = this.store.getCluster(cid);
+    const previewEl = this.hostEl.querySelector('.sd-wafer-preview');
+    if (!cl || !previewEl) return;
+    const graph = this.store.getGraph();
+    const cNodes = this.store.getClusterNodes(cid);
+    const brCnt = getClusterBridgePartners(cid, graph.nodes, graph.edges).size;
+    const tok = cNodes.reduce((s, n) => s + this.store.getNodeMetrics(n.id).tokenEstimate, 0);
+    const rootNode = this.store.getNode(cl.rootId);
+    previewEl.innerHTML =
+      `<strong style="color:var(--ch-acid)">[${escapeHtml(cl.code)}] ${escapeHtml(cl.shortName)}</strong> · ${cNodes.length}节点 · ~${tok}tok<br/>` +
+      `起源：${escapeHtml(rootNode?.title ?? cl.rootId)} ` +
+      (brCnt > 0
+        ? `<span style="color:var(--ch-bridge)">[${bridgeIconHtml('#ff881a')} ${brCnt}跨区]</span>`
+        : '');
+  }
+
+  private renderDrawerList(): void {
+    const listEl = this.hostEl.querySelector('.sd-list');
+    if (!listEl) return;
+    const graph = this.store.getGraph();
+    const cur = this.store.getActiveNode();
+    const q = (this.hostEl.querySelector<HTMLInputElement>('.sd-search')?.value ?? '')
+      .trim()
+      .toLowerCase();
+
+    const filtered = this.store.getClusters().filter((cl) => {
+      const cNodes = this.store.getClusterNodes(cl.id);
+      if (this.drawerFilter === 'bridge' && !clusterHasBridge(cl.id, graph.nodes, graph.edges)) {
+        return false;
+      }
+      if (this.drawerFilter === 'multi' && cNodes.length < 2) return false;
+      if (!q) return true;
+      return (
+        cl.code.toLowerCase().includes(q) ||
+        cl.shortName.toLowerCase().includes(q) ||
+        cl.slogan.toLowerCase().includes(q) ||
+        cNodes.some((n) => n.id.toLowerCase().includes(q) || n.title.toLowerCase().includes(q))
+      );
+    });
+
+    listEl.innerHTML = filtered
+      .map((cl) => {
+        const cNodes = this.store.getClusterNodes(cl.id);
+        const brCnt = getClusterBridgePartners(cl.id, graph.nodes, graph.edges).size;
+        const isCur = cl.id === cur.cluster;
+        return `
+          <div class="sd-item ${isCur ? 'is-cur' : ''}" data-cid="${escapeHtml(cl.id)}">
+            <div class="sd-item-left">
+              <span class="sd-item-code mono">${escapeHtml(cl.code)}</span>
+              <span class="sd-item-title">${escapeHtml(cl.shortName)} · ${escapeHtml(cl.rootId)}</span>
+            </div>
+            <div class="sd-item-meta mono">
+              ${brCnt > 0 ? `<span style="color:var(--ch-bridge)">${bridgeIconHtml('#ff881a')} ${brCnt}</span>` : ''}
+              <span>${cNodes.length}N</span>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+  }
+
+  private applyHoverSpotlight(hoveredNodeId: string | null): void {
+    this.pointer.hoveredNodeId = hoveredNodeId;
+    const svg = this.hostEl.querySelector<SVGSVGElement>('.local-graph-svg');
+    if (!svg) return;
+    if (!hoveredNodeId) {
+      svg.classList.remove('has-hover');
+      svg.querySelectorAll('.hl-causal').forEach((el) => el.classList.remove('hl-causal'));
+      return;
+    }
+
+    svg.classList.add('has-hover');
+    const neighbors = new Set<string>([hoveredNodeId]);
+    svg.querySelectorAll<Element>('.edge-group').forEach((eg) => {
+      const f = eg.getAttribute('data-from') ?? '';
+      const t = eg.getAttribute('data-to') ?? '';
+      const hit = f === hoveredNodeId || t === hoveredNodeId;
+      eg.classList.toggle('hl-causal', hit);
+      if (hit) {
+        neighbors.add(f);
+        neighbors.add(t);
+      }
+    });
+    svg.querySelectorAll<Element>('.node-group').forEach((ng) => {
+      const nid = ng.getAttribute('data-node-id') ?? '';
+      ng.classList.toggle('hl-causal', neighbors.has(nid));
+    });
+  }
+
+  applyTransform(): void {
+    if (!this.monitorOn || this.currentTier === 'spine') return;
+    const stageEl = this.getStageElement();
+    const svg = this.hostEl.querySelector<SVGSVGElement>('.local-graph-svg');
+    const vpEl = this.hostEl.querySelector<SVGGElement>('.local-viewport-g');
+    if (!stageEl || !svg || !vpEl) return;
+
+    const rect = stageEl.getBoundingClientRect();
+    const cssW = Math.max(200, rect.width || 480);
+    const cssH = Math.max(240, rect.height || 500);
+    svg.setAttribute('viewBox', `0 0 ${cssW} ${cssH}`);
+    const { txEff, tyEff } = this.getCameraOffsets(cssW, cssH);
+    vpEl.setAttribute(
+      'transform',
+      `translate(${txEff.toFixed(1)}, ${tyEff.toFixed(1)}) scale(${this.vp.k.toFixed(3)})`,
+    );
+
+    const zoomLbl = this.hostEl.querySelector('.local-zoom-pct');
+    if (zoomLbl) zoomLbl.textContent = `${Math.round(this.vp.k * 100)}%`;
+
+    this.renderRulers(cssW, cssH, txEff, tyEff);
+    this.syncVernierAndReadout();
+  }
+
+  private renderRulers(cssW: number, cssH: number, txEff: number, tyEff: number): void {
+    const topSvg = this.hostEl.querySelector<SVGSVGElement>('.ruler-top-svg');
+    const leftSvg = this.hostEl.querySelector<SVGSVGElement>('.ruler-left-svg');
+    if (!topSvg || !leftSvg) return;
+    const res = renderDynamicRulersMarkup(cssW, cssH, txEff, tyEff, this.vp.k);
+    topSvg.setAttribute('viewBox', res.topViewBox);
+    topSvg.innerHTML = res.topInner;
+    leftSvg.setAttribute('viewBox', res.leftViewBox);
+    leftSvg.innerHTML = res.leftInner;
+    const lodEl = this.hostEl.querySelector('.stamp-lod');
+    if (lodEl) lodEl.textContent = res.lodLabel;
+  }
+
+  private syncVernierAndReadout(): void {
+    if (this.currentTier === 'spine') return;
+    const stageEl = this.getStageElement();
+    const vxEl = this.hostEl.querySelector<HTMLElement>('.vernier-x');
+    const vxLbl = this.hostEl.querySelector<HTMLElement>('.vernier-x-lbl');
+    const vyEl = this.hostEl.querySelector<HTMLElement>('.vernier-y');
+    const readoutEl = this.hostEl.querySelector<HTMLElement>('.visor-chroma-readout');
+    if (!stageEl || !vxEl || !vxLbl || !vyEl || !readoutEl) return;
+
+    const rect = stageEl.getBoundingClientRect();
+    const cssW = Math.max(200, rect.width || 480);
+    const cssH = Math.max(240, rect.height || 500);
+    const { txEff, tyEff } = this.getCameraOffsets(cssW, cssH);
+
+    const cur = this.store.getActiveNode();
+    const targetWX = this.pointer.insideLocal ? this.pointer.wx : this.reticle.x;
+    const targetWY = this.pointer.insideLocal ? this.pointer.wy : this.reticle.y;
+
+    const sx = Math.max(0, Math.min(cssW - 16, txEff + targetWX * this.vp.k - 16));
+    const sy = Math.max(0, Math.min(cssH - 15, tyEff + targetWY * this.vp.k - 15));
+    vxEl.style.transform = `translateX(${sx.toFixed(1)}px)`;
+    vxLbl.textContent = String(Math.round(targetWX));
+    vyEl.style.transform = `translateY(${sy.toFixed(1)}px)`;
+
+    const hoverNode = this.pointer.hoveredNodeId
+      ? this.store.getNode(this.pointer.hoveredNodeId)
+      : undefined;
+    const focusNode = hoverNode ?? cur;
+    const metrics = this.store.getNodeMetrics(focusNode.id);
+
+    const line1 = `PROBE XY [${Math.round(targetWX)}, ${Math.round(targetWY)}] · K=${Math.round(this.vp.k * 100)}%`;
+    const line2 = this.pointer.hoveredExtTarget
+      ? `BRIDGE_PORT ↗ [${escapeHtml(this.pointer.hoveredExtTarget)}]`
+      : `TARGET [${escapeHtml(focusNode.code)} ${escapeHtml(focusNode.id)}] · L${metrics.depth} · ~${metrics.tokenEstimate}TOK`;
+    const line3 = `STATE: ${focusNode.isRoot ? 'ORIGIN' : metrics.ephemeral ? '0T_PENDING' : `SOLID_${focusNode.userTurns}T`} · KIDS:${metrics.childrenCount} · CROSS:${metrics.crossCount}`;
+
+    readoutEl.innerHTML = `<div class="vcr-line-1">${line1}</div><div class="vcr-line-2">${line2}</div><div class="vcr-line-3">${line3}</div>`;
+  }
+
+  private renderTopologyOutline(cl: SectorCluster, curId: string): void {
+    const el = this.hostEl.querySelector<HTMLElement>('.topology-outline');
+    const chip = this.hostEl.querySelector<HTMLElement>('.topo-toggle-chip');
+    if (!el) return;
+    const cNodes = this.store.getClusterNodes(cl.id);
+    if (chip) chip.textContent = `≡ 拓扑(${cNodes.length})`;
+
+    const rows = cNodes.map((n) => {
+      const m = this.store.getNodeMetrics(n.id);
+      const indent = '  '.repeat(m.depth);
+      const prefix = n.isRoot ? '◆' : '└';
+      const cls = [
+        'topo-row',
+        n.id === curId ? 'act' : '',
+        m.ephemeral ? 'ephem' : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+      return `<div class="${cls}" data-node-id="${escapeHtml(n.id)}">${indent}${prefix} ${escapeHtml(n.code)} ${escapeHtml(n.id)}${n.folded ? ' [+]' : ''}</div>`;
+    });
+
+    el.innerHTML = `<div class="topo-head">TOPOLOGY // ${escapeHtml(cl.code)}</div>${rows.join('')}`;
+  }
+
+  private renderTacticalSpine(cl: SectorCluster, curId: string): void {
+    const codeEl = this.hostEl.querySelector('.spine-code');
+    if (codeEl) codeEl.textContent = cl.code;
+    const ladder = this.hostEl.querySelector('.sp-ladder');
+    if (!ladder) return;
+    const cNodes = this.store.getClusterNodes(cl.id);
+    ladder.innerHTML = cNodes
+      .map((n, idx) => {
+        const m = this.store.getNodeMetrics(n.id);
+        const cls = [
+          'sp-node-pip',
+          n.isRoot ? 'is-root' : '',
+          m.ephemeral ? 'is-ephem' : '',
+          n.id === curId ? 'is-act' : '',
+        ]
+          .filter(Boolean)
+          .join(' ');
+        const num = n.code.replace(/^N-/, '');
+        return `${idx > 0 ? '<div class="sp-conn"></div>' : ''}<button type="button" class="${cls}" data-node-id="${escapeHtml(n.id)}" title="[${escapeHtml(n.code)}] ${escapeHtml(n.id)}">${escapeHtml(num)}</button>`;
+      })
+      .join('');
+  }
+
+  private renderDock(): void {
+    const cur = this.store.getActiveNode();
+    const cl = this.store.getCluster(cur.cluster);
+    const metrics = this.store.getNodeMetrics(cur.id);
+    const isCompact = this.currentTier === 'sm' || this.currentTier === 'xs';
+    const clusterNodes = this.store.getClusterNodes(cur.cluster);
+    const ephemCount = clusterNodes.filter(
+      (n) => this.store.getNodeMetrics(n.id).ephemeral,
+    ).length;
+
+    const prevNode = this.store.getPrevVisitedNode();
+    const prevBtn = this.hostEl.querySelector<HTMLButtonElement>('.prev-shell-btn');
+    const prevLbl = this.hostEl.querySelector('.prev-shell-lbl');
+    const captionEl = this.hostEl.querySelector('.transfer-caption');
+    if (prevBtn && prevLbl && captionEl) {
+      if (prevNode) {
+        prevBtn.disabled = false;
+        prevLbl.textContent = isCompact ? `↩ ${prevNode.code}` : `↩ ${prevNode.id}`;
+        captionEl.textContent = `FROM [${prevNode.id}] ──▶ [${cur.id}]`;
+      } else {
+        prevBtn.disabled = true;
+        prevLbl.textContent = '起始点';
+        captionEl.textContent = `MOUNTED // [${cl?.code ?? cur.cluster} ${cur.id}]`;
+      }
+    }
+
+    const statsEl = this.hostEl.querySelector('.transfer-stats');
+    if (statsEl) statsEl.textContent = `${metrics.messageCount}条 · ~${metrics.tokenEstimate}t`;
+
+    const nameEl = this.hostEl.querySelector('.dock-big-name');
+    const codeEl = this.hostEl.querySelector('.dock-code');
+    const subEl = this.hostEl.querySelector('.dock-sub');
+    const badgeEl = this.hostEl.querySelector('.dock-badge');
+    if (nameEl) nameEl.textContent = cur.id;
+    if (codeEl) codeEl.textContent = `[${cur.code}]`;
+    if (subEl) {
+      subEl.textContent = `L${metrics.depth} · ${cur.userTurns}轮(${metrics.messageCount}条) · 下级:${metrics.childrenCount} · 跨区:${metrics.crossCount}`;
+    }
+    if (badgeEl) {
+      badgeEl.textContent = cur.isRoot
+        ? 'ORIGIN'
+        : metrics.ephemeral
+          ? '0轮待定'
+          : `存活·${cur.userTurns}T`;
+      badgeEl.className = `dock-badge mono ${cur.isRoot ? 'root' : metrics.ephemeral ? 'ephem' : 'solid'}`;
+    }
+
+    const keysEl = this.hostEl.querySelector('.editorial-keys');
+    if (keysEl) {
+      const showPinKey = !cur.isRoot && cur.userTurns === 0;
+      keysEl.innerHTML = [
+        showPinKey
+          ? `<button type="button" class="ed-key k-bio" data-act="pin">${cur.pinned ? '✓已固' : isCompact ? '固化' : '钉住固化'}</button>`
+          : '',
+        metrics.childrenCount > 0
+          ? `<button type="button" class="ed-key" data-act="fold">${cur.folded ? (isCompact ? '▼解封' : '▼ 解封下级') : isCompact ? '▲封装' : '▲ 封装下级'}</button>`
+          : '',
+        `<button type="button" class="ed-key k-acid ${this.linkFromId ? 'active' : ''}" data-act="link">${this.linkFromId ? '选目标…' : isCompact ? '+连线' : '+ 手动连线'}</button>`,
+        `<button type="button" class="ed-key k-decay" data-act="gc">${isCompact ? `清0轮(${ephemCount})` : `清退0轮(${ephemCount})`}</button>`,
+        !cur.isRoot
+          ? `<button type="button" class="ed-key k-decay" data-act="prune">${isCompact ? '×切除' : '× 切除分支'}</button>`
+          : '',
+      ].join('');
+    }
+  }
+
+  render(withLockFlash: boolean): void {
+    const graph = this.store.getGraph();
+    const cur = this.store.getActiveNode();
+    const cl = this.store.getCluster(cur.cluster);
+    if (!cl) return;
+
+    const clusters = this.store.getClusters();
+    const clusterNodes = this.store.getClusterNodes(cur.cluster);
+    const visibleNodes = clusterNodes.filter(
+      (n) => !this.store.getNodeMetrics(n.id).hiddenByFold,
+    );
+    const visIds = new Set(visibleNodes.map((n) => n.id));
+    const cIds = new Set(clusterNodes.map((n) => n.id));
+    const ephemCount = clusterNodes.filter(
+      (n) => this.store.getNodeMetrics(n.id).ephemeral,
+    ).length;
+    const crossLocal = graph.edges.filter(
+      (e) => e.cross && (visIds.has(e.from) || visIds.has(e.to)),
+    );
+    const totalCrossCluster = graph.edges.filter(
+      (e) => e.cross && (cIds.has(e.from) || cIds.has(e.to)),
+    ).length;
+    const clusterTotalTokens = clusterNodes.reduce(
+      (acc, n) => acc + this.store.getNodeMetrics(n.id).tokenEstimate,
+      0,
+    );
+
+    const bank = buildWaferBank(clusters, cl.id, graph.nodes, graph.edges);
+    const waferInner = renderWaferBadgeSvgInner(bank);
+    const hWafer = this.hostEl.querySelector('.header-wafer-svg');
+    const sWafer = this.hostEl.querySelector('.spine-wafer-svg');
+    if (hWafer) hWafer.innerHTML = waferInner;
+    if (sWafer) sWafer.innerHTML = waferInner;
+
+    this.renderTacticalSpine(cl, cur.id);
+
+    const mehCode = this.hostEl.querySelector('.meh-code');
+    const mehSlot = this.hostEl.querySelector('.meh-slot-idx');
+    const mehSlogan = this.hostEl.querySelector('.meh-slogan');
+    const mehTel = this.hostEl.querySelector('.meh-telemetry');
+    const fullBtn = this.hostEl.querySelector('.meh-btn.full');
+    const stampMount = this.hostEl.querySelector('.stamp-mount');
+    const stampTok = this.hostEl.querySelector('.stamp-ctx-tok');
+    const stampTier = this.hostEl.querySelector('.stamp-tier');
+
+    if (mehCode) mehCode.textContent = cl.code;
+    if (mehSlot) mehSlot.textContent = `${String(cl.idx).padStart(2, '0')} / ${clusters.length}`;
+    if (mehSlogan) mehSlogan.textContent = cl.slogan;
+    if (mehTel) mehTel.textContent = `${clusterNodes.length}节点 · ${ephemCount}待定 · ${totalCrossCluster}跨区`;
+    if (fullBtn) fullBtn.textContent = `星域(${clusters.length})↗`;
+    if (stampMount) stampMount.textContent = `MOUNT // .dsh-knowledge (${clusters.length} SECTORS)`;
+    if (stampTok) stampTok.textContent = `~${clusterTotalTokens}`;
+    if (stampTier) stampTier.textContent = `FOV:${this.currentTier.toUpperCase()}`;
+
+    this.renderTopologyOutline(cl, cur.id);
+    this.renderDock();
+    if (this.drawerOpen) {
+      this.renderDrawerWafer();
+      this.renderDrawerList();
+    }
+
+    if (this.currentTier === 'spine') return;
+
+    const stageEl = this.getStageElement();
+    const svg = this.hostEl.querySelector<SVGSVGElement>('.local-graph-svg');
+    if (!stageEl || !svg) return;
+
+    const rect = stageEl.getBoundingClientRect();
+    const cssW = Math.max(200, rect.width || 480);
+    const cssH = Math.max(240, rect.height || 500);
+    svg.setAttribute('viewBox', `0 0 ${cssW} ${cssH}`);
+    svg.classList.remove('has-hover');
+    const { txEff, tyEff } = this.getCameraOffsets(cssW, cssH);
+
+    const edgesMarkup: string[] = [];
+    for (const e of graph.edges) {
+      if (e.cross || !visIds.has(e.from) || !visIds.has(e.to)) continue;
+      const fromNode = this.store.getNode(e.from);
+      const toNode = this.store.getNode(e.to);
+      if (!fromNode || !toNode) continue;
+      edgesMarkup.push(
+        renderPhysicalCVEdgeSvg(
+          e,
+          fromNode,
+          toNode,
+          cur.id,
+          this.store.getNodeMetrics(toNode.id).ephemeral,
+        ),
+      );
+    }
+
+    const compactPort = this.currentTier === 'sm' || this.currentTier === 'xs';
+    const stubsMarkup: string[] = [];
+    crossLocal.forEach((e, idx) => {
+      const insideId = visIds.has(e.from) ? e.from : e.to;
+      const outsideId = insideId === e.from ? e.to : e.from;
+      const insideNode = this.store.getNode(insideId);
+      const outsideNode = this.store.getNode(outsideId);
+      if (!insideNode || !outsideNode) return;
+      stubsMarkup.push(
+        renderCrossSectorStubSvg(
+          e,
+          insideNode,
+          outsideNode,
+          this.store.getCluster(outsideNode.cluster),
+          idx,
+          compactPort,
+        ),
+      );
+    });
+
+    const nodesMarkup = visibleNodes.map((n) =>
+      renderPhysicalCVNodeSvg(n, this.store.getNodeMetrics(n.id), cur.id, withLockFlash),
+    );
+
+    svg.innerHTML = `
+      <defs>
+        <pattern id="acidPhosphorFill" width="6" height="2" patternUnits="userSpaceOnUse"><rect width="6" height="2" fill="#c8ff00"/><rect width="6" height="0.75" y="1.25" fill="#9ecc00"/></pattern>
+        <pattern id="boneCeramicFill" width="6" height="2" patternUnits="userSpaceOnUse"><rect width="6" height="2" fill="#e8ece6"/><rect width="6" height="0.7" y="1.3" fill="#cfd6cd"/></pattern>
+        <pattern id="decaySurfaceFill" width="8" height="6" patternUnits="userSpaceOnUse"><rect width="8" height="6" fill="rgba(18, 7, 10, 0.86)"/><rect x="0" y="2" width="5" height="0.8" fill="rgba(255,51,75,0.16)"/></pattern>
+      </defs>
+      <g class="local-viewport-g" transform="translate(${txEff.toFixed(1)}, ${tyEff.toFixed(1)}) scale(${this.vp.k.toFixed(3)})">
+        ${edgesMarkup.join('')}
+        ${stubsMarkup.join('')}
+        ${nodesMarkup.join('')}
+        <g class="reticle-group">${renderReticleSvgMarkup(this.reticle, Math.hypot(this.reticle.tx - this.reticle.x, this.reticle.ty - this.reticle.y))}</g>
+      </g>
+    `;
+
+    this.renderRulers(cssW, cssH, txEff, tyEff);
+    this.syncVernierAndReadout();
+  }
+
+  destroy(): void {
+    if (this.reticleRafId !== null) {
+      cancelAnimationFrame(this.reticleRafId);
+      this.reticleRafId = null;
+    }
+    this.resizeObserver?.disconnect();
+    window.removeEventListener('mousemove', this.onWindowMouseMoveBound);
+    window.removeEventListener('mouseup', this.onWindowMouseUpBound);
+    document.removeEventListener('keydown', this.onKeyDownBound);
+  }
+}
