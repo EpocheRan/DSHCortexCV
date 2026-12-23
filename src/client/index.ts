@@ -5,9 +5,17 @@ import {
 import type { SessionTranscript, WorkspaceGraph } from '../contracts/graph.schema.js';
 import { createSeedWorkspace } from '../core/seed.js';
 import { CortexStore } from '../core/store.js';
+import { ConceptBranchController } from '../ui/concept-engine.js';
 import { CortexApp } from '../ui/cortex-app.js';
 
 const CORTEX_API_ROUTE = '/api/cortex-cv';
+
+interface SelectionActionOwnerProps {
+  readonly sessionId?: string;
+  readonly readText?: () => string | null;
+  readonly clearSelection?: () => void;
+  readonly dismiss?: () => void;
+}
 
 interface DshClientContextLike {
   get?(serviceName: string): unknown;
@@ -21,7 +29,7 @@ interface DshClientContextLike {
     inject?(slotName: string, registerFn: () => (() => void) | void): (() => void) | void;
     register?(
       descriptor: { name: string; id: string; order: number; locale?: string },
-      render: (props: { sessionId?: string }) => unknown,
+      render: (props: SelectionActionOwnerProps) => unknown,
     ): (() => void) | void;
   };
 }
@@ -63,11 +71,13 @@ const LOCALES: Record<string, Record<string, string>> = {
     'panel.tab': 'CORTEX.CV',
     'sidebar.guideDescription': '图状会话光学拓扑监视器：分支深挖、上下文隔离、8×8 晶圆寻址与全屏星域阵列。',
     'action.branch': 'CORTEX 图谱',
+    'action.selectionBranch': '+ 划词分化新节点 ↗',
   },
   en: {
     'panel.tab': 'CORTEX.CV',
     'sidebar.guideDescription': 'Graph-based conversation optical topology monitor with isolated branching and macro array.',
     'action.branch': 'CORTEX Graph',
+    'action.selectionBranch': '+ Branch Node ↗',
   },
 };
 
@@ -125,7 +135,31 @@ export function apply(ctx: DshClientContextLike): void {
   const t = ctx.locale?.bind?.('dsh-cortex-cv') ?? ((k: string) => LOCALES.zh?.[k] ?? k);
   const seed = createSeedWorkspace('dsh-live');
   const store = new CortexStore(seed.graph, seed.transcripts);
+  const branchController = new ConceptBranchController(store);
   const React = tryLoadReact();
+
+  const openCortexSidebar = () => {
+    const sidebarRight = ctx.get?.('sidebarRight') as
+      | { openTab?: (kind: string) => void }
+      | undefined;
+    try {
+      sidebarRight?.openTab?.('dsh-cortex-cv');
+    } catch {
+      // Ignore if sidebar service unavailable
+    }
+  };
+
+  const switchHostSession = (sessionId: string) => {
+    if (!sessionId || sessionId.startsWith('sess-')) return;
+    const uiWorkspace = ctx.get?.('uiWorkspace') as
+      | { openSession?: (target: { sessionId: string }) => void }
+      | undefined;
+    try {
+      uiWorkspace?.openSession?.({ sessionId });
+    } catch {
+      // Ignore if session id is local-only
+    }
+  };
 
   const CortexIcon = React
     ? () =>
@@ -156,15 +190,6 @@ export function apply(ctx: DshClientContextLike): void {
           }),
         )
     : undefined;
-
-  const switchHostSession = (sessionId: string) => {
-    const sessions = ctx.get?.('sessions') as { select?: (id: string) => void } | undefined;
-    try {
-      sessions?.select?.(sessionId);
-    } catch {
-      // Ignore if host session switch API is unavailable
-    }
-  };
 
   const SidebarMountComponent = (props: { sessionId?: string }) => {
     if (!React) return null;
@@ -242,6 +267,52 @@ export function apply(ctx: DshClientContextLike): void {
     sidebarDispose = registerSidebar(readyCtx);
   });
 
+  // Native DSH floating selection pill action right next to "Quote text"
+  const selectionSlotDispose = ctx.slots?.inject?.('conversation.chat.selection-actions', () =>
+    ctx.slots?.register?.(
+      {
+        name: 'conversation.chat.selection-actions',
+        id: 'cortex-cv-selection-branch',
+        order: 20,
+        locale: 'dsh-cortex-cv',
+      },
+      (props) => {
+        if (!React) return null;
+        return React.createElement(
+          'button',
+          {
+            type: 'button',
+            onClick: () => {
+              const raw = props.readText?.()?.trim() ?? '';
+              props.clearSelection?.();
+              props.dismiss?.();
+              if (raw.length < 2) return;
+              const term = raw.length > 10 ? raw.slice(0, 10) : raw;
+              openCortexSidebar();
+              void branchController.branchOrTeleport(term, '划词分化', raw.slice(0, 120)).then(() => {
+                const snap = store.getSnapshot();
+                void saveHostState(props.sessionId, snap.graph, snap.transcripts);
+              });
+            },
+            style: {
+              border: 'none',
+              borderLeft: '1px solid #2e333d',
+              background: '#0c1116',
+              color: '#c8ff00',
+              fontSize: '11px',
+              fontWeight: 800,
+              padding: '4px 10px',
+              cursor: 'pointer',
+              whiteSpace: 'nowrap',
+            },
+          },
+          t('action.selectionBranch'),
+        );
+      },
+    ),
+  );
+
+  // Quick launcher action on finalized assistant messages
   const assistantSlotDispose = ctx.slots?.inject?.('conversation.chat.assistant-actions', () =>
     ctx.slots?.register?.(
       {
@@ -257,12 +328,7 @@ export function apply(ctx: DshClientContextLike): void {
           {
             type: 'button',
             title: t('action.branch'),
-            onClick: () => {
-              const sidebarRight = ctx.get?.('sidebarRight') as
-                | { openTab?: (kind: string) => void }
-                | undefined;
-              sidebarRight?.openTab?.('dsh-cortex-cv');
-            },
+            onClick: openCortexSidebar,
             style: {
               border: '1px solid #263644',
               background: '#0a0f14',
@@ -280,6 +346,7 @@ export function apply(ctx: DshClientContextLike): void {
 
   ctx.effect?.(() => () => {
     sidebarDispose?.();
+    if (typeof selectionSlotDispose === 'function') selectionSlotDispose();
     if (typeof assistantSlotDispose === 'function') assistantSlotDispose();
     if (typeof disposeLocale === 'function') disposeLocale();
   }, 'dsh-cortex-cv: lifecycle');

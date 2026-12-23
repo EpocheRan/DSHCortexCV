@@ -210,9 +210,18 @@ export class CortexApp {
     this.opticalField = new OpticalFieldEngine(this.store, this.localVisor, this.macroArray);
     this.opticalField.start();
 
-    this.unsubscribeStore = this.store.subscribe(() => {
+    this.unsubscribeStore = this.store.subscribe((ev) => {
       const snap = this.store.getSnapshot();
       this.options.onPersist?.(snap.graph, snap.transcripts);
+      this.localVisor.render(ev.kind === 'spawn' || ev.kind === 'teleport');
+      if (ev.kind === 'spawn' || ev.kind === 'teleport') {
+        const next = this.store.getActiveNode();
+        const prev = ev.prevNodeId ? (this.store.getNode(ev.prevNodeId) ?? null) : null;
+        this.localVisor.launchReticleTo(prev, next);
+      }
+      if (this.macroArray.isOpen()) {
+        this.macroArray.render();
+      }
       this.renderWorkbenchChrome(false);
     });
 

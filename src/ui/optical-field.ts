@@ -503,7 +503,7 @@ export class OpticalFieldEngine {
     // 4. Sonar neural sweep shockwave ring
     const sweepStart = this.globalSource.getSweepStartTime();
     if (sweepStart > 0) {
-      const elapsed = nowMs - sweepStart;
+      const elapsed = Math.max(0, nowMs - sweepStart);
       if (elapsed > 2200) {
         this.globalSource.clearSweepIfExpired(nowMs);
       } else {
