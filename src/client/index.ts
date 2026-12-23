@@ -1,6 +1,13 @@
+import {
+  assertValidHostGraphSnapshot,
+  type HostGraphSnapshot,
+} from '../contracts/bridge.schema.js';
+import type { SessionTranscript, WorkspaceGraph } from '../contracts/graph.schema.js';
 import { createSeedWorkspace } from '../core/seed.js';
 import { CortexStore } from '../core/store.js';
 import { CortexApp } from '../ui/cortex-app.js';
+
+const CORTEX_API_ROUTE = '/api/cortex-cv';
 
 interface DshClientContextLike {
   get?(serviceName: string): unknown;
@@ -32,6 +39,7 @@ interface SidebarRightTabsLike {
         order: number;
         title: () => string;
         description: () => string;
+        icon?: unknown;
       }[];
     },
     render: (props: { sessionId?: string }) => unknown,
@@ -54,12 +62,12 @@ const LOCALES: Record<string, Record<string, string>> = {
   zh: {
     'panel.tab': 'CORTEX.CV',
     'sidebar.guideDescription': '图状会话光学拓扑监视器：分支深挖、上下文隔离、8×8 晶圆寻址与全屏星域阵列。',
-    'action.branch': 'CORTEX 分化',
+    'action.branch': 'CORTEX 图谱',
   },
   en: {
     'panel.tab': 'CORTEX.CV',
     'sidebar.guideDescription': 'Graph-based conversation optical topology monitor with isolated branching and macro array.',
-    'action.branch': 'CORTEX Branch',
+    'action.branch': 'CORTEX Graph',
   },
 };
 
@@ -75,6 +83,40 @@ function tryLoadReact(): ReactLike | null {
   return null;
 }
 
+async function fetchHostState(sessionId: string | undefined): Promise<HostGraphSnapshot | null> {
+  try {
+    const res = await fetch(CORTEX_API_ROUTE, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'state', sessionId }),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { ok?: boolean; snapshot?: unknown };
+    if (!data.ok || !data.snapshot) return null;
+    return assertValidHostGraphSnapshot(data.snapshot);
+  } catch {
+    return null;
+  }
+}
+
+async function saveHostState(
+  sessionId: string | undefined,
+  graph: WorkspaceGraph,
+  transcripts: Record<string, SessionTranscript>,
+): Promise<void> {
+  try {
+    await fetch(CORTEX_API_ROUTE, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'save', sessionId, graph, transcripts }),
+    });
+  } catch {
+    // Non-fatal in offline/degraded mode
+  }
+}
+
 export const name = 'dsh-cortex-cv';
 export const inject = ['slots', 'locale', 'connection'] as const;
 
@@ -85,6 +127,36 @@ export function apply(ctx: DshClientContextLike): void {
   const store = new CortexStore(seed.graph, seed.transcripts);
   const React = tryLoadReact();
 
+  const CortexIcon = React
+    ? () =>
+        React.createElement(
+          'svg',
+          {
+            width: 15,
+            height: 15,
+            viewBox: '0 0 24 24',
+            fill: 'none',
+            'aria-hidden': 'true',
+          },
+          React.createElement('rect', {
+            x: 2,
+            y: 2,
+            width: 20,
+            height: 20,
+            stroke: 'currentColor',
+            strokeWidth: 1.5,
+          }),
+          React.createElement('rect', { x: 5.5, y: 5.5, width: 4, height: 4, fill: 'currentColor' }),
+          React.createElement('rect', { x: 14.5, y: 5.5, width: 4, height: 4, fill: 'currentColor' }),
+          React.createElement('rect', { x: 14.5, y: 14.5, width: 4, height: 4, fill: '#c8ff00' }),
+          React.createElement('path', {
+            d: 'M9.5 7.5H14.5M16.5 9.5V14.5',
+            stroke: 'currentColor',
+            strokeWidth: 1.5,
+          }),
+        )
+    : undefined;
+
   const switchHostSession = (sessionId: string) => {
     const sessions = ctx.get?.('sessions') as { select?: (id: string) => void } | undefined;
     try {
@@ -94,20 +166,45 @@ export function apply(ctx: DshClientContextLike): void {
     }
   };
 
-  const SidebarMountComponent = () => {
+  const SidebarMountComponent = (props: { sessionId?: string }) => {
     if (!React) return null;
     const ref = React.useRef<HTMLDivElement | null>(null);
+    const sessionIdRef = React.useRef<string | undefined>(props.sessionId);
+    sessionIdRef.current = props.sessionId;
+
     React.useEffect(() => {
       const el = ref.current;
       if (!el) return;
+      let saveTimer: ReturnType<typeof setTimeout> | null = null;
+      let hydrating = true;
+
       const app = new CortexApp({
         container: el,
         store,
         mode: 'sidebar-panel',
         onHostSessionSwitch: switchHostSession,
+        onPersist: (graph, transcripts) => {
+          if (hydrating) return;
+          if (saveTimer !== null) clearTimeout(saveTimer);
+          saveTimer = setTimeout(() => {
+            void saveHostState(sessionIdRef.current, graph, transcripts);
+          }, 300);
+        },
       });
-      return () => app.destroy();
-    }, []);
+
+      void fetchHostState(props.sessionId).then((snap) => {
+        if (snap) {
+          store.hydrate(snap.graph, snap.transcripts);
+        }
+        hydrating = false;
+      });
+
+      return () => {
+        if (saveTimer !== null) clearTimeout(saveTimer);
+        app.destroy();
+      };
+    }, [props.sessionId]);
+
     return React.createElement('div', {
       ref,
       style: { width: '100%', height: '100%', minHeight: 0, display: 'flex' },
@@ -130,10 +227,11 @@ export function apply(ctx: DshClientContextLike): void {
             order: 25,
             title: () => t('panel.tab'),
             description: () => t('sidebar.guideDescription'),
+            ...(CortexIcon ? { icon: CortexIcon } : {}),
           },
         ],
       },
-      () => (React ? React.createElement(SidebarMountComponent, null) : null),
+      (props) => (React ? React.createElement(SidebarMountComponent, { sessionId: props?.sessionId }) : null),
     );
     return typeof dispose === 'function' ? dispose : undefined;
   };
@@ -144,7 +242,6 @@ export function apply(ctx: DshClientContextLike): void {
     sidebarDispose = registerSidebar(readyCtx);
   });
 
-  // Register a clean quick-branch action on assistant messages if DSH slot exists
   const assistantSlotDispose = ctx.slots?.inject?.('conversation.chat.assistant-actions', () =>
     ctx.slots?.register?.(
       {

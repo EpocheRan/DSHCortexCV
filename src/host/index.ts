@@ -1,5 +1,10 @@
 import { assertValidHostGraphSnapshot, type HostGraphSnapshot } from '../contracts/bridge.schema.js';
-import type { SessionTranscript, WorkspaceGraph } from '../contracts/graph.schema.js';
+import {
+  assertValidSessionTranscript,
+  assertValidWorkspaceGraph,
+  type SessionTranscript,
+  type WorkspaceGraph,
+} from '../contracts/graph.schema.js';
 import { CortexStore } from '../core/store.js';
 import {
   runConceptExtractPrompt,
@@ -14,6 +19,8 @@ import {
   type CordisHostContextLike,
   type DshSessionHostAdapter,
 } from './session-adapter.js';
+
+export const CORTEX_API_ROUTE = '/api/cortex-cv';
 
 export interface CortexHostConfig {
   readonly workspaceRoot?: string;
@@ -163,19 +170,167 @@ export function createCortexHostController(
   };
 }
 
+interface CordisFetchRouteContext {
+  connection?: {
+    fetch?: {
+      register?(opts: {
+        path: string;
+        methods: string[];
+        requestBody: string;
+        fetch: (request: Request) => Promise<Response>;
+      }): (() => void) | void;
+    };
+  };
+  effect?(cb: () => (() => void) | void, label?: string): void;
+}
+
+interface CordisRichHostContext extends CordisHostContextLike {
+  provide?(serviceName: string, impl: unknown): void;
+  inject?(deps: readonly string[], cb: (child: CordisFetchRouteContext) => void): void;
+  logger?: { info?(msg: string): void; warn?(msg: string): void };
+}
+
+function jsonResponse(payload: unknown, status = 200): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8' },
+  });
+}
+
+async function resolveSessionWorkspaceRoot(
+  ctx: CordisHostContextLike,
+  sessionId: string | undefined,
+  fallbackRoot: string,
+): Promise<string> {
+  if (!sessionId) return fallbackRoot;
+  const sessions = ctx.get?.('sessions') as
+    | { get?(id: string): { header?: { cwd?: string } } | undefined }
+    | undefined;
+  const liveCwd = sessions?.get?.(sessionId)?.header?.cwd;
+  if (typeof liveCwd === 'string' && liveCwd.length > 0) return liveCwd;
+
+  const persistence = ctx.get?.('sessionPersistence') as
+    | { stat?(id: string): Promise<{ header?: { cwd?: string } } | undefined> }
+    | undefined;
+  if (typeof persistence?.stat === 'function') {
+    try {
+      const snap = await persistence.stat(sessionId);
+      const persistedCwd = snap?.header?.cwd;
+      if (typeof persistedCwd === 'string' && persistedCwd.length > 0) return persistedCwd;
+    } catch {
+      // Fall back cleanly
+    }
+  }
+  return fallbackRoot;
+}
+
 export const name = 'dsh-cortex-cv';
 
 export function apply(
-  ctx: CordisHostContextLike & {
-    provide?(serviceName: string, impl: unknown): void;
-  },
+  ctx: CordisRichHostContext,
   config?: CortexHostConfig,
 ): CortexHostController {
-  const workspaceRoot = config?.workspaceRoot ?? process.cwd();
-  const adapter = new CordisDshHostAdapter(ctx, workspaceRoot);
-  const controller = createCortexHostController(adapter);
+  const defaultWorkspaceRoot = config?.workspaceRoot ?? process.cwd();
+  const controllersByRoot = new Map<string, CortexHostController>();
+
+  const getControllerForRoot = (root: string): CortexHostController => {
+    const existing = controllersByRoot.get(root);
+    if (existing) return existing;
+    const ctrl = createCortexHostController(new CordisDshHostAdapter(ctx, root));
+    controllersByRoot.set(root, ctrl);
+    return ctrl;
+  };
+
+  const defaultController = getControllerForRoot(defaultWorkspaceRoot);
   if (typeof ctx.provide === 'function') {
-    ctx.provide('cortexCv', controller);
+    ctx.provide('cortexCv', defaultController);
   }
-  return controller;
+
+  ctx.inject?.(['connection'], (child) => {
+    child.effect?.(() => {
+      const dispose = child.connection?.fetch?.register?.({
+        path: CORTEX_API_ROUTE,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: async (request: Request): Promise<Response> => {
+          let body: Record<string, unknown>;
+          try {
+            const parsed: unknown = await request.json();
+            if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+              return jsonResponse({ ok: false, error: 'Request body must be a JSON object' }, 400);
+            }
+            body = parsed as Record<string, unknown>;
+          } catch {
+            return jsonResponse({ ok: false, error: 'Invalid JSON body' }, 400);
+          }
+
+          const sessionId = typeof body.sessionId === 'string' ? body.sessionId : undefined;
+          const root = await resolveSessionWorkspaceRoot(ctx, sessionId, defaultWorkspaceRoot);
+          const ctrl = getControllerForRoot(root);
+
+          try {
+            switch (body.action) {
+              case 'state': {
+                const snapshot = await ctrl.getSnapshot();
+                return jsonResponse({ ok: true, workspaceRoot: root, snapshot });
+              }
+              case 'save': {
+                const graph = assertValidWorkspaceGraph(body.graph);
+                const rawTr =
+                  typeof body.transcripts === 'object' && body.transcripts !== null
+                    ? (body.transcripts as Record<string, unknown>)
+                    : {};
+                const transcripts: Record<string, SessionTranscript> = {};
+                for (const [sid, val] of Object.entries(rawTr)) {
+                  transcripts[sid] = assertValidSessionTranscript(val);
+                }
+                await ctrl.saveSnapshot(graph, transcripts);
+                return jsonResponse({ ok: true });
+              }
+              case 'spawn': {
+                const term = typeof body.term === 'string' ? body.term : '';
+                const spawnKind = typeof body.spawnKind === 'string' ? body.spawnKind : '点词分化';
+                const sourceExcerpt =
+                  typeof body.sourceExcerpt === 'string' ? body.sourceExcerpt : undefined;
+                const result = await ctrl.spawnChildNode({
+                  term,
+                  spawnKind,
+                  ...(sourceExcerpt ? { sourceExcerpt } : {}),
+                });
+                return jsonResponse({ ok: true, result });
+              }
+              case 'extract': {
+                const nodeId = typeof body.nodeId === 'string' ? body.nodeId : '';
+                const messageId = typeof body.messageId === 'string' ? body.messageId : '';
+                const assistantReply =
+                  typeof body.assistantReply === 'string' ? body.assistantReply : '';
+                const result = await ctrl.extractConceptsForReply({
+                  nodeId,
+                  messageId,
+                  assistantReply,
+                });
+                return jsonResponse({ ok: true, result });
+              }
+              case 'bridges': {
+                const nodeId = typeof body.nodeId === 'string' ? body.nodeId : '';
+                const result = await ctrl.suggestCrossSectorBridges(nodeId);
+                return jsonResponse({ ok: true, result });
+              }
+              default:
+                return jsonResponse({ ok: false, error: 'Unknown action' }, 400);
+            }
+          } catch (err) {
+            return jsonResponse(
+              { ok: false, error: err instanceof Error ? err.message : String(err) },
+              500,
+            );
+          }
+        },
+      });
+      return typeof dispose === 'function' ? dispose : undefined;
+    }, 'dsh-cortex-cv: api route');
+  });
+
+  ctx.logger?.info?.(`dsh-cortex-cv: host plugin ready (route ${CORTEX_API_ROUTE})`);
+  return defaultController;
 }
