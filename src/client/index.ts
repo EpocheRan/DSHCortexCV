@@ -28,30 +28,33 @@ interface DshClientContextLike {
   slots?: {
     inject?(slotName: string, registerFn: () => (() => void) | void): (() => void) | void;
     register?(
-      descriptor: { name: string; id: string; order: number; locale?: string },
+      descriptor: {
+        name: string;
+        id?: string;
+        key?: string;
+        order?: number;
+        locale?: string;
+      },
       render: (props: SelectionActionOwnerProps) => unknown,
     ): (() => void) | void;
   };
 }
 
 interface SidebarRightTabsLike {
-  register?(
-    descriptor: {
+  register?(descriptor: {
+    id: string;
+    kind: string;
+    priority: string;
+    keepMounted: boolean;
+    title: () => string;
+    guide: readonly {
       id: string;
-      kind: string;
-      priority: string;
-      keepMounted: boolean;
+      order: number;
       title: () => string;
-      guide: readonly {
-        id: string;
-        order: number;
-        title: () => string;
-        description: () => string;
-        icon?: unknown;
-      }[];
-    },
-    render: (props: { sessionId?: string }) => unknown,
-  ): (() => void) | void;
+      description: () => string;
+      icon?: unknown;
+    }[];
+  }): (() => void) | void;
 }
 
 interface ReactLike {
@@ -236,29 +239,91 @@ export function apply(ctx: DshClientContextLike): void {
     });
   };
 
+  const SIDEBAR_TAB_ID = 'dsh-explore';
+  const SIDEBAR_TAB_KIND = 'dsh-cortex-cv';
+
   const registerSidebar = (hostCtx: DshClientContextLike): (() => void) | undefined => {
     const tabs = hostCtx.get?.('sidebarRightTabs') as SidebarRightTabsLike | undefined;
     if (!tabs || typeof tabs.register !== 'function') return undefined;
-    const dispose = tabs.register(
-      {
-        id: 'dsh-explore',
-        kind: 'dsh-cortex-cv',
-        priority: 'extension',
-        keepMounted: true,
-        title: () => t('panel.tab'),
-        guide: [
-          {
-            id: 'cortex-cv',
-            order: 25,
-            title: () => t('panel.tab'),
-            description: () => t('sidebar.guideDescription'),
-            ...(CortexIcon ? { icon: CortexIcon } : {}),
-          },
-        ],
-      },
-      (props) => (React ? React.createElement(SidebarMountComponent, { sessionId: props?.sessionId }) : null),
-    );
-    return typeof dispose === 'function' ? dispose : undefined;
+
+    const disposers: (() => void)[] = [];
+    const pushDisposer = (fn: unknown) => {
+      if (typeof fn === 'function') disposers.push(fn as () => void);
+    };
+
+    try {
+      pushDisposer(
+        tabs.register({
+          id: SIDEBAR_TAB_ID,
+          kind: SIDEBAR_TAB_KIND,
+          priority: 'extension',
+          keepMounted: true,
+          title: () => t('panel.tab'),
+          guide: [
+            {
+              id: 'cortex-cv',
+              order: 25,
+              title: () => t('panel.tab'),
+              description: () => t('sidebar.guideDescription'),
+              ...(CortexIcon ? { icon: CortexIcon } : {}),
+            },
+          ],
+        }),
+      );
+
+      pushDisposer(
+        hostCtx.slots?.inject?.('sidebar.right.pane.tab', () =>
+          hostCtx.slots?.register?.(
+            {
+              name: 'sidebar.right.pane.tab',
+              key: SIDEBAR_TAB_ID,
+              locale: 'dsh-cortex-cv',
+            },
+            (props) =>
+              React ? React.createElement(SidebarMountComponent, { sessionId: props?.sessionId }) : null,
+          ),
+        ),
+      );
+
+      pushDisposer(
+        hostCtx.slots?.inject?.('sidebar.right.pane.tab.title', () =>
+          hostCtx.slots?.register?.(
+            {
+              name: 'sidebar.right.pane.tab.title',
+              key: SIDEBAR_TAB_ID,
+            },
+            () => {
+              if (!React) return null;
+              return React.createElement(
+                'span',
+                { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
+                CortexIcon ? React.createElement(CortexIcon, null) : null,
+                React.createElement('span', null, t('panel.tab')),
+              );
+            },
+          ),
+        ),
+      );
+    } catch {
+      for (const d of [...disposers].reverse()) {
+        try {
+          d();
+        } catch {
+          // ignore
+        }
+      }
+      return undefined;
+    }
+
+    return () => {
+      for (const d of [...disposers].reverse()) {
+        try {
+          d();
+        } catch {
+          // ignore
+        }
+      }
+    };
   };
 
   let sidebarDispose = registerSidebar(ctx);
