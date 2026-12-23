@@ -25,6 +25,7 @@ export interface CortexAppOptions {
     transcripts: Record<string, SessionTranscript>,
   ) => void;
   readonly onHostSessionSwitch?: (sessionId: string) => void;
+  readonly onPowerChange?: (enabled: boolean) => void;
 }
 
 export class CortexApp {
@@ -326,6 +327,7 @@ export class CortexApp {
     }
     this.localVisor.setMonitorEnabled(enabled);
     this.opticalField.setMonitorEnabled(enabled);
+    this.options.onPowerChange?.(enabled);
     this.showToast(
       enabled
         ? 'CORTEX.CV // 光学监视腔与正文识词已激活'

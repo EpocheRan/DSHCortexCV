@@ -181,6 +181,13 @@ export {
 } from './ui/concept-engine.js';
 
 export {
+  DomConceptHighlightManager,
+  collectConceptRangesInElement,
+  findAssistantMessageContainer,
+  type HighlightHitEntry,
+} from './ui/dom-concept-overlay.js';
+
+export {
   HOT_FRAME_INTERVAL_MS,
   HOT_WINDOW_MS,
   IDLE_FRAME_INTERVAL_MS,

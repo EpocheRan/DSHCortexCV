@@ -1,17 +1,26 @@
 import {
+  assertValidExtractedConcepts,
   assertValidHostGraphSnapshot,
+  type ExtractedConcept,
   type HostGraphSnapshot,
 } from '../contracts/bridge.schema.js';
 import type { SessionTranscript, WorkspaceGraph } from '../contracts/graph.schema.js';
 import { createSeedWorkspace } from '../core/seed.js';
 import { CortexStore } from '../core/store.js';
+import { runConceptExtractPrompt } from '../host/prompt-pipeline.js';
 import { ConceptBranchController } from '../ui/concept-engine.js';
 import { CortexApp } from '../ui/cortex-app.js';
+import {
+  DomConceptHighlightManager,
+  findAssistantMessageContainer,
+} from '../ui/dom-concept-overlay.js';
+import { ensureCortexStylesInjected } from '../ui/styles.js';
 
 const CORTEX_API_ROUTE = '/api/cortex-cv';
 
-interface SelectionActionOwnerProps {
+interface SlotRenderProps {
   readonly sessionId?: string;
+  readonly messageId?: string;
   readonly readText?: () => string | null;
   readonly clearSelection?: () => void;
   readonly dismiss?: () => void;
@@ -35,7 +44,7 @@ interface DshClientContextLike {
         order?: number;
         locale?: string;
       },
-      render: (props: SelectionActionOwnerProps) => unknown,
+      render: (props: SlotRenderProps) => unknown,
     ): (() => void) | void;
   };
 }
@@ -130,16 +139,79 @@ async function saveHostState(
   }
 }
 
+async function extractConceptsViaHostOrLocal(params: {
+  sessionId?: string;
+  nodeId: string;
+  currentNodeTitle: string;
+  existingNodeIds: readonly string[];
+  messageId: string;
+  assistantReply: string;
+  boldCandidates: readonly string[];
+}): Promise<ExtractedConcept[]> {
+  let concepts: ExtractedConcept[] = [];
+  try {
+    const res = await fetch(CORTEX_API_ROUTE, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        action: 'extract',
+        sessionId: params.sessionId,
+        nodeId: params.nodeId,
+        messageId: params.messageId,
+        assistantReply: params.assistantReply.slice(0, 8000),
+      }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { ok?: boolean; result?: { concepts?: unknown } };
+      if (data.ok && data.result?.concepts) {
+        concepts = assertValidExtractedConcepts(data.result.concepts);
+      }
+    }
+  } catch {
+    // Fall back to governed client-side extraction
+  }
+
+  if (concepts.length === 0) {
+    const localOut = await runConceptExtractPrompt({
+      currentNodeTitle: params.currentNodeTitle,
+      existingNodeIds: params.existingNodeIds,
+      assistantReply: params.assistantReply.slice(0, 8000),
+    });
+    concepts = localOut.concepts;
+  }
+
+  // Supplement with concise bold nouns rendered in the finalized message (up to 6 total)
+  const seen = new Set(concepts.map((c) => c.term));
+  for (const raw of params.boldCandidates) {
+    if (concepts.length >= 6) break;
+    const clean = raw.trim().replace(/[：:·。，,（）()[\]【】]/g, '');
+    if (clean.length >= 2 && clean.length <= 14 && !seen.has(clean)) {
+      seen.add(clean);
+      concepts.push({ term: clean, reason: '正文加粗关键概念' });
+    }
+  }
+
+  return concepts.slice(0, 6);
+}
+
 export const name = 'dsh-cortex-cv';
 export const inject = ['slots', 'locale', 'connection'] as const;
 
 export function apply(ctx: DshClientContextLike): void {
+  if (typeof document !== 'undefined') {
+    ensureCortexStylesInjected(document);
+  }
+
   const disposeLocale = ctx.locale?.register?.('dsh-cortex-cv', LOCALES);
   const t = ctx.locale?.bind?.('dsh-cortex-cv') ?? ((k: string) => LOCALES.zh?.[k] ?? k);
   const seed = createSeedWorkspace('dsh-live');
   const store = new CortexStore(seed.graph, seed.transcripts);
   const branchController = new ConceptBranchController(store);
   const React = tryLoadReact();
+
+  let activeSessionId: string | undefined;
+  const extractedCache = new Map<string, ExtractedConcept[]>();
 
   const openCortexSidebar = () => {
     const sidebarRight = ctx.get?.('sidebarRight') as
@@ -163,6 +235,15 @@ export function apply(ctx: DshClientContextLike): void {
       // Ignore if session id is local-only
     }
   };
+
+  // Non-destructive CSS Custom Highlight manager for direct clicking of concepts inside DSH chat messages
+  const domHighlightManager = new DomConceptHighlightManager(store, (term, excerpt) => {
+    openCortexSidebar();
+    void branchController.branchOrTeleport(term, '点词分化', excerpt).then(() => {
+      const snap = store.getSnapshot();
+      void saveHostState(activeSessionId, snap.graph, snap.transcripts);
+    });
+  });
 
   const CortexIcon = React
     ? () =>
@@ -199,6 +280,7 @@ export function apply(ctx: DshClientContextLike): void {
     const ref = React.useRef<HTMLDivElement | null>(null);
     const sessionIdRef = React.useRef<string | undefined>(props.sessionId);
     sessionIdRef.current = props.sessionId;
+    activeSessionId = props.sessionId;
 
     React.useEffect(() => {
       const el = ref.current;
@@ -211,6 +293,9 @@ export function apply(ctx: DshClientContextLike): void {
         store,
         mode: 'sidebar-panel',
         onHostSessionSwitch: switchHostSession,
+        onPowerChange: (enabled) => {
+          domHighlightManager.setEnabled(enabled);
+        },
         onPersist: (graph, transcripts) => {
           if (hydrating) return;
           if (saveTimer !== null) clearTimeout(saveTimer);
@@ -237,6 +322,74 @@ export function apply(ctx: DshClientContextLike): void {
       ref,
       style: { width: '100%', height: '100%', minHeight: 0, display: 'flex' },
     });
+  };
+
+  const AssistantActionComponent = (props: SlotRenderProps) => {
+    if (!React) return null;
+    const btnRef = React.useRef<HTMLButtonElement | null>(null);
+    const msgId = props.messageId ?? '';
+
+    React.useEffect(() => {
+      if (props.sessionId) activeSessionId = props.sessionId;
+      const btn = btnRef.current;
+      if (!btn || !msgId) return;
+      const msgEl = findAssistantMessageContainer(btn);
+      if (!msgEl) return;
+
+      let cancelled = false;
+      const cached = extractedCache.get(msgId);
+      if (cached) {
+        domHighlightManager.registerMessage(msgId, msgEl, cached);
+      } else {
+        const replyText = (msgEl.textContent ?? '').trim();
+        if (replyText.length >= 16) {
+          const boldCandidates: string[] = [];
+          msgEl.querySelectorAll('strong, b').forEach((b) => {
+            const txt = (b.textContent ?? '').trim();
+            if (txt.length >= 2 && txt.length <= 16) boldCandidates.push(txt);
+          });
+          const active = store.getActiveNode();
+          const existingNodeIds = store.getGraph().nodes.map((n) => n.id);
+          void extractConceptsViaHostOrLocal({
+            ...(props.sessionId ? { sessionId: props.sessionId } : {}),
+            nodeId: active.id,
+            currentNodeTitle: active.title,
+            existingNodeIds,
+            messageId: msgId,
+            assistantReply: replyText,
+            boldCandidates,
+          }).then((concepts) => {
+            if (cancelled) return;
+            extractedCache.set(msgId, concepts);
+            domHighlightManager.registerMessage(msgId, msgEl, concepts);
+          });
+        }
+      }
+
+      return () => {
+        cancelled = true;
+        domHighlightManager.unregisterMessage(msgId);
+      };
+    }, [msgId, props.sessionId]);
+
+    return React.createElement(
+      'button',
+      {
+        ref: btnRef,
+        type: 'button',
+        title: t('action.branch'),
+        onClick: openCortexSidebar,
+        style: {
+          border: '1px solid #263644',
+          background: '#0a0f14',
+          color: '#c8ff00',
+          fontSize: '11px',
+          padding: '2px 7px',
+          cursor: 'pointer',
+        },
+      },
+      t('action.branch'),
+    );
   };
 
   const SIDEBAR_TAB_ID = 'dsh-explore';
@@ -377,7 +530,7 @@ export function apply(ctx: DshClientContextLike): void {
     ),
   );
 
-  // Quick launcher action on finalized assistant messages
+  // Finalized assistant message hook: attaches non-destructive CSS.highlights clickable concepts + quick launcher
   const assistantSlotDispose = ctx.slots?.inject?.('conversation.chat.assistant-actions', () =>
     ctx.slots?.register?.(
       {
@@ -386,30 +539,18 @@ export function apply(ctx: DshClientContextLike): void {
         order: 35,
         locale: 'dsh-cortex-cv',
       },
-      () => {
-        if (!React) return null;
-        return React.createElement(
-          'button',
-          {
-            type: 'button',
-            title: t('action.branch'),
-            onClick: openCortexSidebar,
-            style: {
-              border: '1px solid #263644',
-              background: '#0a0f14',
-              color: '#c8ff00',
-              fontSize: '11px',
-              padding: '2px 7px',
-              cursor: 'pointer',
-            },
-          },
-          t('action.branch'),
-        );
-      },
+      (props) =>
+        React
+          ? React.createElement(AssistantActionComponent, {
+              sessionId: props?.sessionId,
+              messageId: props?.messageId,
+            })
+          : null,
     ),
   );
 
   ctx.effect?.(() => () => {
+    domHighlightManager.destroy();
     sidebarDispose?.();
     if (typeof selectionSlotDispose === 'function') selectionSlotDispose();
     if (typeof assistantSlotDispose === 'function') assistantSlotDispose();

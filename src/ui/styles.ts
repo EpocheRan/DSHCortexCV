@@ -791,6 +791,27 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
 }
 .gls-teleport-btn:hover { filter: brightness(1.1); }
 
+/* Non-destructive CSS Custom Highlight API styles for live DSH chat messages */
+::highlight(cortex-term-exists) {
+  background-color: rgba(44, 230, 168, 0.14);
+  color: #9ef2d4;
+  text-decoration: underline solid rgba(44, 230, 168, 0.85);
+}
+::highlight(cortex-term-spawn) {
+  background-color: rgba(255, 51, 75, 0.12);
+  color: #f3c1c8;
+  text-decoration: underline dashed rgba(255, 51, 75, 0.85);
+}
+.cortex-term-tip {
+  position: fixed; z-index: 165; pointer-events: none;
+  background: rgba(6, 10, 14, 0.96); border: 1px solid #263644;
+  border-left: 2px solid var(--ch-acid);
+  color: var(--ch-bone); padding: 4px 8px; font-size: 9.5px;
+  max-width: 300px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  opacity: 0; transition: opacity 0.08s;
+}
+.cortex-term-tip.show { opacity: 1; }
+
 /* Toast */
 .crt-toast {
   position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%) translateY(10px);

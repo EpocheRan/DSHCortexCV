@@ -129,4 +129,13 @@ test('Stage 3: async post-reply concept extraction & cross-sector bridge discove
   assert.equal(fallbackRes.usedFallback, true);
   assert.ok(fallbackRes.concepts.some((c) => c.term === '事件视界'));
   assert.ok(fallbackRes.concepts.some((c) => c.term === '测地线'));
+
+  // 3. General engineering topic fallback extracts Chinese technical compounds & identifiers
+  const generalRes = await fallbackController.extractConceptsAsync(
+    '黑洞',
+    turn.assistantMessageId,
+    '在分布式架构中，通过一致性协议和缓存机制降低数据库持久化延迟，并由 TypeBox 契约校验。',
+  );
+  assert.ok(generalRes.concepts.length >= 2);
+  assert.ok(generalRes.concepts.some((c) => c.term.includes('协议') || c.term.includes('架构') || c.term === 'TypeBox'));
 });

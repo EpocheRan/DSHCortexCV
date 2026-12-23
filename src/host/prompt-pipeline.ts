@@ -103,16 +103,36 @@ export function fallbackExtractConcepts(input: ConceptExtractInput): ExtractedCo
     pushTerm(item.term, item.reason);
   }
 
-  // 3. Extract quoted concepts 「...」 or uppercase technical identifiers
-  for (const m of text.matchAll(/「([^「」]{2,18})」/g)) {
+  // 3. Extract quoted concepts 「...」 / “...” / 『...』
+  for (const m of text.matchAll(/[「『“]([^「」『』“”\s]{2,14})[」』”]/g)) {
     if (found.length >= 6) break;
     const term = m[1];
-    if (term) pushTerm(term, '正文强调的核心术语');
+    if (term) pushTerm(term, '正文强调的核心概念');
   }
-  for (const m of text.matchAll(/\b([A-Z][A-Za-z0-9/=-]{3,20})\b/g)) {
+
+  // 4. Extract Chinese technical/conceptual noun compounds
+  const cnConceptRe =
+    /([\u4e00-\u9fa5]{2,6}(?:原理|定理|引擎|架构|协议|算法|模型|机制|模式|契约|接口|组件|插件|图谱|矩阵|准星|视口|拓扑|管线|框架|策略|通道|缓存|索引|网关|路由|容器|内核|闭包|渲染|布局|扇区|节点|分支|持久化|分布|网络|系统|结构|效应|定律|方程|张量|空间|变换|函数|量子|视界|辐射|引力|熵))/g;
+  for (const m of text.matchAll(cnConceptRe)) {
     if (found.length >= 6) break;
     const term = m[1];
-    if (term && term !== 'ORIGIN' && term !== 'ACTIVE') {
+    if (term) pushTerm(term, '正文识别的核心术语');
+  }
+
+  // 5. Extract technical Latin identifiers (CamelCase / dotted / acronyms)
+  for (const m of text.matchAll(/\b([A-Z][A-Za-z0-9._/=-]{2,22})\b/g)) {
+    if (found.length >= 6) break;
+    const term = m[1];
+    if (
+      term &&
+      term !== 'ORIGIN' &&
+      term !== 'ACTIVE' &&
+      term !== 'HTTP' &&
+      term !== 'JSON' &&
+      term !== 'HTML' &&
+      term !== 'TRUE' &&
+      term !== 'FALSE'
+    ) {
       pushTerm(term, '关键技术概念标识');
     }
   }
