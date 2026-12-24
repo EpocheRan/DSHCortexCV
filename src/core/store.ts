@@ -873,19 +873,46 @@ export class CortexStore {
       .map((n) => n.id);
     if (victims.length === 0) return [];
 
+    const prevActive = this.getNode(this.graph.activeNodeId);
     const victimSet = new Set(victims);
+    for (const node of this.graph.nodes) {
+      if (victimSet.has(node.id)) {
+        this.transcripts.delete(node.sessionId);
+      }
+    }
+
+    let fallbackId: string | null = null;
+    if (prevActive && victimSet.has(prevActive.id)) {
+      let cursor: GraphNode | undefined = prevActive.parent ? this.getNode(prevActive.parent) : undefined;
+      while (cursor && victimSet.has(cursor.id)) {
+        cursor = cursor.parent ? this.getNode(cursor.parent) : undefined;
+      }
+      fallbackId = cursor?.id ?? this.graph.clusters[targetCluster]?.rootId ?? null;
+    }
+
     this.graph.nodes = this.graph.nodes.filter((n) => !victimSet.has(n.id));
     this.graph.edges = this.graph.edges.filter(
       (e) => !victimSet.has(e.from) && !victimSet.has(e.to),
     );
+    this.invalidateDerivedCaches();
 
-    if (!this.getNode(this.graph.activeNodeId)) {
+    if (this.prevVisitedNodeId && victimSet.has(this.prevVisitedNodeId)) {
+      this.prevVisitedNodeId = null;
+    }
+    if (fallbackId && this.getNode(fallbackId)) {
+      this.graph.activeNodeId = fallbackId;
+    } else if (!this.getNode(this.graph.activeNodeId)) {
       const cl = this.graph.clusters[targetCluster];
       if (cl) this.graph.activeNodeId = cl.rootId;
     }
 
     this.relayoutCluster(targetCluster);
-    this.emit({ kind: 'gc', activeNodeId: this.graph.activeNodeId, affectedIds: victims });
+    this.emit({
+      kind: 'gc',
+      ...(prevActive && prevActive.id !== this.graph.activeNodeId ? { prevNodeId: prevActive.id } : {}),
+      activeNodeId: this.graph.activeNodeId,
+      affectedIds: victims,
+    });
     return victims;
   }
 
@@ -893,7 +920,6 @@ export class CortexStore {
     const target = this.getNode(nodeId);
     if (!target || target.isRoot) return [];
 
-    const fallback = target.parent ?? this.graph.clusters[target.cluster]?.rootId ?? this.graph.activeNodeId;
     const toDelete = new Set<string>([target.id]);
     let changed = true;
     while (changed) {
@@ -906,15 +932,36 @@ export class CortexStore {
       }
     }
 
+    const clusterRootId = this.graph.clusters[target.cluster]?.rootId;
+    const fallbackNode =
+      (target.parent && !toDelete.has(target.parent) ? this.getNode(target.parent) : undefined) ??
+      (clusterRootId ? this.getNode(clusterRootId) : undefined);
+    const fallback = fallbackNode?.id ?? this.graph.activeNodeId;
+
+    for (const node of this.graph.nodes) {
+      if (toDelete.has(node.id)) {
+        this.transcripts.delete(node.sessionId);
+      }
+    }
+
     this.graph.nodes = this.graph.nodes.filter((n) => !toDelete.has(n.id));
     this.graph.edges = this.graph.edges.filter(
       (e) => !toDelete.has(e.from) && !toDelete.has(e.to),
     );
+    if (this.prevVisitedNodeId && toDelete.has(this.prevVisitedNodeId)) {
+      this.prevVisitedNodeId = null;
+    }
     this.graph.activeNodeId = fallback;
+    this.invalidateDerivedCaches();
     this.relayoutCluster(target.cluster);
 
     const deleted = [...toDelete];
-    this.emit({ kind: 'prune', activeNodeId: this.graph.activeNodeId, affectedIds: deleted });
+    this.emit({
+      kind: 'prune',
+      prevNodeId: target.id,
+      activeNodeId: this.graph.activeNodeId,
+      affectedIds: deleted,
+    });
     return deleted;
   }
 

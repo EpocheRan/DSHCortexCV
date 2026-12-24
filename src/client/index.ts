@@ -502,6 +502,7 @@ export function apply(ctx: DshClientContextLike): void {
   let singletonHostEl: HTMLDivElement | null = null;
   let singletonApp: CortexApp | null = null;
   let singletonDoc: Document | null = null;
+  let inFlightSavePromise: Promise<void> = Promise.resolve();
   let singletonOwnerEl: HTMLDivElement | null = null;
   let singletonSuspendRafId: number | null = null;
   const singletonSessionIdRef: { current: string | undefined } = { current: undefined };
@@ -1131,7 +1132,12 @@ export function apply(ctx: DshClientContextLike): void {
           mode: 'sidebar-panel',
           onHostSessionSwitch: switchHostSession,
           onArchiveSessions: (sessionIds) => {
-            void archiveHostSessions(singletonSessionIdRef.current, sessionIds);
+            const anchorSid = store.getActiveNodeOrNull()?.sessionId;
+            const reqSid =
+              anchorSid && !anchorSid.startsWith('sess-')
+                ? anchorSid
+                : singletonSessionIdRef.current;
+            void inFlightSavePromise.finally(() => archiveHostSessions(reqSid, sessionIds));
           },
           onDeleteSector: (clusterId) => {
             void deleteHostSector(singletonSessionIdRef.current, clusterId).then((snap) => {
@@ -1161,7 +1167,14 @@ export function apply(ctx: DshClientContextLike): void {
             });
           },
           onPersist: (graph, transcripts) => {
-            void saveHostState(singletonSessionIdRef.current, graph, transcripts);
+            const anchorSid = store.getActiveNodeOrNull()?.sessionId;
+            const reqSid =
+              anchorSid && !anchorSid.startsWith('sess-')
+                ? anchorSid
+                : singletonSessionIdRef.current;
+            const saveP = saveHostState(reqSid, graph, transcripts);
+            inFlightSavePromise = saveP;
+            void saveP;
           },
         });
       } else if (singletonHostEl.parentElement !== el) {

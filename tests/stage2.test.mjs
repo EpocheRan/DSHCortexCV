@@ -172,8 +172,41 @@ test('Stage 2: Consciousness Dock operations (flashback, pin, fold, manual link,
 
   // Recursive prune removes node and its descendants, cannot prune ORIGIN
   assert.deepEqual(store.pruneActiveNode('黑洞'), []);
+  const pruneEvents = [];
+  const unsub = store.subscribe((ev) => pruneEvents.push(ev));
+  store.teleportTo('测地线');
   const pruned = store.pruneActiveNode('测地线');
+  unsub();
   assert.ok(pruned.includes('测地线'));
   assert.ok(pruned.includes('黎曼曲率张量'));
   assert.equal(store.getActiveNode().id, '黑洞');
+  assert.equal(store.getNode('测地线'), undefined);
+  assert.equal(store.getNode('黎曼曲率张量'), undefined);
+  const pruneEv = pruneEvents.find((ev) => ev.kind === 'prune');
+  assert.ok(pruneEv);
+  assert.equal(pruneEv.prevNodeId, '测地线');
+  assert.equal(pruneEv.activeNodeId, '黑洞');
+});
+
+test('Stage 2: runAutoGC falls back active ephemeral node to its surviving parent branch', () => {
+  const { graph, transcripts } = createSeedWorkspace('stage2-gc-fallback');
+  const store = new CortexStore(graph, transcripts);
+
+  store.teleportTo('测地线');
+  const spawned = store.spawnOrTeleport({ term: '测试临时叶', spawnKind: '点词分化' });
+  assert.equal(spawned.created, true);
+  assert.equal(store.getActiveNode().id, '测试临时叶');
+
+  const gcEvents = [];
+  const unsub = store.subscribe((ev) => gcEvents.push(ev));
+  const victims = store.runAutoGC('c1');
+  unsub();
+
+  assert.ok(victims.includes('测试临时叶'));
+  assert.equal(store.getNode('测试临时叶'), undefined);
+  assert.equal(store.getActiveNode().id, '测地线');
+  const gcEv = gcEvents.find((ev) => ev.kind === 'gc');
+  assert.ok(gcEv);
+  assert.equal(gcEv.prevNodeId, '测试临时叶');
+  assert.equal(gcEv.activeNodeId, '测地线');
 });

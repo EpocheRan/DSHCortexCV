@@ -1143,18 +1143,30 @@ export class LocalVisorView {
       .getClusterNodes(active.cluster)
       .filter((n) => this.store.getNodeMetrics(n.id).ephemeral)
       .map((n) => n.sessionId);
+    const seqBefore = this.renderSeq;
     const victims = this.store.runAutoGC();
     if (victims.length === 0) {
       this.callbacks.onToast('CLEAN // 当前扇区无 0 轮待定节点');
       return;
     }
+    const cur = this.store.getActiveNodeOrNull();
+    if (this.renderSeq === seqBefore) {
+      this.render(true);
+    }
+    if (cur) {
+      this.launchReticleTo(active.id !== cur.id ? active : null, cur);
+      if (active.id !== cur.id) {
+        this.callbacks.onNodeActivated?.(cur.id, active.id);
+      }
+    }
     if (victimSessionIds.length > 0) {
       this.callbacks.onSessionsArchived?.(victimSessionIds);
     }
-    const cur = this.store.getActiveNodeOrNull();
-    this.render(true);
-    if (cur) this.launchReticleTo(null, cur);
-    this.callbacks.onToast(`PURGED // 已清退 [${victims.join(', ')}]`);
+    this.callbacks.onToast(
+      cur && active.id !== cur.id
+        ? `PURGED // 已清退 [${victims.join(', ')}]，已返回【${cur.id}】`
+        : `PURGED // 已清退 [${victims.join(', ')}]`,
+    );
   }
 
   private handlePruneBranch(): void {
@@ -1176,15 +1188,25 @@ export class LocalVisorView {
       .filter((n) => toDelete.has(n.id) && !n.isRoot)
       .map((n) => n.sessionId);
 
+    const seqBefore = this.renderSeq;
     const removed = this.store.pruneActiveNode(active.id);
     if (removed.length === 0) return;
+    const cur = this.store.getActiveNodeOrNull();
+    if (this.renderSeq === seqBefore) {
+      this.render(true);
+    }
+    if (cur) {
+      this.launchReticleTo(active, cur);
+      this.callbacks.onNodeActivated?.(cur.id, active.id);
+    }
     if (removedSessionIds.length > 0) {
       this.callbacks.onSessionsArchived?.(removedSessionIds);
     }
-    const cur = this.store.getActiveNodeOrNull();
-    this.render(true);
-    if (cur) this.launchReticleTo(null, cur);
-    this.callbacks.onToast(`EXCISED // 已切除【${active.id}】及下属分支 (${removed.length} 节点)`);
+    this.callbacks.onToast(
+      cur
+        ? `EXCISED // 已切除【${active.id}】(${removed.length} 节点)，已返回【${cur.id}】`
+        : `EXCISED // 已切除【${active.id}】及下属分支 (${removed.length} 节点)`,
+    );
   }
 
   private toggleDrawer(force?: boolean): void {

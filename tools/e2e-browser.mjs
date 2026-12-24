@@ -225,6 +225,20 @@ async function main() {
     assert.equal(drawerCheck.cells, 64, 'Wafer drawer must render 64 slots');
     assert.equal(drawerCheck.pinText, '✓已固');
 
+    // 3.5. Prune spawned branch -> must automatically return to and activate parent branch ("黑洞")
+    const pruneCheck = await cdp.evalJs(`(async () => {
+      document.querySelector('[data-act="prune"]')?.click();
+      await new Promise(r => setTimeout(r, 120));
+      return {
+        dockName: document.querySelector('.dock-big-name')?.textContent,
+        toast: document.querySelector('.crt-toast')?.textContent,
+        activeCardId: document.querySelector('.node-group.is-active-node')?.getAttribute('data-node-id'),
+      };
+    })()`);
+    assert.equal(pruneCheck.dockName, '黑洞', 'Pruning branch must automatically activate parent branch');
+    assert.equal(pruneCheck.activeCardId, '黑洞', 'Active graph card must switch back to parent branch');
+    assert.match(pruneCheck.toast ?? '', /已返回【黑洞】/);
+
     // 4. Test all 5 responsive tiers + power toggle OFF/ON
     const tierCheck = await cdp.evalJs(`(() => {
       const app = window.__CORTEX_APP__;

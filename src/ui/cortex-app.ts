@@ -248,11 +248,17 @@ export class CortexApp {
       // Never deep-clone/serialize or persist back to host during hydrate or pure active-node teleport
       if (this.options.onPersist && ev.kind !== 'hydrate' && ev.kind !== 'teleport') {
         if (this.persistTimer !== null) clearTimeout(this.persistTimer);
-        this.persistTimer = setTimeout(() => {
+        if (ev.kind === 'prune' || ev.kind === 'gc') {
           this.persistTimer = null;
           const snap = this.store.getSnapshot();
-          this.options.onPersist?.(snap.graph, snap.transcripts);
-        }, 450);
+          this.options.onPersist(snap.graph, snap.transcripts);
+        } else {
+          this.persistTimer = setTimeout(() => {
+            this.persistTimer = null;
+            const snap = this.store.getSnapshot();
+            this.options.onPersist?.(snap.graph, snap.transcripts);
+          }, 450);
+        }
       }
 
       if (this.suspended) {
@@ -271,10 +277,10 @@ export class CortexApp {
         return;
       }
 
-      if (ev.kind === 'teleport') {
+      if (ev.kind === 'teleport' || ((ev.kind === 'prune' || ev.kind === 'gc') && ev.prevNodeId)) {
         this.opticalField.markSessionSwitchCooldown(160);
       }
-      this.localVisor.render(ev.kind === 'spawn' || ev.kind === 'teleport');
+      this.localVisor.render(ev.kind === 'spawn' || ev.kind === 'teleport' || ev.kind === 'prune');
       if (ev.kind === 'spawn' || ev.kind === 'teleport') {
         const next = this.store.getActiveNodeOrNull();
         const prev = ev.prevNodeId ? (this.store.getNode(ev.prevNodeId) ?? null) : null;
