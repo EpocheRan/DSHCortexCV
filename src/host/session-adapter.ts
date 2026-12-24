@@ -1,6 +1,6 @@
 import type { HostGraphSnapshot } from '../contracts/bridge.schema.js';
 import type { SessionTranscript, WorkspaceGraph } from '../contracts/graph.schema.js';
-import { createSeedWorkspace } from '../core/seed.js';
+import { createEmptyWorkspace, createSeedWorkspace } from '../core/seed.js';
 import {
   loadSessionTranscripts,
   loadWorkspaceGraph,
@@ -89,13 +89,18 @@ export class LocalFallbackHostAdapter implements DshSessionHostAdapter {
     nativeSelectionSlot: false,
   };
   private readonly persistToDisk: boolean;
+  private readonly seedMode: 'demo' | 'empty';
   private memoryGraph: WorkspaceGraph | null = null;
   private memoryTranscripts: Record<string, SessionTranscript> = {};
   private sessionSeq = 1;
 
-  constructor(workspaceRoot: string, options?: { persistToDisk?: boolean }) {
+  constructor(
+    workspaceRoot: string,
+    options?: { persistToDisk?: boolean; seedMode?: 'demo' | 'empty' },
+  ) {
     this.workspaceRoot = workspaceRoot;
     this.persistToDisk = options?.persistToDisk ?? true;
+    this.seedMode = options?.seedMode ?? 'demo';
   }
 
   async loadSnapshot(): Promise<HostGraphSnapshot> {
@@ -114,7 +119,9 @@ export class LocalFallbackHostAdapter implements DshSessionHostAdapter {
     }
 
     if (!this.memoryGraph) {
-      const seed = createSeedWorkspace(deriveWorkspaceId(this.workspaceRoot));
+      const wsId = deriveWorkspaceId(this.workspaceRoot);
+      const seed =
+        this.seedMode === 'empty' ? createEmptyWorkspace(wsId) : createSeedWorkspace(wsId);
       this.memoryGraph = seed.graph;
       this.memoryTranscripts = seed.transcripts;
       if (this.persistToDisk) {
@@ -161,7 +168,7 @@ export class CordisDshHostAdapter extends LocalFallbackHostAdapter {
   override readonly capabilities: DshSessionHostCapabilities;
 
   constructor(ctx: CordisHostContextLike, workspaceRoot: string) {
-    super(workspaceRoot, { persistToDisk: true });
+    super(workspaceRoot, { persistToDisk: true, seedMode: 'empty' });
     this.ctx = ctx;
     const sessions = this.getSessionsService();
     const llm = this.getLlmService();

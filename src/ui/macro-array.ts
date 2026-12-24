@@ -731,21 +731,25 @@ export class MacroArrayView implements GlobalOpticSource {
         const nh = 42;
         const nx0 = ngx - nw * 0.5;
         const ny0 = ngy - nh * 0.5;
+        let baseFill = '#0b131b';
         let fill = '#0b131b';
         let stroke = '#2ce6a8';
         let txt = '#e8ece6';
         let sub = '#2ce6a8';
         if (isAct) {
+          baseFill = '#c8ff00';
           fill = 'url(#gAcidScan)';
           stroke = '#c8ff00';
           txt = '#050804';
           sub = '#1c2400';
         } else if (n.isRoot) {
+          baseFill = '#e8ece6';
           fill = 'url(#gBoneScan)';
           stroke = '#e8ece6';
           txt = '#05080b';
           sub = '#2b353d';
         } else if (m.ephemeral) {
+          baseFill = '#18080c';
           fill = '#18080c';
           stroke = '#ff334b';
           txt = '#ffd0d6';
@@ -756,6 +760,7 @@ export class MacroArrayView implements GlobalOpticSource {
         innerParts.push(`
           <g data-interactive="1" data-gl-node="${escapeHtml(n.id)}" data-probe="NODE [${escapeHtml(cl.code)} · ${escapeHtml(n.code)} ${escapeHtml(n.id)}] · 单击预览 · 双击迁入会话" style="cursor:pointer;">
             ${isSel ? `<rect x="${(nx0 - 4).toFixed(1)}" y="${(ny0 - 4).toFixed(1)}" width="${nw + 8}" height="${nh + 8}" fill="none" stroke="#c8ff00" stroke-width="1.8"/>` : ''}
+            <rect x="${nx0.toFixed(1)}" y="${ny0.toFixed(1)}" width="${nw}" height="${nh}" fill="${baseFill}"/>
             <rect x="${nx0.toFixed(1)}" y="${ny0.toFixed(1)}" width="${nw}" height="${nh}" fill="${fill}" stroke="${stroke}" stroke-width="0.65" stroke-dasharray="${m.ephemeral ? '5 3' : '16 2 6 2'}"/>
             <path d="M ${nx0.toFixed(1)} ${(ny0 + 14).toFixed(1)} L ${nx0.toFixed(1)} ${ny0.toFixed(1)} L ${(nx0 + 22).toFixed(1)} ${ny0.toFixed(1)} M ${(nx0 + nw - 20).toFixed(1)} ${(ny0 + nh).toFixed(1)} L ${(nx0 + nw).toFixed(1)} ${(ny0 + nh).toFixed(1)} L ${(nx0 + nw).toFixed(1)} ${(ny0 + nh - 14).toFixed(1)}" fill="none" stroke="${stroke}" stroke-width="2.2"/>
             ${

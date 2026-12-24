@@ -120,6 +120,69 @@ export class CortexStore {
     return this.graph.nodes.find((n) => n.id === id);
   }
 
+  getNodeBySessionId(sessionId: string): GraphNode | undefined {
+    return this.graph.nodes.find((n) => n.sessionId === sessionId);
+  }
+
+  bindOrCreateSessionOrigin(sessionId: string, rawTitle?: string): GraphNode {
+    const existing = this.getNodeBySessionId(sessionId);
+    if (existing) {
+      if (this.graph.activeNodeId !== existing.id) {
+        this.teleportTo(existing.id);
+      }
+      return existing;
+    }
+
+    const cleanTitle = (rawTitle ?? '').trim();
+    const label = cleanTitle
+      ? cleanTitle.length > 14
+        ? cleanTitle.slice(0, 14)
+        : cleanTitle
+      : `会话-${this.getClusters().length + 1}`;
+
+    // If graph currently only holds the placeholder initial origin node with no children, claim it
+    if (
+      this.graph.nodes.length === 1 &&
+      this.graph.nodes[0]?.sessionId === 'sess-live-origin'
+    ) {
+      const placeholder = this.graph.nodes[0];
+      const oldId = placeholder.id;
+      const cl = this.graph.clusters[placeholder.cluster];
+      placeholder.id = label;
+      placeholder.sessionId = sessionId;
+      placeholder.title = cleanTitle || `${label}（起源母体）`;
+      placeholder.updatedAt = Date.now();
+      if (cl) {
+        cl.rootId = label;
+        cl.shortName = label.length > 8 ? label.slice(0, 8) : label;
+        cl.slogan = `ORIGIN // ${cl.shortName}`;
+      }
+      if (this.graph.activeNodeId === oldId) {
+        this.graph.activeNodeId = label;
+      }
+      const oldTr = this.transcripts.get('sess-live-origin');
+      this.transcripts.delete('sess-live-origin');
+      this.transcripts.set(sessionId, oldTr ? { ...oldTr, sessionId } : { sessionId, messages: [] });
+      this.emit({ kind: 'hydrate', activeNodeId: label });
+      return placeholder;
+    }
+
+    const cl = this.createSector(
+      label,
+      label.length > 8 ? label.slice(0, 8) : label,
+      'ORIGIN',
+    );
+    const createdRoot = this.getNode(cl.rootId)!;
+    const oldSessionId = createdRoot.sessionId;
+    createdRoot.sessionId = sessionId;
+    if (cleanTitle) createdRoot.title = cleanTitle;
+    const tr = this.transcripts.get(oldSessionId);
+    this.transcripts.delete(oldSessionId);
+    this.transcripts.set(sessionId, tr ? { ...tr, sessionId } : { sessionId, messages: [] });
+    this.emit({ kind: 'hydrate', activeNodeId: createdRoot.id });
+    return createdRoot;
+  }
+
   getActiveNode(): GraphNode {
     const active = this.getNode(this.graph.activeNodeId) ?? this.graph.nodes[0];
     if (!active) {

@@ -173,7 +173,8 @@ export function renderPhysicalCVNodeSvg(
   const hSeed = hashStr(node.id);
 
   let chCol = '#2ce6a8';
-  let surfFill = 'rgba(7, 14, 19, 0.91)';
+  let baseFill = 'rgba(7, 14, 19, 0.94)';
+  let surfFill = 'rgba(7, 14, 19, 0.94)';
   let titleCol = '#e8ece6';
   let metaCol = '#2ce6a8';
   let gaugeOn = '#2ce6a8';
@@ -181,6 +182,7 @@ export function renderPhysicalCVNodeSvg(
 
   if (isAct) {
     chCol = '#c8ff00';
+    baseFill = '#c8ff00';
     surfFill = 'url(#acidPhosphorFill)';
     titleCol = '#050804';
     metaCol = '#1d2600';
@@ -188,6 +190,7 @@ export function renderPhysicalCVNodeSvg(
     roiTag = `ACTIVE // L${metrics.depth} · ${metrics.messageCount}条 · ~${metrics.tokenEstimate}tok`;
   } else if (node.isRoot) {
     chCol = '#e8ece6';
+    baseFill = '#e8ece6';
     surfFill = 'url(#boneCeramicFill)';
     titleCol = '#05080b';
     metaCol = '#313c45';
@@ -195,6 +198,7 @@ export function renderPhysicalCVNodeSvg(
     roiTag = `ORIGIN // L0 · ${metrics.messageCount}条 · ~${metrics.tokenEstimate}tok`;
   } else if (ephem) {
     chCol = '#ff334b';
+    baseFill = 'rgba(18, 7, 10, 0.92)';
     surfFill = 'url(#decaySurfaceFill)';
     titleCol = '#ffd0d6';
     metaCol = '#ff334b';
@@ -219,7 +223,8 @@ export function renderPhysicalCVNodeSvg(
         <path d="M ${x0 - 5} ${y0 + 9} L ${x0 - 5} ${y0 - 5} L ${x0 + 11} ${y0 - 5} M ${x1 - 11} ${y0 - 5} L ${x1 + 5} ${y0 - 5} L ${x1 + 5} ${y0 + 9} M ${x0 - 5} ${y1 - 9} L ${x0 - 5} ${y1 + 5} L ${x0 + 11} ${y1 + 5} M ${x1 - 11} ${y1 + 5} L ${x1 + 5} ${y1 + 5} L ${x1 + 5} ${y1 - 9}" fill="none" stroke="${isAct ? '#e8ece6' : '#c8ff00'}" stroke-width="1.3"/>
       </g>
       <text x="${x0}" y="${y0 - 3.5}" font-family="JetBrains Mono, monospace" font-size="7.1" font-weight="800" fill="${chCol}" opacity="${isAct ? 1 : 0.8}">${escapeHtml(roiTag)}</text>
-      <rect x="${x0}" y="${y0}" width="${w}" height="${h}" fill="${surfFill}"/>
+      <rect x="${x0}" y="${y0}" width="${w}" height="${h}" fill="${baseFill}"/>
+      ${surfFill !== baseFill ? `<rect x="${x0}" y="${y0}" width="${w}" height="${h}" fill="${surfFill}"/>` : ''}
       <rect x="${x0}" y="${y0}" width="${w}" height="${h}" fill="none" stroke="${chCol}" stroke-width="0.55" stroke-dasharray="${ephem ? '5 3 1.5 2.5 9 4' : '18 2 7 1.5 26 2'}" opacity="0.82"/>
       <path d="M ${x0} ${y0 + 17} L ${x0} ${y0} L ${x0 + 28} ${y0}" fill="none" stroke="${chCol}" stroke-width="2.6"/>
       <line x1="${x0 + 28}" y1="${y0}" x2="${x0 + 54}" y2="${y0}" stroke="${chCol}" stroke-width="1.3"/>

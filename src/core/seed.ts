@@ -629,3 +629,64 @@ export function createSeedWorkspace(workspaceId = 'dsh-explore'): SeedWorkspaceB
 
   return { graph, transcripts };
 }
+
+export function createEmptyWorkspace(
+  workspaceId = 'dsh-live',
+  initial?: { readonly sessionId?: string; readonly title?: string },
+): SeedWorkspaceBundle {
+  const now = Date.now();
+  const rawTitle = (initial?.title ?? '').trim();
+  const rootId = rawTitle ? (rawTitle.length > 14 ? rawTitle.slice(0, 14) : rawTitle) : '当前会话';
+  const sessionId = initial?.sessionId?.trim() || 'sess-live-origin';
+  const shortName = rootId.length > 8 ? rootId.slice(0, 8) : rootId;
+
+  const graph = assertValidWorkspaceGraph({
+    version: 1,
+    workspaceId,
+    activeNodeId: rootId,
+    clusters: {
+      c1: {
+        id: 'c1',
+        idx: 1,
+        code: 'C-01',
+        shortName,
+        enTag: 'ORIGIN',
+        slogan: `ORIGIN // ${shortName}`,
+        rootId,
+        collapsed: false,
+        w: 280,
+        h: 186,
+      },
+    },
+    nodes: [
+      {
+        id: rootId,
+        sessionId,
+        code: 'N-01',
+        cluster: 'c1',
+        isRoot: true,
+        parent: null,
+        title: rawTitle || '当前会话（起源母体）',
+        lx: 204,
+        ly: 124,
+        relGX: 0,
+        relGY: -42,
+        userTurns: 1,
+        pinned: false,
+        folded: false,
+        createdAt: now,
+        updatedAt: now,
+      },
+    ],
+    edges: [],
+  });
+
+  const transcripts: Record<string, SessionTranscript> = {
+    [sessionId]: {
+      sessionId,
+      messages: [],
+    },
+  };
+
+  return { graph, transcripts };
+}

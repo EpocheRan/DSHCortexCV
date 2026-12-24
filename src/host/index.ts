@@ -5,6 +5,7 @@ import {
   type SessionTranscript,
   type WorkspaceGraph,
 } from '../contracts/graph.schema.js';
+import { createEmptyWorkspace } from '../core/seed.js';
 import { CortexStore } from '../core/store.js';
 import {
   runConceptExtractPrompt,
@@ -28,7 +29,8 @@ export interface CortexHostConfig {
 
 export interface CortexHostController {
   readonly adapter: DshSessionHostAdapter;
-  getSnapshot(): Promise<HostGraphSnapshot>;
+  getSnapshot(sessionMeta?: { sessionId?: string; title?: string }): Promise<HostGraphSnapshot>;
+  resetWorkspace(sessionMeta?: { sessionId?: string; title?: string }): Promise<HostGraphSnapshot>;
   saveSnapshot(
     graph: WorkspaceGraph,
     transcripts: Readonly<Record<string, SessionTranscript>>,
@@ -69,12 +71,37 @@ export function createCortexHostController(
   return {
     adapter,
 
-    async getSnapshot(): Promise<HostGraphSnapshot> {
+    async getSnapshot(sessionMeta): Promise<HostGraphSnapshot> {
       const store = await ensureStore();
+      if (sessionMeta?.sessionId) {
+        const beforeCount = store.getGraph().nodes.length;
+        const beforeActive = store.getActiveNode().id;
+        store.bindOrCreateSessionOrigin(sessionMeta.sessionId, sessionMeta.title);
+        if (
+          store.getGraph().nodes.length !== beforeCount ||
+          store.getActiveNode().id !== beforeActive
+        ) {
+          const updated = store.getSnapshot();
+          await adapter.persistSnapshot(updated.graph, updated.transcripts);
+        }
+      }
       const { graph, transcripts } = store.getSnapshot();
       return assertValidHostGraphSnapshot({
         graph,
         transcripts,
+        hostCapabilities: { ...adapter.capabilities },
+      });
+    },
+
+    async resetWorkspace(sessionMeta): Promise<HostGraphSnapshot> {
+      const store = await ensureStore();
+      const wsId = store.getGraph().workspaceId;
+      const fresh = createEmptyWorkspace(wsId, sessionMeta);
+      store.hydrate(fresh.graph, fresh.transcripts);
+      await adapter.persistSnapshot(fresh.graph, fresh.transcripts);
+      return assertValidHostGraphSnapshot({
+        graph: fresh.graph,
+        transcripts: fresh.transcripts,
         hostCapabilities: { ...adapter.capabilities },
       });
     },
@@ -197,31 +224,41 @@ function jsonResponse(payload: unknown, status = 200): Response {
   });
 }
 
-async function resolveSessionWorkspaceRoot(
+async function resolveSessionMeta(
   ctx: CordisHostContextLike,
   sessionId: string | undefined,
   fallbackRoot: string,
-): Promise<string> {
-  if (!sessionId) return fallbackRoot;
+): Promise<{ root: string; title?: string }> {
+  if (!sessionId) return { root: fallbackRoot };
   const sessions = ctx.get?.('sessions') as
-    | { get?(id: string): { header?: { cwd?: string } } | undefined }
+    | { get?(id: string): { header?: { cwd?: string; title?: string } } | undefined }
     | undefined;
-  const liveCwd = sessions?.get?.(sessionId)?.header?.cwd;
-  if (typeof liveCwd === 'string' && liveCwd.length > 0) return liveCwd;
+  const liveHeader = sessions?.get?.(sessionId)?.header;
+  const liveCwd = liveHeader?.cwd;
+  const liveTitle = liveHeader?.title;
+  if (typeof liveCwd === 'string' && liveCwd.length > 0) {
+    return { root: liveCwd, ...(typeof liveTitle === 'string' && liveTitle ? { title: liveTitle } : {}) };
+  }
 
   const persistence = ctx.get?.('sessionPersistence') as
-    | { stat?(id: string): Promise<{ header?: { cwd?: string } } | undefined> }
+    | { stat?(id: string): Promise<{ header?: { cwd?: string; title?: string } } | undefined> }
     | undefined;
   if (typeof persistence?.stat === 'function') {
     try {
       const snap = await persistence.stat(sessionId);
       const persistedCwd = snap?.header?.cwd;
-      if (typeof persistedCwd === 'string' && persistedCwd.length > 0) return persistedCwd;
+      const persistedTitle = snap?.header?.title;
+      if (typeof persistedCwd === 'string' && persistedCwd.length > 0) {
+        return {
+          root: persistedCwd,
+          ...(typeof persistedTitle === 'string' && persistedTitle ? { title: persistedTitle } : {}),
+        };
+      }
     } catch {
       // Fall back cleanly
     }
   }
-  return fallbackRoot;
+  return { root: fallbackRoot, ...(typeof liveTitle === 'string' && liveTitle ? { title: liveTitle } : {}) };
 }
 
 export const name = 'dsh-cortex-cv';
@@ -265,14 +302,24 @@ export function apply(
           }
 
           const sessionId = typeof body.sessionId === 'string' ? body.sessionId : undefined;
-          const root = await resolveSessionWorkspaceRoot(ctx, sessionId, defaultWorkspaceRoot);
-          const ctrl = getControllerForRoot(root);
+          const meta = await resolveSessionMeta(ctx, sessionId, defaultWorkspaceRoot);
+          const ctrl = getControllerForRoot(meta.root);
 
           try {
             switch (body.action) {
               case 'state': {
-                const snapshot = await ctrl.getSnapshot();
-                return jsonResponse({ ok: true, workspaceRoot: root, snapshot });
+                const snapshot = await ctrl.getSnapshot({
+                  ...(sessionId ? { sessionId } : {}),
+                  ...(meta.title ? { title: meta.title } : {}),
+                });
+                return jsonResponse({ ok: true, workspaceRoot: meta.root, snapshot });
+              }
+              case 'reset': {
+                const snapshot = await ctrl.resetWorkspace({
+                  ...(sessionId ? { sessionId } : {}),
+                  ...(meta.title ? { title: meta.title } : {}),
+                });
+                return jsonResponse({ ok: true, workspaceRoot: meta.root, snapshot });
               }
               case 'save': {
                 const graph = assertValidWorkspaceGraph(body.graph);

@@ -26,6 +26,7 @@ export interface CortexAppOptions {
   ) => void;
   readonly onHostSessionSwitch?: (sessionId: string) => void;
   readonly onPowerChange?: (enabled: boolean) => void;
+  readonly onResetWorkspace?: () => void;
 }
 
 export class CortexApp {
@@ -164,13 +165,16 @@ export class CortexApp {
       });
     } else {
       this.container.innerHTML = `
-        <div class="cortex-root kb-on" style="height:100%; width:100%; display:flex; flex-direction:column;">
-          <div style="display:flex; align-items:center; justify-content:space-between; padding:4px 8px; background:#090d12; border-bottom:1px solid #18232c; flex-shrink:0;">
-            <span class="mono" style="font-size:9px; font-weight:900; color:var(--ch-bone);">CORTEX.CV // SIDEBAR_HOST</span>
-            <button type="button" class="mon-power-btn mono on" data-wb-act="toggle-power">
-              <i class="mps-led"></i>
-              <span class="mps-val">[ON]</span>
-            </button>
+        <div class="cortex-root kb-on" style="height:100%; width:100%; display:flex; flex-direction:column; overflow:hidden;">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; padding:4px 8px; background:#090d12; border-bottom:1px solid #18232c; flex-shrink:0;">
+            <span class="mono" style="font-size:9px; font-weight:900; color:var(--ch-bone);">CORTEX.CV // LIVE</span>
+            <div style="display:flex; align-items:center; gap:6px;">
+              ${this.options.onResetWorkspace ? '<button type="button" class="mon-power-btn mono" data-wb-act="reset-graph" title="清空当前工作区图谱，从零开始">清空</button>' : ''}
+              <button type="button" class="mon-power-btn mono on" data-wb-act="toggle-power">
+                <i class="mps-led"></i>
+                <span class="mps-val">[ON]</span>
+              </button>
+            </div>
           </div>
           <aside class="dsh-right" data-tier="md" style="flex:1; min-height:0;"></aside>
         </div>
@@ -240,6 +244,10 @@ export class CortexApp {
       const wbAct = target.closest<HTMLElement>('[data-wb-act]')?.dataset.wbAct;
       if (wbAct === 'toggle-power') {
         this.setPowerEnabled(!this.monitorOn);
+        return;
+      }
+      if (wbAct === 'reset-graph') {
+        this.options.onResetWorkspace?.();
         return;
       }
       if (wbAct === 'send') {

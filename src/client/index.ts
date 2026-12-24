@@ -5,7 +5,7 @@ import {
   type HostGraphSnapshot,
 } from '../contracts/bridge.schema.js';
 import type { SessionTranscript, WorkspaceGraph } from '../contracts/graph.schema.js';
-import { createSeedWorkspace } from '../core/seed.js';
+import { createEmptyWorkspace } from '../core/seed.js';
 import { CortexStore } from '../core/store.js';
 import { runConceptExtractPrompt } from '../host/prompt-pipeline.js';
 import { ConceptBranchController } from '../ui/concept-engine.js';
@@ -121,6 +121,23 @@ async function fetchHostState(sessionId: string | undefined): Promise<HostGraphS
   }
 }
 
+async function resetHostState(sessionId: string | undefined): Promise<HostGraphSnapshot | null> {
+  try {
+    const res = await fetch(CORTEX_API_ROUTE, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'reset', sessionId }),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { ok?: boolean; snapshot?: unknown };
+    if (!data.ok || !data.snapshot) return null;
+    return assertValidHostGraphSnapshot(data.snapshot);
+  } catch {
+    return null;
+  }
+}
+
 async function saveHostState(
   sessionId: string | undefined,
   graph: WorkspaceGraph,
@@ -200,7 +217,7 @@ export const inject = ['slots', 'locale', 'connection'] as const;
 export function apply(ctx: DshClientContextLike): void {
   const disposeLocale = ctx.locale?.register?.('dsh-cortex-cv', LOCALES);
   const t = ctx.locale?.bind?.('dsh-cortex-cv') ?? ((k: string) => LOCALES.zh?.[k] ?? k);
-  const seed = createSeedWorkspace('dsh-live');
+  const seed = createEmptyWorkspace('dsh-live');
   const store = new CortexStore(seed.graph, seed.transcripts);
   const branchController = new ConceptBranchController(store);
   const React = tryLoadReact();
@@ -290,6 +307,18 @@ export function apply(ctx: DshClientContextLike): void {
         onHostSessionSwitch: switchHostSession,
         onPowerChange: (enabled) => {
           domHighlightManager.setEnabled(enabled);
+        },
+        onResetWorkspace: () => {
+          void resetHostState(sessionIdRef.current).then((snap) => {
+            if (snap) {
+              store.hydrate(snap.graph, snap.transcripts);
+            } else {
+              const blank = createEmptyWorkspace('dsh-live', {
+                ...(sessionIdRef.current ? { sessionId: sessionIdRef.current } : {}),
+              });
+              store.hydrate(blank.graph, blank.transcripts);
+            }
+          });
         },
         onPersist: (graph, transcripts) => {
           if (hydrating) return;

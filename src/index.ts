@@ -78,7 +78,11 @@ export {
   type WaferSlotDescriptor,
 } from './core/wafer.js';
 
-export { createSeedWorkspace, type SeedWorkspaceBundle } from './core/seed.js';
+export {
+  createEmptyWorkspace,
+  createSeedWorkspace,
+  type SeedWorkspaceBundle,
+} from './core/seed.js';
 
 export {
   CortexStore,
