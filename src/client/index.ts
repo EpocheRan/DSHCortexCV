@@ -14,6 +14,7 @@ import {
   DomConceptHighlightManager,
   findAssistantMessageContainers,
 } from '../ui/dom-concept-overlay.js';
+import { ensureCortexStylesInjected } from '../ui/styles.js';
 
 const CORTEX_API_ROUTE = '/api/cortex-cv';
 
@@ -409,7 +410,13 @@ export function apply(ctx: DshClientContextLike): void {
     }
   };
 
+  let closePopoverCleanup: (() => void) | null = null;
+
   const closeConfirmPopover = () => {
+    if (closePopoverCleanup) {
+      closePopoverCleanup();
+      closePopoverCleanup = null;
+    }
     if (confirmPopoverEl) {
       confirmPopoverEl.remove();
       confirmPopoverEl = null;
@@ -460,39 +467,32 @@ export function apply(ctx: DshClientContextLike): void {
 
     removeRootPickBanner();
     if (!hostDoc || !hostDoc.body) return;
+    ensureCortexStylesInjected(hostDoc);
 
     const banner = hostDoc.createElement('div');
-    banner.style.position = 'fixed';
-    banner.style.top = '14px';
-    banner.style.left = '50%';
-    banner.style.transform = 'translateX(-50%)';
-    banner.style.zIndex = '99998';
-    banner.style.display = 'flex';
-    banner.style.alignItems = 'center';
-    banner.style.gap = '10px';
-    banner.style.padding = '7px 12px';
-    banner.style.background = 'rgba(6, 11, 16, 0.97)';
-    banner.style.border = '1px solid #c8ff00';
-    banner.style.borderLeft = '3px solid #c8ff00';
-    banner.style.boxShadow = '0 10px 30px rgba(0,0,0,0.65)';
-    banner.style.color = '#e8ece6';
-    banner.style.fontSize = '12px';
-    banner.style.fontFamily = 'PingFang SC, Microsoft YaHei, sans-serif';
+    banner.className = 'cv-hud-banner';
+
+    const led = hostDoc.createElement('span');
+    led.style.width = '7px';
+    led.style.height = '7px';
+    led.style.background = '#c8ff00';
+    led.style.boxShadow = '0 0 8px #c8ff00';
+    led.style.flexShrink = '0';
 
     const label = hostDoc.createElement('span');
-    label.textContent = 'CORTEX 建区 // 请点击正文中的高亮名词或划选词语以创建 ORIGIN 根节点';
+    label.textContent = 'TARGET_LOCK // 点击对话正文高亮名词或划选词语定为 ORIGIN 根节点';
     label.style.color = '#c8ff00';
-    label.style.fontWeight = '700';
+    label.style.fontWeight = '800';
 
     const quickBtn = hostDoc.createElement('button');
     quickBtn.type = 'button';
-    quickBtn.textContent = '用当前主题建根';
+    quickBtn.textContent = '◈ 用当前主题建根';
     quickBtn.style.border = '1px solid #2ce6a8';
     quickBtn.style.background = 'rgba(44, 230, 168, 0.14)';
     quickBtn.style.color = '#2ce6a8';
     quickBtn.style.fontSize = '11px';
-    quickBtn.style.fontWeight = '700';
-    quickBtn.style.padding = '3px 8px';
+    quickBtn.style.fontWeight = '800';
+    quickBtn.style.padding = '3px 9px';
     quickBtn.style.cursor = 'pointer';
     quickBtn.onclick = () => {
       const topic = extractKnowledgeNodeName(fallbackTitle ?? activeSessionTitle) || '新主题';
@@ -501,7 +501,7 @@ export function apply(ctx: DshClientContextLike): void {
 
     const cancelBtn = hostDoc.createElement('button');
     cancelBtn.type = 'button';
-    cancelBtn.textContent = '取消';
+    cancelBtn.textContent = '× 取消';
     cancelBtn.style.border = '1px solid #354656';
     cancelBtn.style.background = '#0a1016';
     cancelBtn.style.color = '#9bb0c1';
@@ -515,6 +515,7 @@ export function apply(ctx: DshClientContextLike): void {
       notifyUi();
     };
 
+    banner.appendChild(led);
     banner.appendChild(label);
     banner.appendChild(quickBtn);
     banner.appendChild(cancelBtn);
@@ -529,63 +530,74 @@ export function apply(ctx: DshClientContextLike): void {
   ) => {
     const doc = anchorEl.ownerDocument;
     hostDoc = doc;
+    ensureCortexStylesInjected(doc);
     closeConfirmPopover();
 
     const rect = anchorEl.getBoundingClientRect();
     const pop = doc.createElement('div');
-    pop.style.position = 'fixed';
-    pop.style.left = `${Math.max(12, Math.min(rect.left, (doc.defaultView?.innerWidth ?? 1200) - 310))}px`;
-    pop.style.bottom = `${Math.max(54, (doc.defaultView?.innerHeight ?? 800) - rect.top + 8)}px`;
-    pop.style.width = '292px';
-    pop.style.zIndex = '99999';
-    pop.style.background = 'rgba(7, 12, 17, 0.98)';
-    pop.style.border = '1px solid #c8ff00';
-    pop.style.borderTop = '2px solid #c8ff00';
-    pop.style.boxShadow = '0 14px 36px rgba(0,0,0,0.75)';
-    pop.style.padding = '10px 12px';
-    pop.style.color = '#e8ece6';
-    pop.style.fontFamily = 'PingFang SC, Microsoft YaHei, sans-serif';
+    pop.className = 'cv-hud-popover';
+    pop.style.left = `${Math.max(12, Math.min(rect.left, (doc.defaultView?.innerWidth ?? 1200) - 322))}px`;
+    pop.style.bottom = `${Math.max(54, (doc.defaultView?.innerHeight ?? 800) - rect.top + 10)}px`;
+
+    const headStrip = doc.createElement('div');
+    headStrip.style.display = 'flex';
+    headStrip.style.alignItems = 'center';
+    headStrip.style.justifyContent = 'space-between';
+    headStrip.style.padding = '5px 11px';
+    headStrip.style.background = 'rgba(200, 255, 0, 0.1)';
+    headStrip.style.borderBottom = '1px solid rgba(200, 255, 0, 0.25)';
+    headStrip.style.fontFamily = 'JetBrains Mono, Consolas, monospace';
+    headStrip.style.fontSize = '9.5px';
+    headStrip.style.fontWeight = '900';
+    headStrip.style.color = '#c8ff00';
+    headStrip.textContent = 'CORTEX.CV // SECTOR_INIT';
+
+    const bodyWrap = doc.createElement('div');
+    bodyWrap.style.padding = '10px 12px 11px';
 
     const titleEl = doc.createElement('div');
-    titleEl.textContent = '创建 CORTEX 知识区？';
+    titleEl.textContent = '将当前会话纳入 CORTEX 知识区？';
     titleEl.style.fontSize = '12.5px';
     titleEl.style.fontWeight = '800';
-    titleEl.style.color = '#c8ff00';
-    titleEl.style.marginBottom = '5px';
+    titleEl.style.color = '#e8ece6';
+    titleEl.style.marginBottom = '6px';
 
     const descEl = doc.createElement('div');
     descEl.textContent =
-      '确认后请点击正文中的任意词语创建 ORIGIN 根节点。衍生出的子会话将统一挂载在当前根会话下。';
+      '确认后点击正文任意高亮名词即可建立 ORIGIN 根节点；后续衍生子会话将统一挂载在此根会话下。';
     descEl.style.fontSize = '11px';
-    descEl.style.lineHeight = '1.5';
-    descEl.style.color = '#a7bac8';
-    descEl.style.marginBottom = '10px';
+    descEl.style.lineHeight = '1.55';
+    descEl.style.color = '#93a9ba';
+    descEl.style.marginBottom = '11px';
 
     const btnRow = doc.createElement('div');
     btnRow.style.display = 'flex';
     btnRow.style.justifyContent = 'flex-end';
-    btnRow.style.gap = '6px';
+    btnRow.style.gap = '7px';
 
     const cancelBtn = doc.createElement('button');
     cancelBtn.type = 'button';
-    cancelBtn.textContent = '取消';
+    cancelBtn.textContent = 'ESC 取消';
     cancelBtn.style.border = '1px solid #2e3e4d';
     cancelBtn.style.background = '#0a1016';
     cancelBtn.style.color = '#9bb0c1';
-    cancelBtn.style.fontSize = '11px';
+    cancelBtn.style.fontFamily = 'JetBrains Mono, Consolas, PingFang SC, sans-serif';
+    cancelBtn.style.fontSize = '10.5px';
+    cancelBtn.style.fontWeight = '700';
     cancelBtn.style.padding = '4px 10px';
     cancelBtn.style.cursor = 'pointer';
     cancelBtn.onclick = () => closeConfirmPopover();
 
     const confirmBtn = doc.createElement('button');
     confirmBtn.type = 'button';
-    confirmBtn.textContent = '确认创建区';
+    confirmBtn.textContent = '▸ 确认建区';
     confirmBtn.style.border = '1px solid #c8ff00';
     confirmBtn.style.background = '#c8ff00';
     confirmBtn.style.color = '#050804';
-    confirmBtn.style.fontSize = '11px';
-    confirmBtn.style.fontWeight = '800';
-    confirmBtn.style.padding = '4px 10px';
+    confirmBtn.style.fontFamily = 'JetBrains Mono, Consolas, PingFang SC, sans-serif';
+    confirmBtn.style.fontSize = '10.5px';
+    confirmBtn.style.fontWeight = '900';
+    confirmBtn.style.padding = '4px 12px';
     confirmBtn.style.cursor = 'pointer';
     confirmBtn.onclick = () => {
       startRootPickMode(sessionId, doc, liveTitle);
@@ -593,11 +605,28 @@ export function apply(ctx: DshClientContextLike): void {
 
     btnRow.appendChild(cancelBtn);
     btnRow.appendChild(confirmBtn);
-    pop.appendChild(titleEl);
-    pop.appendChild(descEl);
-    pop.appendChild(btnRow);
+    bodyWrap.appendChild(titleEl);
+    bodyWrap.appendChild(descEl);
+    bodyWrap.appendChild(btnRow);
+    pop.appendChild(headStrip);
+    pop.appendChild(bodyWrap);
     doc.body.appendChild(pop);
     confirmPopoverEl = pop;
+
+    const onOutsideClick = (ev: MouseEvent) => {
+      const tgt = ev.target as Node | null;
+      if (tgt && (pop.contains(tgt) || anchorEl.contains(tgt))) return;
+      closeConfirmPopover();
+    };
+    const onEsc = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') closeConfirmPopover();
+    };
+    doc.addEventListener('mousedown', onOutsideClick, true);
+    doc.addEventListener('keydown', onEsc, true);
+    closePopoverCleanup = () => {
+      doc.removeEventListener('mousedown', onOutsideClick, true);
+      doc.removeEventListener('keydown', onEsc, true);
+    };
   };
 
   const handleTermAction = async (
@@ -671,8 +700,10 @@ export function apply(ctx: DshClientContextLike): void {
   );
 
   const CortexIcon = React
-    ? (props?: { color?: string; size?: number }) =>
-        React.createElement(
+    ? (props?: { color?: string; accent?: string; size?: number }) => {
+        const stroke = props?.color && props.color !== 'inherit' ? props.color : '#dce4ea';
+        const accent = props?.accent ?? '#c8ff00';
+        return React.createElement(
           'svg',
           {
             width: props?.size ?? 14,
@@ -681,35 +712,63 @@ export function apply(ctx: DshClientContextLike): void {
             fill: 'none',
             'aria-hidden': 'true',
           },
-          React.createElement('rect', {
-            x: 2,
-            y: 2,
-            width: 20,
-            height: 20,
-            stroke: props?.color ?? 'currentColor',
+          // Corner viewfinder L-brackets
+          React.createElement('path', {
+            d: 'M2 7V2H7M17 2H22V7M22 17V22H17M7 22H2V17',
+            stroke,
+            strokeWidth: 1.9,
+          }),
+          // Internal 45-deg topology circuit
+          React.createElement('path', {
+            d: 'M8 8H12.5L16 11.5V16M8 16H11.5',
+            stroke,
+            strokeWidth: 1.5,
+            opacity: 0.85,
+          }),
+          // Origin + child nodes + glowing active core
+          React.createElement('rect', { x: 5.5, y: 5.5, width: 4, height: 4, fill: stroke }),
+          React.createElement('rect', { x: 5.5, y: 14.5, width: 3.5, height: 3.5, fill: '#2ce6a8' }),
+          React.createElement('rect', { x: 14, y: 14, width: 4.5, height: 4.5, fill: accent }),
+        );
+      }
+    : undefined;
+
+  const ScanReticleIcon = React
+    ? (props?: { active?: boolean }) => {
+        const col = props?.active ? '#2ce6a8' : '#7c92a4';
+        return React.createElement(
+          'svg',
+          {
+            width: 13,
+            height: 13,
+            viewBox: '0 0 20 20',
+            fill: 'none',
+            'aria-hidden': 'true',
+          },
+          React.createElement('path', {
+            d: 'M2 6V2H6M14 2H18V6M18 14V18H14M6 18H2V14',
+            stroke: col,
             strokeWidth: 1.6,
           }),
-          React.createElement('rect', {
-            x: 5.5,
-            y: 5.5,
-            width: 4,
-            height: 4,
-            fill: props?.color ?? 'currentColor',
+          React.createElement('line', {
+            x1: 4.5,
+            y1: 10,
+            x2: 15.5,
+            y2: 10,
+            stroke: props?.active ? '#c8ff00' : col,
+            strokeWidth: 1.6,
           }),
-          React.createElement('rect', {
-            x: 14.5,
-            y: 5.5,
-            width: 4,
-            height: 4,
-            fill: props?.color ?? 'currentColor',
+          React.createElement('line', {
+            x1: 6,
+            y1: 14,
+            x2: 14,
+            y2: 14,
+            stroke: col,
+            strokeWidth: 1.4,
+            strokeDasharray: '2.5 1.5',
           }),
-          React.createElement('rect', { x: 14.5, y: 14.5, width: 4, height: 4, fill: '#c8ff00' }),
-          React.createElement('path', {
-            d: 'M9.5 7.5H14.5M16.5 9.5V14.5',
-            stroke: props?.color ?? 'currentColor',
-            strokeWidth: 1.5,
-          }),
-        )
+        );
+      }
     : undefined;
 
   const BranchBadgeIcon = React
@@ -871,8 +930,11 @@ export function apply(ctx: DshClientContextLike): void {
     }, []);
 
     React.useEffect(() => {
+      if (btnRef.current) {
+        hostDoc = btnRef.current.ownerDocument;
+        ensureCortexStylesInjected(hostDoc);
+      }
       if (!sid) return;
-      if (btnRef.current) hostDoc = btnRef.current.ownerDocument;
       closeConfirmPopover();
       void fetchHostState(sid, liveTitle).then((snap) => {
         if (snap) {
@@ -886,41 +948,31 @@ export function apply(ctx: DshClientContextLike): void {
     const isCortexified = Boolean(node && cluster);
     const isSignalLost = cluster?.signalLost === true;
     const isPickingRoot = Boolean(sid && pendingRootPickSessionId === sid);
+    const sectorNodeCount = cluster ? store.getClusterNodes(cluster.id).length : 0;
 
-    const borderColor = isSignalLost
-      ? 'rgba(255, 51, 75, 0.72)'
-      : isPickingRoot || isCortexified
-        ? 'rgba(200, 255, 0, 0.65)'
-        : 'rgba(130, 151, 168, 0.34)';
-    const bgColor = isSignalLost
-      ? 'rgba(255, 51, 75, 0.14)'
-      : isPickingRoot
-        ? 'rgba(200, 255, 0, 0.18)'
-        : isCortexified
-          ? 'rgba(200, 255, 0, 0.1)'
-          : 'transparent';
-    const textColor = isSignalLost
+    const btnClass = [
+      'cv-composer-btn',
+      isSignalLost ? 'is-lost' : isPickingRoot ? 'is-picking' : isCortexified ? 'is-active' : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+    const iconColor = isSignalLost
       ? '#ff6b7d'
       : isPickingRoot || isCortexified
         ? '#c8ff00'
-        : 'inherit';
-
-    const label = isPickingRoot
-      ? '请点词定根…'
-      : isCortexified && cluster
-        ? isSignalLost
-          ? `${cluster.code} 丢失信号`
-          : `${cluster.code} 图谱`
-        : t('action.branch');
+        : '#dce4ea';
+    const iconAccent = isSignalLost ? '#ff334b' : '#c8ff00';
 
     return React.createElement(
       'button',
       {
         ref: btnRef,
         type: 'button',
-        title: isCortexified && cluster
-          ? `打开 CORTEX 知识区 [${cluster.code} ${cluster.shortName}]`
-          : '将当前会话纳入 CORTEX 知识图谱（创建新知识区）',
+        className: btnClass,
+        title:
+          isCortexified && cluster
+            ? `打开 CORTEX.CV 光学监视腔 [${cluster.code} ${cluster.shortName}]`
+            : '将当前会话纳入 CORTEX.CV 知识图谱（创建新知识区）',
         onClick: () => {
           if (!sid) return;
           if (isPickingRoot) {
@@ -940,33 +992,44 @@ export function apply(ctx: DshClientContextLike): void {
             openConfirmCortexifyPopover(btnRef.current, sid, liveTitle);
           }
         },
-        style: {
-          display: 'inline-flex',
-          alignItems: 'center',
-          gap: '5px',
-          height: '26px',
-          padding: '0 9px',
-          borderRadius: '13px',
-          border: `1px solid ${borderColor}`,
-          background: bgColor,
-          color: textColor,
-          fontSize: '12px',
-          fontWeight: isCortexified || isPickingRoot ? 700 : 500,
-          cursor: 'pointer',
-          whiteSpace: 'nowrap',
-        },
       },
-      CortexIcon ? React.createElement(CortexIcon, { color: textColor, size: 13 }) : null,
-      React.createElement('span', null, label),
+      CortexIcon
+        ? React.createElement(CortexIcon, { color: iconColor, accent: iconAccent, size: 14 })
+        : null,
+      isCortexified && cluster
+        ? React.createElement('span', { className: 'cv-composer-code-pill' }, cluster.code)
+        : null,
+      React.createElement(
+        'span',
+        null,
+        isPickingRoot
+          ? 'LOCK // 点词定根'
+          : isCortexified
+            ? isSignalLost
+              ? 'SIGNAL LOST'
+              : 'CORTEX'
+            : 'CORTEX',
+      ),
+      !isPickingRoot && !isSignalLost
+        ? React.createElement(
+            'span',
+            { className: 'cv-composer-sub' },
+            isCortexified ? `·${sectorNodeCount}N` : '// 建区',
+          )
+        : null,
     );
   };
 
-  // Requirement 6: Independent Composer bottom-left Highlight Switch
+  // Requirement 6: Independent Composer bottom-left Tactical Optical Scanner Switch
   const ComposerHighlightToggle = () => {
     if (!React) return null;
     const [, setTick] = React.useState(0);
+    const btnRef = React.useRef<HTMLButtonElement | null>(null);
 
     React.useEffect(() => {
+      if (btnRef.current) {
+        ensureCortexStylesInjected(btnRef.current.ownerDocument);
+      }
       return subscribeUi(() => setTick((v) => v + 1));
     }, []);
 
@@ -974,41 +1037,22 @@ export function apply(ctx: DshClientContextLike): void {
     return React.createElement(
       'button',
       {
+        ref: btnRef,
         type: 'button',
-        title: on ? '正文识词高亮与划词分化已开启（点击关闭）' : '正文识词高亮与划词分化已关闭（点击开启）',
+        className: `cv-scan-btn ${on ? 'is-on' : ''}`,
+        title: on
+          ? 'OPTIC_SCAN // 正文识词高亮与划词分化已开启（点击关闭）'
+          : 'OPTIC_SCAN // 正文识词高亮与划词分化已关闭（点击开启）',
         onClick: () => {
           highlightEnabled = !highlightEnabled;
           syncHighlightManagerState();
           notifyUi();
         },
-        style: {
-          display: 'inline-flex',
-          alignItems: 'center',
-          gap: '4px',
-          height: '26px',
-          padding: '0 9px',
-          borderRadius: '13px',
-          border: on
-            ? '1px solid rgba(44, 230, 168, 0.58)'
-            : '1px solid rgba(130, 151, 168, 0.28)',
-          background: on ? 'rgba(44, 230, 168, 0.12)' : 'transparent',
-          color: on ? '#2ce6a8' : '#8297a8',
-          fontSize: '11.5px',
-          fontWeight: on ? 700 : 500,
-          cursor: 'pointer',
-          whiteSpace: 'nowrap',
-        },
       },
-      React.createElement('span', {
-        style: {
-          width: '6px',
-          height: '6px',
-          borderRadius: '50%',
-          background: on ? '#2ce6a8' : '#526372',
-          display: 'inline-block',
-        },
-      }),
-      React.createElement('span', null, `${t('action.highlight')} ${on ? 'ON' : 'OFF'}`),
+      ScanReticleIcon ? React.createElement(ScanReticleIcon, { active: on }) : null,
+      React.createElement('span', null, t('action.highlight')),
+      React.createElement('i', { className: 'cv-scan-led' }),
+      React.createElement('span', { className: 'cv-scan-state' }, on ? 'ON' : 'OFF'),
     );
   };
 
@@ -1016,8 +1060,12 @@ export function apply(ctx: DshClientContextLike): void {
   const SidebarSessionChildBadge = (props: SlotRenderProps) => {
     if (!React || !props.sessionId) return null;
     const [, setTick] = React.useState(0);
+    const badgeRef = React.useRef<HTMLSpanElement | null>(null);
 
     React.useEffect(() => {
+      if (badgeRef.current) {
+        ensureCortexStylesInjected(badgeRef.current.ownerDocument);
+      }
       return subscribeUi(() => setTick((v) => v + 1));
     }, []);
 
@@ -1025,29 +1073,16 @@ export function apply(ctx: DshClientContextLike): void {
     if (!rootInfo) return null;
 
     const lost = rootInfo.cluster.signalLost === true;
-    const badgeCol = lost ? '#ff334b' : '#c8ff00';
+    const badgeCol = lost ? '#ff6b7d' : '#c8ff00';
 
     return React.createElement(
       'span',
       {
+        ref: badgeRef,
+        className: `cv-row-badge ${lost ? 'is-lost' : ''}`,
         title: lost
           ? `CORTEX [${rootInfo.cluster.code}] 信号丢失`
-          : `CORTEX [${rootInfo.cluster.code} ${rootInfo.cluster.shortName}] · ${rootInfo.childCount} 个子会话`,
-        style: {
-          display: 'inline-flex',
-          alignItems: 'center',
-          gap: '3px',
-          padding: '1px 5px',
-          borderRadius: '9px',
-          border: `1px solid ${lost ? 'rgba(255,51,75,0.6)' : 'rgba(200,255,0,0.45)'}`,
-          background: lost ? 'rgba(255,51,75,0.14)' : 'rgba(200,255,0,0.1)',
-          color: badgeCol,
-          fontSize: '10px',
-          fontWeight: 800,
-          fontFamily: 'JetBrains Mono, Consolas, monospace',
-          lineHeight: '14px',
-          flexShrink: 0,
-        },
+          : `CORTEX [${rootInfo.cluster.code} ${rootInfo.cluster.shortName}] · ${rootInfo.childCount} 个衍生子会话`,
       },
       BranchBadgeIcon ? React.createElement(BranchBadgeIcon, { color: badgeCol }) : null,
       React.createElement('span', null, String(rootInfo.childCount)),
