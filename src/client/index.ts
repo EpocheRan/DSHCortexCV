@@ -6,7 +6,7 @@ import {
 } from '../contracts/bridge.schema.js';
 import type { SessionTranscript, WorkspaceGraph } from '../contracts/graph.schema.js';
 import { createEmptyWorkspace } from '../core/seed.js';
-import { CortexStore } from '../core/store.js';
+import { CortexStore, extractKnowledgeNodeName, isGenericNodeName } from '../core/store.js';
 import { runConceptExtractPrompt } from '../host/prompt-pipeline.js';
 import { ConceptBranchController } from '../ui/concept-engine.js';
 import { CortexApp } from '../ui/cortex-app.js';
@@ -23,6 +23,7 @@ interface SlotRenderProps {
   readonly readText?: () => string | null;
   readonly clearSelection?: () => void;
   readonly dismiss?: () => void;
+  readonly useSession?: <T>(selector: (snap: { title?: string } | undefined) => T) => T;
 }
 
 interface DshClientContextLike {
@@ -104,13 +105,16 @@ function tryLoadReact(): ReactLike | null {
   return null;
 }
 
-async function fetchHostState(sessionId: string | undefined): Promise<HostGraphSnapshot | null> {
+async function fetchHostState(
+  sessionId: string | undefined,
+  title?: string,
+): Promise<HostGraphSnapshot | null> {
   try {
     const res = await fetch(CORTEX_API_ROUTE, {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ action: 'state', sessionId }),
+      body: JSON.stringify({ action: 'state', sessionId, ...(title ? { title } : {}) }),
     });
     if (!res.ok) return null;
     const data = (await res.json()) as { ok?: boolean; snapshot?: unknown };
@@ -121,13 +125,16 @@ async function fetchHostState(sessionId: string | undefined): Promise<HostGraphS
   }
 }
 
-async function resetHostState(sessionId: string | undefined): Promise<HostGraphSnapshot | null> {
+async function resetHostState(
+  sessionId: string | undefined,
+  title?: string,
+): Promise<HostGraphSnapshot | null> {
   try {
     const res = await fetch(CORTEX_API_ROUTE, {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ action: 'reset', sessionId }),
+      body: JSON.stringify({ action: 'reset', sessionId, ...(title ? { title } : {}) }),
     });
     if (!res.ok) return null;
     const data = (await res.json()) as { ok?: boolean; snapshot?: unknown };
@@ -287,11 +294,22 @@ export function apply(ctx: DshClientContextLike): void {
         )
     : undefined;
 
-  const SidebarMountComponent = (props: { sessionId?: string }) => {
+  const SidebarMountComponent = (props: {
+    sessionId?: string;
+    useSession?: <T>(selector: (snap: { title?: string } | undefined) => T) => T;
+  }) => {
     if (!React) return null;
     const ref = React.useRef<HTMLDivElement | null>(null);
     const sessionIdRef = React.useRef<string | undefined>(props.sessionId);
+    let liveTitle: string | undefined;
+    try {
+      liveTitle = props.useSession?.((s) => (typeof s?.title === 'string' ? s.title : undefined));
+    } catch {
+      liveTitle = undefined;
+    }
+    const titleRef = React.useRef<string | undefined>(liveTitle);
     sessionIdRef.current = props.sessionId;
+    titleRef.current = liveTitle;
     activeSessionId = props.sessionId;
 
     React.useEffect(() => {
@@ -309,12 +327,13 @@ export function apply(ctx: DshClientContextLike): void {
           domHighlightManager.setEnabled(enabled);
         },
         onResetWorkspace: () => {
-          void resetHostState(sessionIdRef.current).then((snap) => {
+          void resetHostState(sessionIdRef.current, titleRef.current).then((snap) => {
             if (snap) {
               store.hydrate(snap.graph, snap.transcripts);
             } else {
               const blank = createEmptyWorkspace('dsh-live', {
                 ...(sessionIdRef.current ? { sessionId: sessionIdRef.current } : {}),
+                ...(titleRef.current ? { title: titleRef.current } : {}),
               });
               store.hydrate(blank.graph, blank.transcripts);
             }
@@ -329,7 +348,7 @@ export function apply(ctx: DshClientContextLike): void {
         },
       });
 
-      void fetchHostState(props.sessionId).then((snap) => {
+      void fetchHostState(props.sessionId, titleRef.current).then((snap) => {
         if (snap) {
           store.hydrate(snap.graph, snap.transcripts);
         }
@@ -341,6 +360,16 @@ export function apply(ctx: DshClientContextLike): void {
         app.destroy();
       };
     }, [props.sessionId]);
+
+    React.useEffect(() => {
+      if (!props.sessionId || !liveTitle) return;
+      const knowledgeName = extractKnowledgeNodeName(liveTitle);
+      if (!knowledgeName) return;
+      const node = store.getNodeBySessionId(props.sessionId);
+      if (node && isGenericNodeName(node.id)) {
+        store.renameNode(node.id, knowledgeName, liveTitle);
+      }
+    }, [props.sessionId, liveTitle]);
 
     return React.createElement('div', {
       ref,
@@ -392,6 +421,20 @@ export function apply(ctx: DshClientContextLike): void {
         const active = store.getActiveNode();
         const existingNodeIds = store.getGraph().nodes.map((n) => n.id);
 
+        // Helper: promote generic placeholder ORIGIN node to real knowledge concept name
+        const promoteOriginIfGeneric = (concepts: readonly ExtractedConcept[]) => {
+          if (!props.sessionId) return;
+          const topTerm = concepts[0]?.term;
+          const curOrigin =
+            store.getNodeBySessionId(props.sessionId) ?? store.getActiveNode();
+          if (curOrigin && isGenericNodeName(curOrigin.id) && topTerm) {
+            const cleanTopic = extractKnowledgeNodeName(topTerm) || topTerm;
+            store.renameNode(curOrigin.id, cleanTopic);
+            const snap = store.getSnapshot();
+            void saveHostState(props.sessionId, snap.graph, snap.transcripts);
+          }
+        };
+
         // Step 1: Instant governed local extraction (<10ms) so underlined nouns appear immediately
         void runConceptExtractPrompt({
           currentNodeTitle: active.title,
@@ -410,8 +453,10 @@ export function apply(ctx: DshClientContextLike): void {
             }
           }
           if (initialList.length > 0) {
-            domHighlightManager.registerMessage(msgId, msgEls, initialList.slice(0, 6));
-            btn.setAttribute('data-cortex-terms', String(initialList.length));
+            const finalInit = initialList.slice(0, 6);
+            promoteOriginIfGeneric(finalInit);
+            domHighlightManager.registerMessage(msgId, msgEls, finalInit);
+            btn.setAttribute('data-cortex-terms', String(finalInit.length));
           }
         });
 
@@ -427,6 +472,7 @@ export function apply(ctx: DshClientContextLike): void {
         }).then((concepts) => {
           if (cancelled) return;
           extractedCache.set(msgId, concepts);
+          promoteOriginIfGeneric(concepts);
           domHighlightManager.registerMessage(msgId, msgEls, concepts);
           btn.setAttribute('data-cortex-terms', String(concepts.length));
         });
@@ -503,7 +549,12 @@ export function apply(ctx: DshClientContextLike): void {
               locale: 'dsh-cortex-cv',
             },
             (props) =>
-              React ? React.createElement(SidebarMountComponent, { sessionId: props?.sessionId }) : null,
+              React
+                ? React.createElement(SidebarMountComponent, {
+                    sessionId: props?.sessionId,
+                    useSession: props?.useSession,
+                  })
+                : null,
           ),
         ),
       );

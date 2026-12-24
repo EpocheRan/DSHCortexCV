@@ -228,37 +228,57 @@ async function resolveSessionMeta(
   ctx: CordisHostContextLike,
   sessionId: string | undefined,
   fallbackRoot: string,
+  clientTitle?: string,
 ): Promise<{ root: string; title?: string }> {
-  if (!sessionId) return { root: fallbackRoot };
+  if (!sessionId) {
+    return { root: fallbackRoot, ...(clientTitle ? { title: clientTitle } : {}) };
+  }
+
+  let resolvedTitle = clientTitle?.trim() || undefined;
+  let resolvedRoot = fallbackRoot;
+
   const sessions = ctx.get?.('sessions') as
     | { get?(id: string): { header?: { cwd?: string; title?: string } } | undefined }
     | undefined;
-  const liveHeader = sessions?.get?.(sessionId)?.header;
-  const liveCwd = liveHeader?.cwd;
-  const liveTitle = liveHeader?.title;
-  if (typeof liveCwd === 'string' && liveCwd.length > 0) {
-    return { root: liveCwd, ...(typeof liveTitle === 'string' && liveTitle ? { title: liveTitle } : {}) };
-  }
+  const liveSession = sessions?.get?.(sessionId);
 
-  const persistence = ctx.get?.('sessionPersistence') as
-    | { stat?(id: string): Promise<{ header?: { cwd?: string; title?: string } } | undefined> }
-    | undefined;
-  if (typeof persistence?.stat === 'function') {
-    try {
-      const snap = await persistence.stat(sessionId);
-      const persistedCwd = snap?.header?.cwd;
-      const persistedTitle = snap?.header?.title;
-      if (typeof persistedCwd === 'string' && persistedCwd.length > 0) {
-        return {
-          root: persistedCwd,
-          ...(typeof persistedTitle === 'string' && persistedTitle ? { title: persistedTitle } : {}),
-        };
-      }
-    } catch {
-      // Fall back cleanly
+  if (liveSession) {
+    const liveCwd = liveSession.header?.cwd;
+    if (typeof liveCwd === 'string' && liveCwd.length > 0) resolvedRoot = liveCwd;
+
+    const sessionTitleSvc = ctx.get?.('sessionTitle') as
+      | { get?(session: unknown): { title?: string } | undefined }
+      | undefined;
+    const foldedTitle = sessionTitleSvc?.get?.(liveSession)?.title;
+    if (typeof foldedTitle === 'string' && foldedTitle.trim().length > 0) {
+      resolvedTitle = foldedTitle.trim();
+    } else if (typeof liveSession.header?.title === 'string' && liveSession.header.title.trim()) {
+      resolvedTitle = liveSession.header.title.trim();
     }
   }
-  return { root: fallbackRoot, ...(typeof liveTitle === 'string' && liveTitle ? { title: liveTitle } : {}) };
+
+  if (resolvedRoot === fallbackRoot || !resolvedTitle) {
+    const persistence = ctx.get?.('sessionPersistence') as
+      | { stat?(id: string): Promise<{ header?: { cwd?: string; title?: string } } | undefined> }
+      | undefined;
+    if (typeof persistence?.stat === 'function') {
+      try {
+        const snap = await persistence.stat(sessionId);
+        const persistedCwd = snap?.header?.cwd;
+        const persistedTitle = snap?.header?.title;
+        if (resolvedRoot === fallbackRoot && typeof persistedCwd === 'string' && persistedCwd.length > 0) {
+          resolvedRoot = persistedCwd;
+        }
+        if (!resolvedTitle && typeof persistedTitle === 'string' && persistedTitle.trim()) {
+          resolvedTitle = persistedTitle.trim();
+        }
+      } catch {
+        // Fall back cleanly
+      }
+    }
+  }
+
+  return { root: resolvedRoot, ...(resolvedTitle ? { title: resolvedTitle } : {}) };
 }
 
 export const name = 'dsh-cortex-cv';
@@ -302,7 +322,8 @@ export function apply(
           }
 
           const sessionId = typeof body.sessionId === 'string' ? body.sessionId : undefined;
-          const meta = await resolveSessionMeta(ctx, sessionId, defaultWorkspaceRoot);
+          const clientTitle = typeof body.title === 'string' ? body.title : undefined;
+          const meta = await resolveSessionMeta(ctx, sessionId, defaultWorkspaceRoot, clientTitle);
           const ctrl = getControllerForRoot(meta.root);
 
           try {

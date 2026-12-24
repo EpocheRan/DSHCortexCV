@@ -52,6 +52,40 @@ export interface SpawnNodeResult {
   readonly prevNodeId: string;
 }
 
+const GENERIC_PLACEHOLDER_RE = /^(?:待探索主题|当前会话|新会话|未命名会话|New Session|会话-\d+(?:-\d+)?)$/i;
+
+export function isGenericNodeName(name: string): boolean {
+  return GENERIC_PLACEHOLDER_RE.test(name.trim());
+}
+
+export function extractKnowledgeNodeName(rawText: string | undefined): string {
+  if (!rawText) return '';
+  let text = rawText.replace(/\s+/g, ' ').trim();
+  if (!text) return '';
+
+  // Remove outer quotes/brackets
+  text = text.replace(/^[「『“"'《【]+|[」』”"'》】]+$/g, '').trim();
+
+  // Strip common Chinese/English question prefixes
+  text = text
+    .replace(
+      /^(?:请问|请帮我|帮我|请你|你能|我想了解|想了解一下|介绍一下|请介绍|解释一下|请解释|什么是|啥是|何谓|为什么|为何|如何理解|怎么理解|如何|怎么|关于|讲讲|说说|聊聊|what\s+is\s+|what\s+are\s+|explain\s+|how\s+does\s+)/i,
+      '',
+    )
+    .trim();
+
+  // Strip trailing punctuation and question tails
+  text = text
+    .replace(/(?:是什么|是怎么回事|的原理|的意思|的作用|吗|呢|呀|吧|[？?!！。，,：:]+)+$/g, '')
+    .trim();
+
+  // Re-strip quotes exposed after prefix/suffix removal
+  text = text.replace(/^[「『“"'《【]+|[」』”"'》】]+$/g, '').trim();
+
+  if (text.length < 2) return '';
+  return text.length > 14 ? text.slice(0, 14) : text;
+}
+
 export class CortexStore {
   private graph: WorkspaceGraph;
   private transcripts: Map<string, SessionTranscript>;
@@ -124,9 +158,64 @@ export class CortexStore {
     return this.graph.nodes.find((n) => n.sessionId === sessionId);
   }
 
+  renameNode(oldId: string, desiredName: string, fullTitle?: string): GraphNode | undefined {
+    const node = this.getNode(oldId);
+    if (!node) return undefined;
+    const clean = desiredName.trim();
+    if (!clean || clean === oldId) {
+      if (fullTitle && fullTitle.trim()) node.title = fullTitle.trim();
+      return node;
+    }
+
+    // Avoid id collision with another node
+    let finalId = clean;
+    if (this.getNode(finalId) && finalId !== oldId) {
+      let suffix = 2;
+      while (this.getNode(`${clean}·${suffix}`)) suffix += 1;
+      finalId = `${clean}·${suffix}`;
+    }
+
+    node.id = finalId;
+    if (fullTitle && fullTitle.trim()) {
+      node.title = fullTitle.trim();
+    } else if (isGenericNodeName(node.title) || node.title.startsWith(oldId)) {
+      node.title = `${finalId}（起源母体）`;
+    }
+    node.updatedAt = Date.now();
+
+    for (const child of this.graph.nodes) {
+      if (child.parent === oldId) child.parent = finalId;
+    }
+    for (const edge of this.graph.edges) {
+      if (edge.from === oldId) edge.from = finalId;
+      if (edge.to === oldId) edge.to = finalId;
+    }
+
+    const cl = this.graph.clusters[node.cluster];
+    if (cl && cl.rootId === oldId) {
+      cl.rootId = finalId;
+      cl.shortName = finalId.length > 8 ? finalId.slice(0, 8) : finalId;
+      cl.slogan = `TOPIC // ${cl.shortName}`;
+    }
+
+    if (this.graph.activeNodeId === oldId) {
+      this.graph.activeNodeId = finalId;
+    }
+    if (this.prevVisitedNodeId === oldId) {
+      this.prevVisitedNodeId = finalId;
+    }
+
+    this.emit({ kind: 'hydrate', activeNodeId: this.graph.activeNodeId, affectedIds: [finalId] });
+    return node;
+  }
+
   bindOrCreateSessionOrigin(sessionId: string, rawTitle?: string): GraphNode {
+    const knowledgeName = extractKnowledgeNodeName(rawTitle);
     const existing = this.getNodeBySessionId(sessionId);
     if (existing) {
+      if (knowledgeName && isGenericNodeName(existing.id)) {
+        this.renameNode(existing.id, knowledgeName, rawTitle);
+      }
       if (this.graph.activeNodeId !== existing.id) {
         this.teleportTo(existing.id);
       }
@@ -134,43 +223,34 @@ export class CortexStore {
     }
 
     const cleanTitle = (rawTitle ?? '').trim();
-    const label = cleanTitle
-      ? cleanTitle.length > 14
-        ? cleanTitle.slice(0, 14)
-        : cleanTitle
-      : `会话-${this.getClusters().length + 1}`;
+    const label = knowledgeName || '待探索主题';
 
-    // If graph currently only holds the placeholder initial origin node with no children, claim it
+    // Claim placeholder initial origin node when graph has not been populated yet
     if (
       this.graph.nodes.length === 1 &&
-      this.graph.nodes[0]?.sessionId === 'sess-live-origin'
+      this.graph.nodes[0] &&
+      (this.graph.nodes[0].sessionId === 'sess-live-origin' ||
+        isGenericNodeName(this.graph.nodes[0].id))
     ) {
       const placeholder = this.graph.nodes[0];
-      const oldId = placeholder.id;
-      const cl = this.graph.clusters[placeholder.cluster];
-      placeholder.id = label;
+      const oldSessionId = placeholder.sessionId;
       placeholder.sessionId = sessionId;
-      placeholder.title = cleanTitle || `${label}（起源母体）`;
-      placeholder.updatedAt = Date.now();
-      if (cl) {
-        cl.rootId = label;
-        cl.shortName = label.length > 8 ? label.slice(0, 8) : label;
-        cl.slogan = `ORIGIN // ${cl.shortName}`;
-      }
-      if (this.graph.activeNodeId === oldId) {
-        this.graph.activeNodeId = label;
-      }
-      const oldTr = this.transcripts.get('sess-live-origin');
-      this.transcripts.delete('sess-live-origin');
+      const oldTr = this.transcripts.get(oldSessionId);
+      this.transcripts.delete(oldSessionId);
       this.transcripts.set(sessionId, oldTr ? { ...oldTr, sessionId } : { sessionId, messages: [] });
-      this.emit({ kind: 'hydrate', activeNodeId: label });
+      this.renameNode(placeholder.id, label, cleanTitle || `${label}（起源母体）`);
       return placeholder;
+    }
+
+    // If no real knowledge topic name yet, keep focus on current active node instead of spawning a generic placeholder sector
+    if (!knowledgeName) {
+      return this.getActiveNode();
     }
 
     const cl = this.createSector(
       label,
       label.length > 8 ? label.slice(0, 8) : label,
-      'ORIGIN',
+      'TOPIC',
     );
     const createdRoot = this.getNode(cl.rootId)!;
     const oldSessionId = createdRoot.sessionId;

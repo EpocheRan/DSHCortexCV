@@ -86,6 +86,8 @@ export {
 
 export {
   CortexStore,
+  extractKnowledgeNodeName,
+  isGenericNodeName,
   type CortexStoreChangeEvent,
   type CortexStoreListener,
   type SpawnNodeOptions,

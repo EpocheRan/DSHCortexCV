@@ -14,7 +14,9 @@ import {
   clampLeftPaneWidth,
   clampRightPaneWidth,
   createCortexHostController,
+  createEmptyWorkspace,
   createSeedWorkspace,
+  extractKnowledgeNodeName,
   isEphemeralNode,
   loadWorkspaceGraph,
   resolveKnowledgePaths,
@@ -150,4 +152,18 @@ test('Stage 1: 8x8 wafer bank mapping highlights current sector and cross-sector
   const c7Slot = bank.slots.find((s) => s.cluster?.id === 'c7');
   assert.equal(c1Slot?.isCurrent, true);
   assert.equal(c7Slot?.isBridgePartner, true);
+});
+
+test('Stage 1: knowledge node naming strips question fillers & upgrades generic placeholder ORIGIN', () => {
+  assert.equal(extractKnowledgeNodeName('什么是大型青贮牧场？'), '大型青贮牧场');
+  assert.equal(extractKnowledgeNodeName('解释一下量子纠缠的原理'), '量子纠缠');
+  assert.equal(extractKnowledgeNodeName('请问“全息原理”是什么？'), '全息原理');
+
+  const empty = createEmptyWorkspace('clean-ws');
+  const store = new CortexStore(empty.graph, empty.transcripts);
+  assert.equal(store.getActiveNode().id, '待探索主题');
+
+  store.bindOrCreateSessionOrigin('dsh-sess-1', '什么是大型青贮牧场？');
+  assert.equal(store.getActiveNode().id, '大型青贮牧场');
+  assert.equal(store.getCluster('c1')?.rootId, '大型青贮牧场');
 });

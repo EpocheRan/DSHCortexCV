@@ -6,6 +6,7 @@ import {
   type SessionTranscript,
   type WorkspaceGraph,
 } from '../contracts/graph.schema.js';
+import { extractKnowledgeNodeName } from './store.js';
 
 interface SectorBlueprint {
   readonly id: string;
@@ -636,7 +637,7 @@ export function createEmptyWorkspace(
 ): SeedWorkspaceBundle {
   const now = Date.now();
   const rawTitle = (initial?.title ?? '').trim();
-  const rootId = rawTitle ? (rawTitle.length > 14 ? rawTitle.slice(0, 14) : rawTitle) : '当前会话';
+  const rootId = extractKnowledgeNodeName(rawTitle) || '待探索主题';
   const sessionId = initial?.sessionId?.trim() || 'sess-live-origin';
   const shortName = rootId.length > 8 ? rootId.slice(0, 8) : rootId;
 
@@ -650,8 +651,8 @@ export function createEmptyWorkspace(
         idx: 1,
         code: 'C-01',
         shortName,
-        enTag: 'ORIGIN',
-        slogan: `ORIGIN // ${shortName}`,
+        enTag: 'TOPIC',
+        slogan: `TOPIC // ${shortName}`,
         rootId,
         collapsed: false,
         w: 280,
@@ -666,7 +667,7 @@ export function createEmptyWorkspace(
         cluster: 'c1',
         isRoot: true,
         parent: null,
-        title: rawTitle || '当前会话（起源母体）',
+        title: rawTitle || `${rootId}（起源母体）`,
         lx: 204,
         ly: 124,
         relGX: 0,
