@@ -248,7 +248,11 @@ export function createCortexHostController(
         ...(capturedError
           ? { error: capturedError }
           : !ok
-            ? { error: '宿主模型未返回有效 JSON 或当前未配置默认模型，已自动降级为离线分词' }
+            ? {
+                error:
+                  output.fallbackReason ||
+                  '宿主模型未返回有效 JSON 或当前未配置默认模型，已自动降级为离线分词',
+              }
             : {}),
       };
     },
@@ -770,6 +774,11 @@ export function apply(
                   messageId,
                   assistantReply,
                 });
+                if (result.usedFallback && result.fallbackReason) {
+                  ctx.logger?.warn?.(
+                    `dsh-cortex-cv: extract fell back (${result.fallbackReason})`,
+                  );
+                }
                 return jsonResponse({ ok: true, result });
               }
               case 'bridges': {

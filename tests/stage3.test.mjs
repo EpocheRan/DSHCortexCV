@@ -213,6 +213,9 @@ test('Stage 3: domain noun gatekeeper rejects clauses/meta headings and respects
   // Clauses, process titles, generic fillers, and local camelCase vars MUST be rejected
   const badTerms = [
     '在正文中原文出现',
+    '是指用于放牧',
+    '物装入青贮窖',
+    '青贮袋或裹包',
     '第一阶段',
     '自动返回激活',
     '先落盘再归档',
@@ -241,18 +244,43 @@ test('Stage 3: domain noun gatekeeper rejects clauses/meta headings and respects
     assert.equal(isValidDomainTerm(good, '当前会话'), true, `Expected gatekeeper to accept "${good}"`);
   }
 
-  // Exact regression sentence from user screenshot must NEVER extract "在正文中原文出现"
+  // Exact regression sentences from user screenshots must NEVER slice mid-word around "、"
   const screenshotText =
-    '当助手回复落地并在空闲帧（requestIdleCallback）扫描时，先运行 fallbackExtractConcepts，按优先级顺序最多凑齐 6 个词（每个词必须在正文中原文出现、长度 2~32）：';
+    '当助手回复落地并在空闲帧（requestIdleCallback）扫描时，先运行 fallbackExtractConcepts，按优先级顺序最多凑齐 6 个词（每个词必须在正文中原文出现、长度 2~32）：\n' +
+    '牧场 (Pasture / Ranch) 是指用于放牧、饲养和繁育家畜的草地区域。\n' +
+    '把切碎的青绿植物装入青贮窖、青贮袋或裹包膜中压实密封，附着在植物表面的乳酸菌会大量繁殖。';
   const offline = fallbackExtractConcepts({
     currentNodeTitle: '当前会话',
     existingNodeIds: [],
     assistantReply: screenshotText,
   });
-  assert.equal(
-    offline.some((c) => c.term === '在正文中原文出现' || c.term === 'fallbackExtractConcepts'),
-    false,
-    `Unexpected noisy terms: ${JSON.stringify(offline)}`,
+  for (const forbidden of [
+    '在正文中原文出现',
+    'fallbackExtractConcepts',
+    '是指用于放牧',
+    '物装入青贮窖',
+    '青贮袋或裹包',
+  ]) {
+    assert.equal(
+      offline.some((c) => c.term === forbidden),
+      false,
+      `Unexpected noisy term "${forbidden}" in ${JSON.stringify(offline)}`,
+    );
+  }
+
+  // Prose-wrapped JSON array from LLM is parsed cleanly
+  const proseRes = await runConceptExtractPrompt(
+    {
+      currentNodeTitle: '青贮',
+      existingNodeIds: [],
+      assistantReply: '把切碎的青绿植物装入青贮窖，附着在植物表面的乳酸菌将糖分转化为乳酸。',
+    },
+    async () => '提取结果如下：\n[{"term":"乳酸菌","reason":"青贮厌氧发酵核心菌群"}]',
+  );
+  assert.equal(proseRes.usedFallback, false);
+  assert.deepEqual(
+    proseRes.concepts.map((c) => c.term),
+    ['乳酸菌'],
   );
 
   // When LLM explicitly returns [], runConceptExtractPrompt respects zero-noise without falling back
@@ -312,20 +340,30 @@ test('Stage 3: host CORTEX settings persist and route semantic extraction to sel
         }
         if (serviceName === 'llm') {
           return {
-            async *stream(opts) {
-              streamCalls.push({
-                provider: opts.provider,
-                model: opts.model,
-                reasoningEffort: opts.reasoningEffort,
-              });
-              yield {
-                type: 'text-delta',
-                text: JSON.stringify([
-                  { term: '青贮发酵', reason: '核心厌氧发酵工艺' },
-                  { term: '在正文中原文出现', reason: '应被守门器拦截的短句' },
-                ]),
+            async prepareCall(cfg) {
+              return {
+                config: {
+                  ...cfg,
+                  maxTokens: 32768,
+                },
+                async *stream(opts) {
+                  streamCalls.push({
+                    provider: opts.provider,
+                    model: opts.model,
+                    reasoningEffort: opts.reasoningEffort,
+                    maxTokens: opts.maxTokens,
+                    temperature: opts.temperature,
+                  });
+                  yield {
+                    type: 'text-delta',
+                    text: JSON.stringify([
+                      { term: '青贮发酵', reason: '核心厌氧发酵工艺' },
+                      { term: '在正文中原文出现', reason: '应被守门器拦截的短句' },
+                    ]),
+                  };
+                  yield { type: 'finish', reason: { kind: 'stop' } };
+                },
               };
-              yield { type: 'finish', reason: { kind: 'stop' } };
             },
           };
         }
@@ -366,6 +404,31 @@ test('Stage 3: host CORTEX settings persist and route semantic extraction to sel
       provider: 'deepseek',
       model: 'deepseek-chat',
       reasoningEffort: 'none',
+      maxTokens: 32768,
+      temperature: 0.1,
+    });
+
+    // Reasoning effort "low" omits temperature and preserves high maxTokens ceiling
+    await ctrl.saveSettings({
+      version: 1,
+      extractLlmMode: 'custom',
+      extractProvider: 'deepseek',
+      extractModel: 'deepseek-chat',
+      extractReasoningEffort: 'low',
+      maxConceptsPerMessage: 8,
+      strictDomainFilter: true,
+    });
+    await ctrl.extractConceptsForReply({
+      nodeId: 'unassigned',
+      messageId: 'm-route-1b',
+      assistantReply: '牧场核心工艺是青贮发酵。',
+    });
+    assert.deepEqual(streamCalls[1], {
+      provider: 'deepseek',
+      model: 'deepseek-chat',
+      reasoningEffort: 'low',
+      maxTokens: 32768,
+      temperature: undefined,
     });
     // Strict noun gatekeeper strips the noisy clause even if LLM returned it
     assert.deepEqual(

@@ -7,7 +7,7 @@ export const CONCEPT_EXTRACT_PROMPT: PromptDefinition = {
   owner: 'cortex-cv',
   specRef: 'openspec/specs/cortex-cv/spec.md',
   modelTier: 'fast',
-  maxOutputTokens: 512,
+  maxOutputTokens: 16384,
   temperature: 0.1,
   outputContract: 'json',
   systemPrompt: [

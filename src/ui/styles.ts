@@ -1071,6 +1071,25 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
   color: #2ce6a8;
   animation: cvLedPulse 1.8s infinite;
 }
+@keyframes cvSpin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+.cv-scan-btn.is-busy {
+  border-color: rgba(200, 255, 0, 0.78);
+  box-shadow: 0 0 12px rgba(200, 255, 0, 0.2), inset 0 0 8px rgba(44, 230, 168, 0.08);
+}
+.cv-scan-spinner {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(44, 230, 168, 0.24);
+  border-top-color: #c8ff00;
+  border-right-color: #2ce6a8;
+  display: inline-block;
+  flex-shrink: 0;
+  animation: cvSpin 0.75s linear infinite;
+}
 .cv-scan-state {
   font-size: 9px;
   font-weight: 900;

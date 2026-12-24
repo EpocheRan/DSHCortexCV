@@ -117,28 +117,51 @@ interface DshModelControllerLike {
   }>;
 }
 
+interface DshLlmGenerateOptionsLike {
+  readonly provider: string;
+  readonly model: string;
+  readonly reasoningEffort?: string;
+  readonly system: string;
+  readonly messages: readonly {
+    readonly role: 'user';
+    readonly content: readonly { type: 'text'; text: string }[];
+  }[];
+  readonly maxTokens?: number;
+  readonly temperature?: number;
+  readonly signal?: AbortSignal;
+}
+
+interface DshPreparedLlmCallLike {
+  readonly config?: {
+    readonly provider?: string;
+    readonly model?: string;
+    readonly reasoningEffort?: string;
+    readonly maxTokens?: number;
+    readonly temperature?: number;
+  };
+  stream?(options: DshLlmGenerateOptionsLike): AsyncIterable<DshLlmStreamChunkLike>;
+}
+
 interface DshLlmServiceLike {
   listProviders?(): readonly DshLlmProviderInfoLike[];
   listModels?(provider: string): Promise<readonly DshLlmModelInfoLike[]>;
+  prepareCall?(
+    config: {
+      readonly provider: string;
+      readonly model: string;
+      readonly reasoningEffort?: string;
+      readonly maxTokens?: number;
+      readonly temperature?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<DshPreparedLlmCallLike>;
   complete?(req: {
     system: string;
     prompt: string;
     maxTokens?: number;
     temperature?: number;
   }): Promise<{ text?: string } | string>;
-  stream?(options: {
-    provider: string;
-    model: string;
-    reasoningEffort?: string;
-    system: string;
-    messages: readonly {
-      readonly role: 'user';
-      readonly content: readonly { type: 'text'; text: string }[];
-    }[];
-    maxTokens: number;
-    temperature: number;
-    signal?: AbortSignal;
-  }): AsyncIterable<DshLlmStreamChunkLike>;
+  stream?(options: DshLlmGenerateOptionsLike): AsyncIterable<DshLlmStreamChunkLike>;
 }
 
 interface DshAgentDefaultModelLike {
@@ -493,7 +516,7 @@ export class CordisDshHostAdapter extends LocalFallbackHostAdapter {
     const llm = this.getLlmService();
     if (!llm) return undefined;
 
-    if (typeof llm.stream === 'function') {
+    if (typeof llm.stream === 'function' || typeof llm.prepareCall === 'function') {
       return async (rendered) => {
         const defaultModelSvc = this.ctx.get?.('agentDefaultModel') as
           | DshAgentDefaultModelLike
@@ -505,15 +528,58 @@ export class CordisDshHostAdapter extends LocalFallbackHostAdapter {
         if (!provider || !model) {
           throw new Error('No host LLM provider/model selected');
         }
+        const isReasoningActive = Boolean(
+          reasoningEffort && reasoningEffort !== 'none' && reasoningEffort !== 'off',
+        );
         const ac = new AbortController();
-        const timer = setTimeout(() => ac.abort(), 20000);
+        const timer = setTimeout(() => ac.abort(), 60000);
         let output = '';
         let terminalError: string | null = null;
+        let finishKind: string | undefined;
         try {
-          for await (const chunk of llm.stream!({
+          let streamFn = llm.stream?.bind(llm);
+          let resolvedMaxTokens: number | undefined = rendered.maxOutputTokens;
+          let resolvedTemp: number | undefined = isReasoningActive
+            ? undefined
+            : rendered.temperature;
+          let resolvedReasoning: string | undefined = reasoningEffort;
+
+          // Prefer prepareCall so the adapter materializes the model's full supported maxTokens ceiling & validates controls
+          if (typeof llm.prepareCall === 'function') {
+            try {
+              const prepared = await llm.prepareCall(
+                {
+                  provider,
+                  model,
+                  ...(reasoningEffort ? { reasoningEffort } : {}),
+                },
+                ac.signal,
+              );
+              if (typeof prepared?.stream === 'function') {
+                streamFn = prepared.stream.bind(prepared);
+              }
+              if (typeof prepared?.config?.maxTokens === 'number' && prepared.config.maxTokens > 0) {
+                resolvedMaxTokens = prepared.config.maxTokens;
+              }
+              if (prepared?.config?.reasoningEffort) {
+                resolvedReasoning = prepared.config.reasoningEffort;
+              }
+              if (typeof prepared?.config?.temperature === 'number') {
+                resolvedTemp = prepared.config.temperature;
+              }
+            } catch {
+              // Fall back to direct llm.stream with high maxTokens ceiling
+            }
+          }
+
+          if (typeof streamFn !== 'function') {
+            throw new Error('Host LLM stream method unavailable');
+          }
+
+          const streamOpts: DshLlmGenerateOptionsLike = {
             provider,
             model,
-            ...(reasoningEffort ? { reasoningEffort } : {}),
+            ...(resolvedReasoning ? { reasoningEffort: resolvedReasoning } : {}),
             system: rendered.system,
             messages: [
               {
@@ -521,20 +587,22 @@ export class CordisDshHostAdapter extends LocalFallbackHostAdapter {
                 content: [{ type: 'text', text: rendered.user }],
               },
             ],
-            maxTokens: rendered.maxOutputTokens,
-            temperature: rendered.temperature,
+            ...(typeof resolvedMaxTokens === 'number' ? { maxTokens: resolvedMaxTokens } : {}),
+            ...(typeof resolvedTemp === 'number' ? { temperature: resolvedTemp } : {}),
             signal: ac.signal,
-          })) {
+          };
+
+          for await (const chunk of streamFn(streamOpts)) {
             if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
               output += chunk.text;
-            } else if (
-              chunk.type === 'finish' &&
-              (chunk.reason?.kind === 'error' || chunk.reason?.kind === 'aborted')
-            ) {
-              terminalError =
-                chunk.reason.failure?.message ||
-                chunk.reason.failure?.code ||
-                `LLM stream finished with ${chunk.reason.kind}`;
+            } else if (chunk.type === 'finish') {
+              finishKind = chunk.reason?.kind;
+              if (finishKind === 'error' || finishKind === 'aborted') {
+                terminalError =
+                  chunk.reason?.failure?.message ||
+                  chunk.reason?.failure?.code ||
+                  `LLM stream finished with ${finishKind}`;
+              }
             }
           }
         } finally {
@@ -542,6 +610,9 @@ export class CordisDshHostAdapter extends LocalFallbackHostAdapter {
         }
         if (terminalError && output.trim().length === 0) {
           throw new Error(terminalError);
+        }
+        if (finishKind === 'max-tokens' && output.trim().length === 0) {
+          throw new Error('max-tokens reached before text output');
         }
         return output;
       };

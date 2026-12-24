@@ -509,15 +509,39 @@ export function apply(ctx: DshClientContextLike): void {
   let rootPickBannerEl: HTMLElement | null = null;
   let confirmPopoverEl: HTMLElement | null = null;
 
-  const EXTRACT_CACHE_STORAGE_KEY = 'cortex-cv:extracted-concepts-v2';
-  const extractedCache = new Map<string, ExtractedConcept[]>();
+  interface CachedExtractRecord {
+    readonly sessionId?: string;
+    readonly concepts: ExtractedConcept[];
+  }
+
+  const EXTRACT_CACHE_STORAGE_KEY = 'cortex-cv:extracted-concepts-v3';
+  const extractedCache = new Map<string, CachedExtractRecord>();
+  const readPersistentStorage = (): Storage | undefined => {
+    try {
+      return globalThis.localStorage ?? globalThis.sessionStorage;
+    } catch {
+      return undefined;
+    }
+  };
   try {
-    const raw = globalThis.sessionStorage?.getItem(EXTRACT_CACHE_STORAGE_KEY);
+    const raw = readPersistentStorage()?.getItem(EXTRACT_CACHE_STORAGE_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw) as Record<string, ExtractedConcept[]>;
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
       if (parsed && typeof parsed === 'object') {
         for (const [k, v] of Object.entries(parsed)) {
-          if (Array.isArray(v)) extractedCache.set(k, v);
+          if (Array.isArray(v)) {
+            extractedCache.set(k, { concepts: v as ExtractedConcept[] });
+          } else if (
+            v &&
+            typeof v === 'object' &&
+            Array.isArray((v as { concepts?: unknown }).concepts)
+          ) {
+            const rec = v as { sessionId?: unknown; concepts: ExtractedConcept[] };
+            extractedCache.set(k, {
+              ...(typeof rec.sessionId === 'string' ? { sessionId: rec.sessionId } : {}),
+              concepts: rec.concepts,
+            });
+          }
         }
       }
     }
@@ -526,9 +550,26 @@ export function apply(ctx: DshClientContextLike): void {
   }
 
   let cacheSaveTimer: ReturnType<typeof setTimeout> | null = null;
-  const saveExtractedCache = (cacheKey: string, list: ExtractedConcept[]) => {
-    extractedCache.set(cacheKey, list);
-    while (extractedCache.size > 160) {
+  const flushExtractedCacheToStorage = () => {
+    try {
+      const obj: Record<string, CachedExtractRecord> = {};
+      for (const [k, v] of extractedCache.entries()) obj[k] = v;
+      readPersistentStorage()?.setItem(EXTRACT_CACHE_STORAGE_KEY, JSON.stringify(obj));
+    } catch {
+      // Ignore storage quota errors
+    }
+  };
+
+  const saveExtractedCache = (
+    cacheKey: string,
+    list: ExtractedConcept[],
+    sessionId?: string,
+  ) => {
+    extractedCache.set(cacheKey, {
+      ...(sessionId ? { sessionId } : {}),
+      concepts: list,
+    });
+    while (extractedCache.size > 400) {
       const oldest = extractedCache.keys().next().value;
       if (oldest === undefined) break;
       extractedCache.delete(oldest);
@@ -536,26 +577,14 @@ export function apply(ctx: DshClientContextLike): void {
     if (cacheSaveTimer !== null) clearTimeout(cacheSaveTimer);
     cacheSaveTimer = setTimeout(() => {
       cacheSaveTimer = null;
-      try {
-        const obj: Record<string, ExtractedConcept[]> = {};
-        for (const [k, v] of extractedCache.entries()) obj[k] = v;
-        globalThis.sessionStorage?.setItem(EXTRACT_CACHE_STORAGE_KEY, JSON.stringify(obj));
-      } catch {
-        // Ignore storage quota errors
-      }
-    }, 500);
+      flushExtractedCacheToStorage();
+    }, 350);
   };
 
   let extractSettingsRevision = 0;
+  const sessionRescanRevision = new Map<string, number>();
   const settingsListeners = new Set<() => void>();
-  const bumpExtractSettingsRevision = () => {
-    extractSettingsRevision += 1;
-    extractedCache.clear();
-    try {
-      globalThis.sessionStorage?.removeItem(EXTRACT_CACHE_STORAGE_KEY);
-    } catch {
-      // ignore
-    }
+  const notifyRescanListeners = () => {
     for (const fn of settingsListeners) {
       try {
         fn();
@@ -563,6 +592,56 @@ export function apply(ctx: DshClientContextLike): void {
         // ignore
       }
     }
+  };
+
+  const bumpExtractSettingsRevision = () => {
+    extractSettingsRevision += 1;
+    extractedCache.clear();
+    try {
+      readPersistentStorage()?.removeItem(EXTRACT_CACHE_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    notifyRescanListeners();
+  };
+
+  const clearSessionExtractedCacheAndRescan = (targetSid?: string) => {
+    if (targetSid) {
+      for (const [k, rec] of [...extractedCache.entries()]) {
+        if (!rec.sessionId || rec.sessionId === targetSid) {
+          extractedCache.delete(k);
+        }
+      }
+      sessionRescanRevision.set(targetSid, (sessionRescanRevision.get(targetSid) ?? 0) + 1);
+    } else {
+      extractedCache.clear();
+      extractSettingsRevision += 1;
+    }
+    if (cacheSaveTimer !== null) {
+      clearTimeout(cacheSaveTimer);
+      cacheSaveTimer = null;
+    }
+    flushExtractedCacheToStorage();
+    notifyRescanListeners();
+  };
+
+  const extractingCountBySession = new Map<string, number>();
+  const inFlightExtractKeys = new Set<string>();
+  const isSessionExtracting = (sid?: string): boolean => {
+    const key = sid ?? activeSessionId ?? '__global__';
+    return (extractingCountBySession.get(key) ?? 0) > 0;
+  };
+  const beginSessionExtract = (sid?: string): void => {
+    const key = sid ?? activeSessionId ?? '__global__';
+    extractingCountBySession.set(key, (extractingCountBySession.get(key) ?? 0) + 1);
+    notifyUi();
+  };
+  const endSessionExtract = (sid?: string): void => {
+    const key = sid ?? activeSessionId ?? '__global__';
+    const next = Math.max(0, (extractingCountBySession.get(key) ?? 1) - 1);
+    if (next === 0) extractingCountBySession.delete(key);
+    else extractingCountBySession.set(key, next);
+    notifyUi();
   };
 
   // Serialize host LLM concept extraction (max 1 in-flight) so switching into long sessions never storms HTTP/disk
@@ -1604,9 +1683,12 @@ export function apply(ctx: DshClientContextLike): void {
   };
 
   // Requirement 6: Independent Composer bottom-left Tactical Optical Scanner Switch
-  const ComposerHighlightToggle = () => {
+  const ComposerHighlightToggle = (props: SlotRenderProps) => {
     if (!React) return null;
-    const [, setOnState] = React.useState(() => highlightEnabled);
+    const sid = props.sessionId;
+    const readToggleSig = () =>
+      `${highlightEnabled ? 1 : 0}:${isSessionExtracting(sid) ? 1 : 0}`;
+    const [, setToggleSig] = React.useState(readToggleSig);
     const [compact, setCompact] = React.useState(false);
     const btnRef = React.useRef<HTMLButtonElement | null>(null);
 
@@ -1636,32 +1718,43 @@ export function apply(ctx: DshClientContextLike): void {
         }
       }
       const unsub = subscribeUi(() => {
-        setOnState((prev) => (prev === highlightEnabled ? prev : highlightEnabled));
+        const next = readToggleSig();
+        setToggleSig((prev) => (prev === next ? prev : next));
       });
       return () => {
         unsub();
         disconnectRo?.();
       };
-    }, []);
+    }, [sid]);
 
     const on = highlightEnabled;
+    const busy = on && isSessionExtracting(sid);
     return React.createElement(
       'button',
       {
         ref: btnRef,
         type: 'button',
-        className: `cv-scan-btn ${on ? 'is-on' : ''} ${compact ? 'is-compact' : ''}`,
-        title: on
-          ? 'OPTIC_SCAN // 正文识词高亮与划词分化已开启（点击关闭）'
-          : 'OPTIC_SCAN // 正文识词高亮与划词分化已关闭（点击开启）',
+        className: `cv-scan-btn ${on ? 'is-on' : ''} ${busy ? 'is-busy' : ''} ${compact ? 'is-compact' : ''}`,
+        title: busy
+          ? 'OPTIC_SCAN // 正在调用宿主 LLM 识别领域概念…（点击关闭）'
+          : on
+            ? 'OPTIC_SCAN // 正文识词高亮已开启（关闭后重开可重新识别本页）'
+            : 'OPTIC_SCAN // 正文识词高亮已关闭（点击开启并重新识别本页）',
         onClick: () => {
-          highlightEnabled = !highlightEnabled;
+          const nextOn = !highlightEnabled;
+          highlightEnabled = nextOn;
           syncHighlightManagerState();
+          if (nextOn) {
+            // Turning highlight OFF -> ON explicitly rescans the current page
+            clearSessionExtractedCacheAndRescan(sid ?? activeSessionId);
+          }
           notifyUi();
         },
       },
       React.createElement('span', null, t('action.highlight')),
-      React.createElement('i', { className: 'cv-scan-led' }),
+      busy
+        ? React.createElement('span', { className: 'cv-scan-spinner', 'aria-hidden': 'true' })
+        : React.createElement('i', { className: 'cv-scan-led' }),
       React.createElement('span', { className: 'cv-scan-state' }, on ? 'ON' : 'OFF'),
     );
   };
@@ -1708,23 +1801,26 @@ export function apply(ctx: DshClientContextLike): void {
     );
   };
 
-  // Zero-footprint assistant message anchor for DOM concept scanning (deferred to idle so session switches stay 60fps!)
+  // Zero-footprint assistant message anchor for DOM concept scanning (instant cache hit, spinner during LLM scan!)
   const AssistantHighlightAnchor = (props: SlotRenderProps) => {
     if (!React) return null;
     const anchorRef = React.useRef<HTMLSpanElement | null>(null);
     const msgId = props.messageId ?? '';
-    const [rev, setRev] = React.useState(extractSettingsRevision);
+    const sid = props.sessionId;
+    const readRescanKey = () =>
+      `${extractSettingsRevision}:${sid ? (sessionRescanRevision.get(sid) ?? 0) : 0}`;
+    const [rev, setRev] = React.useState(readRescanKey);
 
     React.useEffect(() => {
-      const onRev = () => setRev(extractSettingsRevision);
+      const onRev = () => setRev(readRescanKey());
       settingsListeners.add(onRev);
       return () => {
         settingsListeners.delete(onRev);
       };
-    }, []);
+    }, [sid]);
 
     React.useEffect(() => {
-      if (props.sessionId) activeSessionId = props.sessionId;
+      if (sid) activeSessionId = sid;
       const anchor = anchorRef.current;
       if (!anchor || !msgId) return;
       hostDoc = anchor.ownerDocument;
@@ -1741,7 +1837,7 @@ export function apply(ctx: DshClientContextLike): void {
       const scanAndHighlight = (attempt: number) => {
         if (cancelled) return;
         // Skip scanning if this anchor belongs to a background/inactive session
-        if (props.sessionId && activeSessionId && props.sessionId !== activeSessionId) return;
+        if (sid && activeSessionId && sid !== activeSessionId) return;
 
         const msgEls = findAssistantMessageContainers(anchor);
         const replyText = msgEls
@@ -1757,15 +1853,21 @@ export function apply(ctx: DshClientContextLike): void {
         }
 
         // Stabilize 0T_PENDING child node automatically once a real assistant reply lands in its session
-        if (props.sessionId && store.markSessionTurnActive(props.sessionId)) {
+        if (sid && store.markSessionTurnActive(sid)) {
           const snap = store.getSnapshot();
-          void saveHostState(props.sessionId, snap.graph, snap.transcripts);
+          void saveHostState(sid, snap.graph, snap.transcripts);
         }
 
+        // Fast-path: if this message was already recognized, reuse cached result directly (0ms, zero LLM call!)
         const cacheKey = `${msgId}:${hashTextQuick(replyText)}`;
         const cached = extractedCache.get(cacheKey);
         if (cached) {
-          domHighlightManager.registerMessage(msgId, msgEls, cached, props.sessionId);
+          domHighlightManager.registerMessage(msgId, msgEls, cached.concepts, sid);
+          return;
+        }
+
+        // Do not invoke LLM while highlight switch is OFF (unless picking ORIGIN root)
+        if (!highlightEnabled && pendingRootPickSessionId !== sid) {
           return;
         }
 
@@ -1783,39 +1885,51 @@ export function apply(ctx: DshClientContextLike): void {
           }
         }
         if (existingHits.length > 0) {
-          domHighlightManager.registerMessage(msgId, msgEls, existingHits, props.sessionId);
+          domHighlightManager.registerMessage(msgId, msgEls, existingHits, sid);
         }
+
+        if (inFlightExtractKeys.has(cacheKey)) {
+          return;
+        }
+        inFlightExtractKeys.add(cacheKey);
+        beginSessionExtract(sid);
 
         // Step 2: Serialized semantic extraction via configured host LLM (or offline Intl.Segmenter per Settings)
         enqueueHostExtract(async () => {
-          if (cancelled) return;
-          if (props.sessionId && activeSessionId && props.sessionId !== activeSessionId) return;
-          const concepts = await extractConceptsViaHostOrLocal({
-            ...(props.sessionId ? { sessionId: props.sessionId } : {}),
-            nodeId: active?.id ?? 'unassigned',
-            currentNodeTitle: currentTitle,
-            ...(cluster?.slogan ? { sectorSlogan: cluster.slogan } : {}),
-            existingNodeIds,
-            messageId: msgId,
-            assistantReply: replyText,
-          });
-          if (cancelled) return;
-          saveExtractedCache(cacheKey, concepts);
-          domHighlightManager.registerMessage(msgId, msgEls, concepts, props.sessionId);
+          try {
+            if (cancelled) return;
+            if (sid && activeSessionId && sid !== activeSessionId) return;
+            const concepts = await extractConceptsViaHostOrLocal({
+              ...(sid ? { sessionId: sid } : {}),
+              nodeId: active?.id ?? 'unassigned',
+              currentNodeTitle: currentTitle,
+              ...(cluster?.slogan ? { sectorSlogan: cluster.slogan } : {}),
+              existingNodeIds,
+              messageId: msgId,
+              assistantReply: replyText,
+            });
+            saveExtractedCache(cacheKey, concepts, sid);
+            if (!cancelled) {
+              domHighlightManager.registerMessage(msgId, msgEls, concepts, sid);
+            }
+          } finally {
+            inFlightExtractKeys.delete(cacheKey);
+            endSessionExtract(sid);
+          }
         });
       };
 
-      // Defer initial DOM scan well past the session-switch paint window
+      // Defer initial DOM scan briefly past the session-switch paint window
       if (typeof win?.requestIdleCallback === 'function') {
         idleId = win.requestIdleCallback(() => {
           idleId = null;
           scanAndHighlight(0);
-        }, { timeout: 360 });
+        }, { timeout: 220 });
       } else {
         retryTimer = setTimeout(() => {
           retryTimer = null;
           scanAndHighlight(0);
-        }, 160);
+        }, 100);
       }
 
       return () => {
@@ -1824,7 +1938,7 @@ export function apply(ctx: DshClientContextLike): void {
         if (retryTimer !== null) clearTimeout(retryTimer);
         domHighlightManager.unregisterMessage(msgId);
       };
-    }, [msgId, props.sessionId, rev]);
+    }, [msgId, sid, rev]);
 
     return React.createElement('span', {
       ref: anchorRef,
@@ -2042,7 +2156,8 @@ export function apply(ctx: DshClientContextLike): void {
         order: 120,
         locale: 'dsh-cortex-cv',
       },
-      () => (React ? React.createElement(ComposerHighlightToggle, null) : null),
+      (props) =>
+        React ? React.createElement(ComposerHighlightToggle, { sessionId: props?.sessionId }) : null,
     ),
   ]);
 

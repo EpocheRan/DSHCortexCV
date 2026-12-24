@@ -36,6 +36,7 @@ export interface ConceptExtractOutput {
   readonly rendered: RenderedPrompt;
   readonly concepts: ExtractedConcept[];
   readonly usedFallback: boolean;
+  readonly fallbackReason?: string;
 }
 
 export interface CrossSectorBridgeInput {
@@ -52,8 +53,20 @@ export interface CrossSectorBridgeOutput {
 
 function stripJsonFences(raw: string): string {
   const trimmed = raw.trim();
-  const match = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
-  return match?.[1]?.trim() ?? trimmed;
+  const match = /```(?:json)?\s*([\s\S]*?)\s*```/i.exec(trimmed);
+  if (match?.[1]) return match[1].trim();
+  return trimmed;
+}
+
+function extractJsonArrayText(raw: string): string {
+  const cleaned = stripJsonFences(raw);
+  if (cleaned.startsWith('[') && cleaned.endsWith(']')) return cleaned;
+  const start = cleaned.indexOf('[');
+  const end = cleaned.lastIndexOf(']');
+  if (start !== -1 && end > start) {
+    return cleaned.slice(start, end + 1).trim();
+  }
+  return cleaned;
 }
 
 const KNOWN_DOMAIN_TERMS: readonly { term: string; reason: string }[] = [
@@ -105,13 +118,13 @@ const ORDINAL_PHASE_RE =
   /^(?:第[一二三四五六七八九十百0-9]+(?:步|阶段|层|点|类|种|条|项|部分|章|节|轮|次)|(?:步骤|阶段|层面|方案|规则|选项)[一二三四五六七八九十0-9]+)$/;
 
 const CLAUSE_PREFIX_RE =
-  /^(?:在|对|把|将|被|由|从|向|往|为|给|按|据|经|凭|通过|根据|由于|因为|如果|若|当|只要|只有|虽然|尽管|无论|可以|能够|需要|必须|应该|应当|建议|尽量|不要|不能|无法|不会|没有|不是|已经|正在|即将|刚刚|自动|手动|直接|立即|先|再|然后|接着|同时|并且|而且|或者|以及|用于|用来|进行|实现|支持|提供|完成|执行|触发|调用|返回|激活|切换|打开|关闭|创建|删除|切除|移除|保留|保持|避免|防止|确保|保证|检查|验证|过滤|拦截|提取|识别|匹配|渲染|高亮|显示|展示|隐藏|加载|读取|写入|保存|更新|修改|升级|优化|解决|修复|处理|控制|管理|使用|采用|基于|针对|关于|有关|所有|全部|每个|各个|任何|某些|这种|那种|这个|那个|这些|那些|以下|以上|上述|如下|当前|目前|现在|之前|之后|此时|如何|怎么|什么|为什么|是否)/;
+  /^(?:是指|装入|切碎|压实|在|对|把|将|被|由|从|向|往|为|给|按|据|经|凭|通过|根据|由于|因为|如果|若|当|只要|只有|虽然|尽管|无论|可以|能够|需要|必须|应该|应当|建议|尽量|不要|不能|无法|不会|没有|不是|已经|正在|即将|刚刚|自动|手动|直接|立即|先|再|然后|接着|同时|并且|而且|或者|以及|用于|用来|进行|实现|支持|提供|完成|执行|触发|调用|返回|激活|切换|打开|关闭|创建|删除|切除|移除|保留|保持|避免|防止|确保|保证|检查|验证|过滤|拦截|提取|识别|匹配|渲染|高亮|显示|展示|隐藏|加载|读取|写入|保存|更新|修改|升级|优化|解决|修复|处理|控制|管理|使用|采用|基于|针对|关于|有关|所有|全部|每个|各个|任何|某些|这种|那种|这个|那个|这些|那些|以下|以上|上述|如下|当前|目前|现在|之前|之后|此时|如何|怎么|什么|为什么|是否)/;
 
 const CLAUSE_SUFFIX_RE =
   /(?:出现|存在|发生|进行|开始|结束|完成|生效|失效|失败|成功|运行|执行|触发|返回|切换|打开|关闭|保存|落盘|归档|删除|移除|清空|覆盖|污染|阻塞|卡顿|闪屏|崩溃|报错|为止|之后|之前|期间|左右|以上|以下|以内|以外|即可|而已|罢了|的话|时候|的时候|为止|中出现|中使用|中运行)$/;
 
 const CLAUSE_INNER_PARTICLE_RE =
-  /[的了着过吗呢吧啊把被给让使令并且但却而则就都也还很更最太挺]|(?:必须|应该|可以|不能|无法|不会|不是|没有|是否|如何|怎么|什么|为什么|非常|十分|原文|正文)/;
+  /[的了着过吗呢吧啊把被给让使令并且但却而则就都也还很更最太挺或]|(?:必须|应该|可以|不能|无法|不会|不是|没有|是否|如何|怎么|什么|为什么|非常|十分|原文|正文|装入|是指|用于)/;
 
 const CODE_NOISE_RE = /(?:=>|::|[(){}[\]<>$\\]|https?:\/\/|\.(?:ts|tsx|js|mjs|cjs|json|md|css|html|yml|yaml|png|jpg|svg)\b)/i;
 
@@ -230,14 +243,7 @@ export function fallbackExtractConcepts(input: ConceptExtractInput): ExtractedCo
     if (m[1]) pushTerm(m[1], '定义/分项领域名词');
   }
 
-  // 6. Enumerated short noun items separated by "、" (strictly gated — rejects clauses like "在正文中原文出现")
-  for (const m of text.matchAll(/([\u4e00-\u9fa5]{2,6})、([\u4e00-\u9fa5]{2,6})/g)) {
-    if (found.length >= maxConcepts) break;
-    if (m[1]) pushTerm(m[1], '并列领域名词');
-    if (found.length < maxConcepts && m[2]) pushTerm(m[2], '并列领域名词');
-  }
-
-  // 7. Intl.Segmenter real Chinese word segmentation + adjacent compound noun merging
+  // 6. Intl.Segmenter real Chinese word segmentation + adjacent compound noun merging (zero mid-word slicing!)
   if (found.length < maxConcepts) {
     const words = segmentChineseWords(text.slice(0, 6000));
     const freq = new Map<string, number>();
@@ -326,11 +332,12 @@ export async function runConceptExtractPrompt(
   };
   const rendered = renderPrompt(def, vars);
 
+  let fallbackReason: string | undefined;
   if (invokeLlm) {
     try {
       const raw = await invokeLlm(rendered);
       if (raw.trim().length > 0) {
-        const parsed: unknown = JSON.parse(stripJsonFences(raw));
+        const parsed: unknown = JSON.parse(extractJsonArrayText(raw));
         const validated = assertValidExtractedConcepts(parsed)
           .filter((item) => input.assistantReply.includes(item.term))
           .filter(
@@ -343,15 +350,19 @@ export async function runConceptExtractPrompt(
         // Respect intentional empty array [] from the LLM (zero-noise "宁缺毋滥")
         return { rendered, concepts: validated, usedFallback: false };
       }
-    } catch {
-      // Fall back to deterministic extraction when host LLM fails or returns invalid JSON
+      fallbackReason = '宿主 LLM 返回空文本';
+    } catch (err) {
+      fallbackReason = err instanceof Error ? err.message : String(err);
     }
+  } else {
+    fallbackReason = '未配置宿主 LLM 或已切换离线模式';
   }
 
   return {
     rendered,
     concepts: fallbackExtractConcepts(input),
     usedFallback: true,
+    ...(fallbackReason ? { fallbackReason } : {}),
   };
 }
 
