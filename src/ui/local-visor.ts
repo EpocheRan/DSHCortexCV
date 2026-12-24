@@ -96,6 +96,16 @@ export class LocalVisorView {
   private dragging = false;
   private dragLastX = 0;
   private dragLastY = 0;
+  private renderSeq = 0;
+  private cachedStageW = 480;
+  private cachedStageH = 500;
+  private opticCanvasEl: HTMLCanvasElement | null = null;
+  private stageElCache: HTMLElement | null = null;
+  private vxElCache: HTMLElement | null = null;
+  private vxLblCache: HTMLElement | null = null;
+  private vyElCache: HTMLElement | null = null;
+  private readoutElCache: HTMLElement | null = null;
+  private lastReadoutKey = '';
 
   private readonly onWindowMouseMoveBound: (ev: MouseEvent) => void;
   private readonly onWindowMouseUpBound: () => void;
@@ -155,11 +165,11 @@ export class LocalVisorView {
   }
 
   getOpticCanvas(): HTMLCanvasElement | null {
-    return this.hostEl.querySelector<HTMLCanvasElement>('.local-optic-canvas');
+    return this.opticCanvasEl ?? this.hostEl.querySelector<HTMLCanvasElement>('.local-optic-canvas');
   }
 
   getStageElement(): HTMLElement | null {
-    return this.hostEl.querySelector<HTMLElement>('.bio-visor-stage');
+    return this.stageElCache ?? this.hostEl.querySelector<HTMLElement>('.bio-visor-stage');
   }
 
   getCurrentTier(): ResponsiveTier {
@@ -605,6 +615,12 @@ export class LocalVisorView {
         </div>
       </div>
     `;
+    this.opticCanvasEl = this.hostEl.querySelector<HTMLCanvasElement>('.local-optic-canvas');
+    this.stageElCache = this.hostEl.querySelector<HTMLElement>('.bio-visor-stage');
+    this.vxElCache = this.hostEl.querySelector<HTMLElement>('.vernier-x');
+    this.vxLblCache = this.hostEl.querySelector<HTMLElement>('.vernier-x-lbl');
+    this.vyElCache = this.hostEl.querySelector<HTMLElement>('.vernier-y');
+    this.readoutElCache = this.hostEl.querySelector<HTMLElement>('.visor-chroma-readout');
   }
 
   private bindEvents(): void {
@@ -821,6 +837,7 @@ export class LocalVisorView {
     }
 
     const prevNode = this.store.getActiveNodeOrNull();
+    const seqBefore = this.renderSeq;
     const res = this.store.teleportTo(targetId);
     if (res.switchedCluster) {
       this.vp.tx = 0;
@@ -829,8 +846,10 @@ export class LocalVisorView {
     const targetNode = this.store.getActiveNodeOrNull();
     if (!targetNode) return;
     const cl = this.store.getCluster(targetNode.cluster);
-    this.render(true);
-    this.launchReticleTo(prevNode, targetNode);
+    if (this.renderSeq === seqBefore) {
+      this.render(true);
+      this.launchReticleTo(prevNode, targetNode);
+    }
     this.callbacks.onNodeActivated?.(targetNode.id, prevNode?.id ?? null);
     if (cl?.signalLost) {
       this.callbacks.onToast(
@@ -843,6 +862,7 @@ export class LocalVisorView {
 
   private handleJumpPrev(): void {
     const prevNode = this.store.getActiveNodeOrNull();
+    const seqBefore = this.renderSeq;
     const ok = this.store.jumpBackPrev();
     if (!ok) return;
     const nextNode = this.store.getActiveNodeOrNull();
@@ -851,8 +871,10 @@ export class LocalVisorView {
       this.vp.tx = 0;
       this.vp.ty = 0;
     }
-    this.render(true);
-    this.launchReticleTo(prevNode, nextNode);
+    if (this.renderSeq === seqBefore) {
+      this.render(true);
+      this.launchReticleTo(prevNode, nextNode);
+    }
     this.callbacks.onNodeActivated?.(nextNode.id, prevNode?.id ?? null);
   }
 
@@ -1095,9 +1117,10 @@ export class LocalVisorView {
     const vpEl = this.hostEl.querySelector<SVGGElement>('.local-viewport-g');
     if (!stageEl || !svg || !vpEl) return;
 
-    const rect = stageEl.getBoundingClientRect();
-    const cssW = Math.max(200, rect.width || 480);
-    const cssH = Math.max(240, rect.height || 500);
+    const cssW = Math.max(200, stageEl.clientWidth || this.cachedStageW);
+    const cssH = Math.max(240, stageEl.clientHeight || this.cachedStageH);
+    this.cachedStageW = cssW;
+    this.cachedStageH = cssH;
     svg.setAttribute('viewBox', `0 0 ${cssW} ${cssH}`);
     const { txEff, tyEff } = this.getCameraOffsets(cssW, cssH);
     vpEl.setAttribute(
@@ -1133,20 +1156,22 @@ export class LocalVisorView {
   private syncVernierAndReadout(): void {
     if (this.currentTier === 'spine') return;
     const stageEl = this.getStageElement();
-    const vxEl = this.hostEl.querySelector<HTMLElement>('.vernier-x');
-    const vxLbl = this.hostEl.querySelector<HTMLElement>('.vernier-x-lbl');
-    const vyEl = this.hostEl.querySelector<HTMLElement>('.vernier-y');
-    const readoutEl = this.hostEl.querySelector<HTMLElement>('.visor-chroma-readout');
+    const vxEl = this.vxElCache ?? this.hostEl.querySelector<HTMLElement>('.vernier-x');
+    const vxLbl = this.vxLblCache ?? this.hostEl.querySelector<HTMLElement>('.vernier-x-lbl');
+    const vyEl = this.vyElCache ?? this.hostEl.querySelector<HTMLElement>('.vernier-y');
+    const readoutEl = this.readoutElCache ?? this.hostEl.querySelector<HTMLElement>('.visor-chroma-readout');
     if (!stageEl || !vxEl || !vxLbl || !vyEl || !readoutEl) return;
 
-    const rect = stageEl.getBoundingClientRect();
-    const cssW = Math.max(200, rect.width || 480);
-    const cssH = Math.max(240, rect.height || 500);
+    const cssW = this.cachedStageW;
+    const cssH = this.cachedStageH;
     const { txEff, tyEff } = this.getCameraOffsets(cssW, cssH);
 
     const cur = this.store.getActiveNodeOrNull();
     if (!cur) {
-      readoutEl.innerHTML = `<div class="vcr-line-1">STANDBY // 0 SECTORS</div><div class="vcr-line-2">TARGET [NONE]</div><div class="vcr-line-3">STATE: UNBOUND</div>`;
+      if (this.lastReadoutKey !== '__EMPTY__') {
+        this.lastReadoutKey = '__EMPTY__';
+        readoutEl.innerHTML = `<div class="vcr-line-1">STANDBY // 0 SECTORS</div><div class="vcr-line-2">TARGET [NONE]</div><div class="vcr-line-3">STATE: UNBOUND</div>`;
+      }
       return;
     }
     const targetWX = this.pointer.insideLocal ? this.pointer.wx : this.reticle.x;
@@ -1162,9 +1187,16 @@ export class LocalVisorView {
       ? this.store.getNode(this.pointer.hoveredNodeId)
       : undefined;
     const focusNode = hoverNode ?? cur;
+    const rWX = Math.round(targetWX);
+    const rWY = Math.round(targetWY);
+    const kPct = Math.round(this.vp.k * 100);
+    const readoutKey = `${rWX}:${rWY}:${kPct}:${focusNode.id}:${focusNode.userTurns}:${this.pointer.hoveredExtTarget ?? ''}`;
+    if (readoutKey === this.lastReadoutKey) return;
+    this.lastReadoutKey = readoutKey;
+
     const metrics = this.store.getNodeMetrics(focusNode.id);
 
-    const line1 = `PROBE XY [${Math.round(targetWX)}, ${Math.round(targetWY)}] · K=${Math.round(this.vp.k * 100)}%`;
+    const line1 = `PROBE XY [${rWX}, ${rWY}] · K=${kPct}%`;
     const line2 = this.pointer.hoveredExtTarget
       ? `BRIDGE_PORT ↗ [${escapeHtml(this.pointer.hoveredExtTarget)}]`
       : `TARGET [${escapeHtml(focusNode.code)} ${escapeHtml(focusNode.id)}] · L${metrics.depth} · ~${metrics.tokenEstimate}TOK`;
@@ -1314,6 +1346,7 @@ export class LocalVisorView {
   }
 
   render(withLockFlash: boolean): void {
+    this.renderSeq += 1;
     const graph = this.store.getGraph();
     const cur = this.store.getActiveNodeOrNull();
     const clusters = this.store.getClusters();
@@ -1413,9 +1446,10 @@ export class LocalVisorView {
     const svg = this.hostEl.querySelector<SVGSVGElement>('.local-graph-svg');
     if (!stageEl || !svg) return;
 
-    const rect = stageEl.getBoundingClientRect();
-    const cssW = Math.max(200, rect.width || 480);
-    const cssH = Math.max(240, rect.height || 500);
+    const cssW = Math.max(200, stageEl.clientWidth || this.cachedStageW);
+    const cssH = Math.max(240, stageEl.clientHeight || this.cachedStageH);
+    this.cachedStageW = cssW;
+    this.cachedStageH = cssH;
     svg.setAttribute('viewBox', `0 0 ${cssW} ${cssH}`);
     svg.classList.remove('has-hover');
     const { txEff, tyEff } = this.getCameraOffsets(cssW, cssH);

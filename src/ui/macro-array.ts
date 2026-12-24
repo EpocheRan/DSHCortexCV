@@ -54,6 +54,7 @@ export class MacroArrayView implements GlobalOpticSource {
   private dragging = false;
   private dragLastX = 0;
   private dragLastY = 0;
+  private mounted = false;
   private readonly onWindowMouseUpBound: () => void;
   private readonly onKeyDownBound: (ev: KeyboardEvent) => void;
 
@@ -71,17 +72,22 @@ export class MacroArrayView implements GlobalOpticSource {
         this.close();
       }
     };
+  }
 
+  private ensureMounted(): void {
+    if (this.mounted) return;
+    this.mounted = true;
     this.mountSkeleton();
     this.recomputeLayout(true);
     this.bindEvents();
   }
 
   isOpen(): boolean {
-    return this.overlayEl.classList.contains('open');
+    return this.mounted && this.overlayEl.classList.contains('open');
   }
 
   getCanvas(): HTMLCanvasElement | null {
+    if (!this.mounted) return null;
     return this.overlayEl.querySelector<HTMLCanvasElement>('.global-optic-canvas');
   }
 
@@ -113,6 +119,7 @@ export class MacroArrayView implements GlobalOpticSource {
   }
 
   open(expandAllImmediately = false): void {
+    this.ensureMounted();
     this.callbacks.onInteract();
     this.selectedNodeId = this.store.getActiveNodeOrNull()?.id ?? '';
     this.pendingDeleteClusterId = null;
@@ -926,6 +933,7 @@ export class MacroArrayView implements GlobalOpticSource {
 
   destroy(): void {
     this.clearWaveTimers();
+    if (!this.mounted) return;
     const doc = this.overlayEl.ownerDocument;
     const win = doc.defaultView ?? window;
     win.removeEventListener('mouseup', this.onWindowMouseUpBound);

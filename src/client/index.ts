@@ -403,7 +403,49 @@ export function apply(ctx: DshClientContextLike): void {
   let rootPickBannerEl: HTMLElement | null = null;
   let confirmPopoverEl: HTMLElement | null = null;
 
+  const EXTRACT_CACHE_STORAGE_KEY = 'cortex-cv:extracted-concepts-v1';
   const extractedCache = new Map<string, ExtractedConcept[]>();
+  try {
+    const raw = globalThis.sessionStorage?.getItem(EXTRACT_CACHE_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, ExtractedConcept[]>;
+      if (parsed && typeof parsed === 'object') {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (Array.isArray(v)) extractedCache.set(k, v);
+        }
+      }
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+
+  let cacheSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  const saveExtractedCache = (msgId: string, list: ExtractedConcept[]) => {
+    extractedCache.set(msgId, list);
+    while (extractedCache.size > 120) {
+      const oldest = extractedCache.keys().next().value;
+      if (oldest === undefined) break;
+      extractedCache.delete(oldest);
+    }
+    if (cacheSaveTimer !== null) clearTimeout(cacheSaveTimer);
+    cacheSaveTimer = setTimeout(() => {
+      cacheSaveTimer = null;
+      try {
+        const obj: Record<string, ExtractedConcept[]> = {};
+        for (const [k, v] of extractedCache.entries()) obj[k] = v;
+        globalThis.sessionStorage?.setItem(EXTRACT_CACHE_STORAGE_KEY, JSON.stringify(obj));
+      } catch {
+        // Ignore storage quota errors
+      }
+    }, 500);
+  };
+
+  // Serialize host LLM concept extraction (max 1 in-flight) so switching into long sessions never storms HTTP/disk
+  let hostExtractChain: Promise<void> = Promise.resolve();
+  const enqueueHostExtract = (task: () => Promise<void>): void => {
+    hostExtractChain = hostExtractChain.then(task, task);
+  };
+
   const uiSubscribers = new Set<() => void>();
   let notifyScheduled = false;
   let hasHydratedOnce = false;
@@ -455,6 +497,13 @@ export function apply(ctx: DshClientContextLike): void {
   const autoPromptedSessionIds = new Set<string>();
   let pendingAutoOpenSid: string | null = null;
 
+  let singletonHostEl: HTMLDivElement | null = null;
+  let singletonApp: CortexApp | null = null;
+  let singletonDoc: Document | null = null;
+  let singletonOwnerEl: HTMLDivElement | null = null;
+  let singletonSuspendRafId: number | null = null;
+  const singletonSessionIdRef: { current: string | undefined } = { current: undefined };
+
   const openCortexSidebar = () => {
     const sidebarRight = ctx.get?.('sidebarRight') as
       | { openTab?: (kind: string) => void; isExpanded?: () => boolean }
@@ -467,22 +516,24 @@ export function apply(ctx: DshClientContextLike): void {
   };
 
   const ensureCortexSidebarOpenForSession = (targetSid: string) => {
-    openCortexSidebar();
-    const retryOpen = () => {
-      if (activeSessionId !== targetSid) return;
-      const sidebarRight = ctx.get?.('sidebarRight') as
-        | { openTab?: (kind: string) => void; isExpanded?: () => boolean }
-        | undefined;
-      try {
-        if (typeof sidebarRight?.isExpanded !== 'function' || !sidebarRight.isExpanded()) {
-          sidebarRight?.openTab?.('dsh-cortex-cv');
-        }
-      } catch {
-        // Ignore
+    const isAlreadyShowingForTarget = () => {
+      if (singletonOwnerEl?.isConnected && singletonSessionIdRef.current === targetSid) {
+        return true;
       }
+      const sidebarRight = ctx.get?.('sidebarRight') as
+        | { isExpanded?: () => boolean }
+        | undefined;
+      return typeof sidebarRight?.isExpanded === 'function' && sidebarRight.isExpanded() && Boolean(singletonOwnerEl?.isConnected);
     };
-    setTimeout(retryOpen, 80);
-    setTimeout(retryOpen, 240);
+
+    if (!isAlreadyShowingForTarget()) {
+      openCortexSidebar();
+    }
+    const retryOpen = () => {
+      if (activeSessionId !== targetSid || isAlreadyShowingForTarget()) return;
+      openCortexSidebar();
+    };
+    setTimeout(retryOpen, 120);
   };
 
   const knownChildSessionIds = new Set<string>();
@@ -1034,79 +1085,119 @@ export function apply(ctx: DshClientContextLike): void {
         )
     : undefined;
 
-  // Right sidebar full optical visor mount
+  // Right sidebar full optical visor mount — reuses ONE singleton CortexApp DOM subtree across session switches (<0.1ms reparent)
   const SidebarMountComponent = (props: SlotRenderProps) => {
     if (!React) return null;
     const ref = React.useRef<HTMLDivElement | null>(null);
-    const sessionIdRef = React.useRef<string | undefined>(props.sessionId);
     let liveTitle: string | undefined;
     try {
       liveTitle = props.useSession?.((s) => (typeof s?.title === 'string' ? s.title : undefined));
     } catch {
       liveTitle = undefined;
     }
-    sessionIdRef.current = props.sessionId;
+    singletonSessionIdRef.current = props.sessionId;
     activeSessionId = props.sessionId;
     activeSessionTitle = liveTitle;
 
     React.useEffect(() => {
       const el = ref.current;
       if (!el) return;
-      hostDoc = el.ownerDocument;
+      const doc = el.ownerDocument;
+      const win = doc.defaultView ?? globalThis;
+      hostDoc = doc;
+
+      if (singletonSuspendRafId !== null && typeof win.cancelAnimationFrame === 'function') {
+        win.cancelAnimationFrame(singletonSuspendRafId);
+        singletonSuspendRafId = null;
+      }
+
+      if (!singletonApp || !singletonHostEl || singletonDoc !== doc) {
+        singletonApp?.destroy();
+        singletonHostEl?.remove();
+        singletonHostEl = doc.createElement('div');
+        singletonHostEl.style.width = '100%';
+        singletonHostEl.style.height = '100%';
+        singletonHostEl.style.minHeight = '0';
+        singletonHostEl.style.display = 'flex';
+        singletonDoc = doc;
+        el.appendChild(singletonHostEl);
+
+        singletonApp = new CortexApp({
+          container: singletonHostEl,
+          store,
+          mode: 'sidebar-panel',
+          onHostSessionSwitch: switchHostSession,
+          onArchiveSessions: (sessionIds) => {
+            void archiveHostSessions(singletonSessionIdRef.current, sessionIds);
+          },
+          onDeleteSector: (clusterId) => {
+            void deleteHostSector(singletonSessionIdRef.current, clusterId).then((snap) => {
+              if (snap) {
+                store.hydrate(snap.graph, snap.transcripts);
+              } else {
+                const removed = store.deleteSector(clusterId);
+                if (removed && removed.childSessionIds.length > 0) {
+                  void archiveHostSessions(singletonSessionIdRef.current, removed.childSessionIds);
+                }
+              }
+            });
+          },
+          onPowerChange: (enabled) => {
+            highlightEnabled = enabled;
+            syncHighlightManagerState();
+            notifyUi();
+          },
+          onResetWorkspace: () => {
+            void resetHostState(singletonSessionIdRef.current).then((snap) => {
+              if (snap) {
+                store.hydrate(snap.graph, snap.transcripts);
+              } else {
+                const fresh = createBlankWorkspace('dsh-live');
+                store.hydrate(fresh.graph, fresh.transcripts);
+              }
+            });
+          },
+          onPersist: (graph, transcripts) => {
+            void saveHostState(singletonSessionIdRef.current, graph, transcripts);
+          },
+        });
+      } else if (singletonHostEl.parentElement !== el) {
+        el.appendChild(singletonHostEl);
+      }
+
+      singletonOwnerEl = el;
+      singletonApp.setSuspended(false);
+
       const detachWidthSync = sidebarWidthSync.attach(
         el,
         ctx.get?.('sidebarRight') as SidebarRightWidthApiLike | undefined,
       );
 
-      const app = new CortexApp({
-        container: el,
-        store,
-        mode: 'sidebar-panel',
-        onHostSessionSwitch: switchHostSession,
-        onArchiveSessions: (sessionIds) => {
-          void archiveHostSessions(sessionIdRef.current, sessionIds);
-        },
-        onDeleteSector: (clusterId) => {
-          void deleteHostSector(sessionIdRef.current, clusterId).then((snap) => {
-            if (snap) {
-              store.hydrate(snap.graph, snap.transcripts);
-            } else {
-              const removed = store.deleteSector(clusterId);
-              if (removed && removed.childSessionIds.length > 0) {
-                void archiveHostSessions(sessionIdRef.current, removed.childSessionIds);
-              }
-            }
-          });
-        },
-        onPowerChange: (enabled) => {
-          highlightEnabled = enabled;
-          syncHighlightManagerState();
-          notifyUi();
-        },
-        onResetWorkspace: () => {
-          void resetHostState(sessionIdRef.current).then((snap) => {
-            if (snap) {
-              store.hydrate(snap.graph, snap.transcripts);
-            } else {
-              const fresh = createBlankWorkspace('dsh-live');
-              store.hydrate(fresh.graph, fresh.transcripts);
-            }
-          });
-        },
-        onPersist: (graph, transcripts) => {
-          void saveHostState(sessionIdRef.current, graph, transcripts);
-        },
-      });
-
       return () => {
         detachWidthSync();
-        app.destroy();
+        if (singletonOwnerEl === el) {
+          // Defer suspend by 1 frame: if another session claims the singleton in the same commit, zero teardown occurs
+          if (typeof win.requestAnimationFrame === 'function') {
+            singletonSuspendRafId = win.requestAnimationFrame(() => {
+              singletonSuspendRafId = null;
+              if (singletonOwnerEl === el && !el.isConnected) {
+                singletonOwnerEl = null;
+                singletonApp?.setSuspended(true);
+              }
+            });
+          } else {
+            singletonOwnerEl = null;
+            singletonApp?.setSuspended(true);
+          }
+        }
       };
     }, []);
 
     React.useEffect(() => {
       const sid = props.sessionId;
       if (!sid) return;
+      singletonSessionIdRef.current = sid;
+      domHighlightManager.setActiveSessionId(sid);
       autoOpenedSessionIds.add(sid);
       if (pendingAutoOpenSid === sid) {
         pendingAutoOpenSid = null;
@@ -1138,7 +1229,6 @@ export function apply(ctx: DshClientContextLike): void {
   // Requirement 1, 2, 3: Composer bottom-left CORTEX button (right beside permission / workspace pills)
   const ComposerCortexButton = (props: SlotRenderProps) => {
     if (!React) return null;
-    const [, setTick] = React.useState(0);
     const [compact, setCompact] = React.useState(false);
     const [checkedSid, setCheckedSid] = React.useState<string | null>(null);
     const btnRef = React.useRef<HTMLButtonElement | null>(null);
@@ -1171,9 +1261,23 @@ export function apply(ctx: DshClientContextLike): void {
     activeSessionId = sid;
     activeSessionTitle = liveTitle;
 
+    const readComposerSig = () => {
+      const n = sid ? store.getNodeBySessionId(sid) : undefined;
+      const cl = n ? store.getCluster(n.cluster) : undefined;
+      const cnt = cl ? store.getClusterNodes(cl.id).length : 0;
+      const picking = sid && pendingRootPickSessionId === sid ? 1 : 0;
+      const extChild =
+        !n && Boolean(isSubagentSession || (sid && knownChildSessionIds.has(sid))) ? 1 : 0;
+      return `${n?.id ?? ''}:${cl?.code ?? ''}:${cl?.signalLost ? 1 : 0}:${cnt}:${picking}:${extChild}`;
+    };
+    const [, setBtnSig] = React.useState(readComposerSig);
+
     React.useEffect(() => {
-      return subscribeUi(() => setTick((v) => v + 1));
-    }, []);
+      return subscribeUi(() => {
+        const next = readComposerSig();
+        setBtnSig((prev) => (prev === next ? prev : next));
+      });
+    }, [sid]);
 
     React.useEffect(() => {
       const btn = btnRef.current;
@@ -1186,17 +1290,17 @@ export function apply(ctx: DshClientContextLike): void {
         btn.parentElement?.parentElement ??
         btn.parentElement;
       if (!measureTarget) return;
-      const updateCompact = () => {
-        const w = measureTarget.getBoundingClientRect().width;
-        setCompact(w > 0 && w < 740);
-      };
-      updateCompact();
       const RO = hostDoc.defaultView?.ResizeObserver ?? globalThis.ResizeObserver;
       if (typeof RO === 'function') {
-        const ro = new RO(updateCompact);
+        const ro = new RO((entries) => {
+          const w = entries[0]?.contentRect?.width ?? measureTarget.clientWidth;
+          if (w > 0) setCompact(w < 740);
+        });
         ro.observe(measureTarget);
         return () => ro.disconnect();
       }
+      const w = measureTarget.clientWidth;
+      if (w > 0) setCompact(w < 740);
       return undefined;
     }, [checkedSid, sid]);
 
@@ -1206,6 +1310,7 @@ export function apply(ctx: DshClientContextLike): void {
         ensureCortexStylesInjected(hostDoc);
       }
       if (!sid) return;
+      domHighlightManager.setActiveSessionId(sid);
       closeConfirmPopover();
 
       const wsChanged = wsVersion !== lastSyncedWsVersion;
@@ -1216,7 +1321,6 @@ export function apply(ctx: DshClientContextLike): void {
         if (store.getActiveNodeOrNull()?.id !== knownNode.id) {
           store.teleportTo(knownNode.id);
         }
-        setCheckedSid(sid);
         return;
       }
 
@@ -1350,7 +1454,7 @@ export function apply(ctx: DshClientContextLike): void {
   // Requirement 6: Independent Composer bottom-left Tactical Optical Scanner Switch
   const ComposerHighlightToggle = () => {
     if (!React) return null;
-    const [, setTick] = React.useState(0);
+    const [, setOnState] = React.useState(() => highlightEnabled);
     const [compact, setCompact] = React.useState(false);
     const btnRef = React.useRef<HTMLButtonElement | null>(null);
 
@@ -1365,20 +1469,23 @@ export function apply(ctx: DshClientContextLike): void {
           btn.parentElement?.parentElement ??
           btn.parentElement;
         if (measureTarget) {
-          const updateCompact = () => {
-            const w = measureTarget.getBoundingClientRect().width;
-            setCompact(w > 0 && w < 740);
-          };
-          updateCompact();
           const RO = doc.defaultView?.ResizeObserver ?? globalThis.ResizeObserver;
           if (typeof RO === 'function') {
-            const ro = new RO(updateCompact);
+            const ro = new RO((entries) => {
+              const w = entries[0]?.contentRect?.width ?? measureTarget.clientWidth;
+              if (w > 0) setCompact(w < 740);
+            });
             ro.observe(measureTarget);
             disconnectRo = () => ro.disconnect();
+          } else {
+            const w = measureTarget.clientWidth;
+            if (w > 0) setCompact(w < 740);
           }
         }
       }
-      const unsub = subscribeUi(() => setTick((v) => v + 1));
+      const unsub = subscribeUi(() => {
+        setOnState((prev) => (prev === highlightEnabled ? prev : highlightEnabled));
+      });
       return () => {
         unsub();
         disconnectRo?.();
@@ -1407,20 +1514,29 @@ export function apply(ctx: DshClientContextLike): void {
     );
   };
 
-  // Requirement 2: Left workspace sidebar root session child-count badge
+  // Requirement 2: Left workspace sidebar root session child-session count badge (re-renders ONLY when THIS row's badge changes!)
   const SidebarSessionChildBadge = (props: SlotRenderProps) => {
     if (!React || !props.sessionId) return null;
-    const [, setTick] = React.useState(0);
+    const rowSid = props.sessionId;
+    const readSig = () => {
+      const info = store.getRootSectorForSession(rowSid);
+      if (!info) return '';
+      return `${info.cluster.code}:${info.cluster.shortName}:${info.childCount}:${info.cluster.signalLost === true ? 1 : 0}`;
+    };
+    const [, setRowSig] = React.useState(readSig);
     const badgeRef = React.useRef<HTMLSpanElement | null>(null);
 
     React.useEffect(() => {
       if (badgeRef.current) {
         ensureCortexStylesInjected(badgeRef.current.ownerDocument);
       }
-      return subscribeUi(() => setTick((v) => v + 1));
-    }, []);
+      return subscribeUi(() => {
+        const next = readSig();
+        setRowSig((prev) => (prev === next ? prev : next));
+      });
+    }, [rowSid]);
 
-    const rootInfo = store.getRootSectorForSession(props.sessionId);
+    const rootInfo = store.getRootSectorForSession(rowSid);
     if (!rootInfo) return null;
 
     const lost = rootInfo.cluster.signalLost === true;
@@ -1440,7 +1556,7 @@ export function apply(ctx: DshClientContextLike): void {
     );
   };
 
-  // Zero-footprint assistant message anchor for DOM concept scanning (no visible button clutter!)
+  // Zero-footprint assistant message anchor for DOM concept scanning (deferred to idle so session switches stay 60fps!)
   const AssistantHighlightAnchor = (props: SlotRenderProps) => {
     if (!React) return null;
     const anchorRef = React.useRef<HTMLSpanElement | null>(null);
@@ -1451,11 +1567,21 @@ export function apply(ctx: DshClientContextLike): void {
       const anchor = anchorRef.current;
       if (!anchor || !msgId) return;
       hostDoc = anchor.ownerDocument;
+      const win = hostDoc.defaultView as
+        | (Window & {
+            requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number;
+            cancelIdleCallback?: (id: number) => void;
+          })
+        | null;
       let cancelled = false;
       let retryTimer: ReturnType<typeof setTimeout> | null = null;
+      let idleId: number | null = null;
 
       const scanAndHighlight = (attempt: number) => {
         if (cancelled) return;
+        // Skip scanning if this anchor belongs to a background/inactive session
+        if (props.sessionId && activeSessionId && props.sessionId !== activeSessionId) return;
+
         const msgEls = findAssistantMessageContainers(anchor);
         const replyText = msgEls
           .map((el) => (el.textContent ?? '').trim())
@@ -1464,7 +1590,7 @@ export function apply(ctx: DshClientContextLike): void {
 
         if (replyText.length < 16) {
           if (attempt < 5) {
-            retryTimer = setTimeout(() => scanAndHighlight(attempt + 1), 200);
+            retryTimer = setTimeout(() => scanAndHighlight(attempt + 1), 240);
           }
           return;
         }
@@ -1519,26 +1645,41 @@ export function apply(ctx: DshClientContextLike): void {
           }
         });
 
-        // Step 2: Async host LLM extraction via cortex.concept-extract
-        void extractConceptsViaHostOrLocal({
-          ...(props.sessionId ? { sessionId: props.sessionId } : {}),
-          nodeId: active?.id ?? 'unassigned',
-          currentNodeTitle: currentTitle,
-          existingNodeIds,
-          messageId: msgId,
-          assistantReply: replyText,
-          boldCandidates,
-        }).then((concepts) => {
+        // Step 2: Serialized background host LLM extraction via cortex.concept-extract
+        enqueueHostExtract(async () => {
+          if (cancelled || extractedCache.has(msgId)) return;
+          if (props.sessionId && activeSessionId && props.sessionId !== activeSessionId) return;
+          const concepts = await extractConceptsViaHostOrLocal({
+            ...(props.sessionId ? { sessionId: props.sessionId } : {}),
+            nodeId: active?.id ?? 'unassigned',
+            currentNodeTitle: currentTitle,
+            existingNodeIds,
+            messageId: msgId,
+            assistantReply: replyText,
+            boldCandidates,
+          });
           if (cancelled) return;
-          extractedCache.set(msgId, concepts);
+          saveExtractedCache(msgId, concepts);
           domHighlightManager.registerMessage(msgId, msgEls, concepts, props.sessionId);
         });
       };
 
-      scanAndHighlight(0);
+      // Defer initial DOM scan until after session switch paint completes
+      if (typeof win?.requestIdleCallback === 'function') {
+        idleId = win.requestIdleCallback(() => {
+          idleId = null;
+          scanAndHighlight(0);
+        }, { timeout: 240 });
+      } else {
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          scanAndHighlight(0);
+        }, 90);
+      }
 
       return () => {
         cancelled = true;
+        if (idleId !== null) win?.cancelIdleCallback?.(idleId);
         if (retryTimer !== null) clearTimeout(retryTimer);
         domHighlightManager.unregisterMessage(msgId);
       };
@@ -1554,13 +1695,16 @@ export function apply(ctx: DshClientContextLike): void {
   // Selection action pill component (respects independent highlightEnabled toggle & root-pick mode)
   const SelectionBranchButton = (props: SlotRenderProps) => {
     if (!React) return null;
-    const [, setTick] = React.useState(0);
+    const sid = props.sessionId ?? activeSessionId;
+    const readSelKey = () => `${highlightEnabled ? 1 : 0}:${sid && pendingRootPickSessionId === sid ? 1 : 0}`;
+    const [, setSelKey] = React.useState(readSelKey);
 
     React.useEffect(() => {
-      return subscribeUi(() => setTick((v) => v + 1));
-    }, []);
-
-    const sid = props.sessionId ?? activeSessionId;
+      return subscribeUi(() => {
+        const next = readSelKey();
+        setSelKey((prev) => (prev === next ? prev : next));
+      });
+    }, [sid]);
     const isPickingRoot = Boolean(sid && pendingRootPickSessionId === sid);
     if (!highlightEnabled && !isPickingRoot) return null;
 
@@ -1819,6 +1963,17 @@ export function apply(ctx: DshClientContextLike): void {
 
   ctx.effect?.(() => () => {
     unsubscribeStoreNotify();
+    if (cacheSaveTimer !== null) clearTimeout(cacheSaveTimer);
+    if (singletonSuspendRafId !== null && singletonDoc?.defaultView?.cancelAnimationFrame) {
+      singletonDoc.defaultView.cancelAnimationFrame(singletonSuspendRafId);
+      singletonSuspendRafId = null;
+    }
+    singletonApp?.destroy();
+    singletonApp = null;
+    singletonHostEl?.remove();
+    singletonHostEl = null;
+    singletonOwnerEl = null;
+    singletonDoc = null;
     closeConfirmPopover();
     removeRootPickBanner();
     domHighlightManager.destroy();

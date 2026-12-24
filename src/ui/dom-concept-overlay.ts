@@ -26,13 +26,14 @@ const SKIP_TAGS = new Set([
   'CANVAS',
 ]);
 
-function shouldSkipTextNode(node: Text): boolean {
+function shouldSkipTextNode(node: Text, stopAt: HTMLElement): boolean {
   let el = node.parentElement;
   while (el) {
     if (SKIP_TAGS.has(el.tagName)) return true;
     if (el.classList.contains('cortex-root') || el.classList.contains('global-overlay')) {
       return true;
     }
+    if (el === stopAt) break;
     el = el.parentElement;
   }
   return false;
@@ -75,7 +76,7 @@ export function collectConceptRangesInElement(
   while (current) {
     const textNode = current as Text;
     const raw = textNode.nodeValue ?? '';
-    if (raw.trim().length >= 2 && !shouldSkipTextNode(textNode)) {
+    if (raw.trim().length >= 2 && !shouldSkipTextNode(textNode, rootEl)) {
       const occupied = new Uint8Array(raw.length);
       for (const term of terms) {
         let searchFrom = 0;
@@ -158,6 +159,7 @@ export class DomConceptHighlightManager {
   private readonly onTermClick: (term: string, excerpt: string, sourceSessionId?: string) => void;
 
   private enabled = true;
+  private activeSessionId: string | null = null;
   private targetDoc: Document | null = null;
   private readonly messageConcepts = new Map<
     string,
@@ -168,6 +170,7 @@ export class DomConceptHighlightManager {
   private hoveredEntry: HighlightHitEntry | null = null;
   private unsubscribeStore: (() => void) | null = null;
   private rebuildRafId: number | null = null;
+  private rebuildTimerId: ReturnType<typeof setTimeout> | null = null;
   private lastStoreSig = '';
   private lastMouseMoveTs = 0;
 
@@ -190,14 +193,31 @@ export class DomConceptHighlightManager {
       const sig = `${g.activeNodeId}::${g.nodes.map((n) => n.id).join('\0')}`;
       if (sig === this.lastStoreSig) return;
       this.lastStoreSig = sig;
-      this.scheduleRebuild();
+      this.scheduleRebuild(true);
     });
   }
 
-  private scheduleRebuild(): void {
+  setActiveSessionId(sessionId: string | undefined): void {
+    const next = sessionId ?? null;
+    if (this.activeSessionId === next) return;
+    this.activeSessionId = next;
+    if (this.messageConcepts.size > 0) {
+      this.scheduleRebuild(true);
+    }
+  }
+
+  private scheduleRebuild(defer = false): void {
     const win = this.targetDoc?.defaultView;
     if (!win || typeof win.requestAnimationFrame !== 'function') {
       this.rebuildHighlights();
+      return;
+    }
+    if (defer) {
+      if (this.rebuildTimerId !== null) clearTimeout(this.rebuildTimerId);
+      this.rebuildTimerId = setTimeout(() => {
+        this.rebuildTimerId = null;
+        this.scheduleRebuild(false);
+      }, 65);
       return;
     }
     if (this.rebuildRafId !== null) return;
@@ -218,6 +238,10 @@ export class DomConceptHighlightManager {
 
   private detachDocument(): void {
     if (!this.targetDoc) return;
+    if (this.rebuildTimerId !== null) {
+      clearTimeout(this.rebuildTimerId);
+      this.rebuildTimerId = null;
+    }
     if (this.rebuildRafId !== null) {
       this.targetDoc.defaultView?.cancelAnimationFrame?.(this.rebuildRafId);
       this.rebuildRafId = null;
@@ -257,12 +281,12 @@ export class DomConceptHighlightManager {
       concepts: [...concepts],
       ...(sessionId ? { sessionId } : {}),
     });
-    this.scheduleRebuild();
+    this.scheduleRebuild(true);
   }
 
   unregisterMessage(messageId: string): void {
     if (this.messageConcepts.delete(messageId)) {
-      this.scheduleRebuild();
+      this.scheduleRebuild(true);
     }
   }
 
@@ -288,9 +312,19 @@ export class DomConceptHighlightManager {
     const existingNodeIds = new Set(this.store.getGraph().nodes.map((n) => n.id));
     const activeNodeId = this.store.getActiveNodeOrNull()?.id;
     const allEntries: HighlightHitEntry[] = [];
+    const hasRealLayout =
+      (this.targetDoc?.body?.clientWidth ?? 0) > 0 &&
+      (this.targetDoc?.defaultView?.innerWidth ?? 0) > 0;
 
     for (const item of this.messageConcepts.values()) {
+      // Only scan the currently visible/active session — never re-walk hidden background sessions
+      if (this.activeSessionId && item.sessionId && item.sessionId !== this.activeSessionId) {
+        continue;
+      }
       for (const el of item.els) {
+        if (hasRealLayout && el.clientWidth === 0 && el.clientHeight === 0) {
+          continue;
+        }
         const found = collectConceptRangesInElement(
           el,
           item.concepts,

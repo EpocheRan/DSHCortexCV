@@ -152,6 +152,7 @@ export class SidebarWidthSyncController {
     const attachedAt = Date.now();
 
     let isDragging = false;
+    let dragObservedResize = false;
     let dragReleaseTimer: ReturnType<typeof setTimeout> | null = null;
     let applyingOverride = false;
     let lastAppliedWidth = 0;
@@ -161,7 +162,7 @@ export class SidebarWidthSyncController {
     const applyWidth = (rawWidth: number): void => {
       if (isDragging || !mountEl.isConnected) return;
       const targetW = clampSidebarWidth(rawWidth, doc);
-      const currentW = mountEl.getBoundingClientRect().width;
+      const currentW = mountEl.clientWidth;
       if (currentW > 0 && Math.abs(currentW - targetW) <= 2) {
         lastAppliedWidth = targetW;
         return;
@@ -208,6 +209,7 @@ export class SidebarWidthSyncController {
 
     const onPointerDown = () => {
       isDragging = true;
+      dragObservedResize = false;
       if (dragReleaseTimer !== null) {
         clearTimeout(dragReleaseTimer);
         dragReleaseTimer = null;
@@ -216,11 +218,14 @@ export class SidebarWidthSyncController {
 
     const onPointerEnd = () => {
       if (!isDragging) return;
-      const finalW = mountEl.getBoundingClientRect().width;
-      if (finalW >= MIN_SIDEBAR_WIDTH) {
-        this.setSharedWidth(finalW, doc);
-        lastAppliedWidth = this.sharedWidthPx ?? Math.round(finalW);
+      if (dragObservedResize && mountEl.isConnected) {
+        const finalW = mountEl.clientWidth;
+        if (finalW >= MIN_SIDEBAR_WIDTH) {
+          this.setSharedWidth(finalW, doc);
+          lastAppliedWidth = this.sharedWidthPx ?? Math.round(finalW);
+        }
       }
+      dragObservedResize = false;
       if (dragReleaseTimer !== null) clearTimeout(dragReleaseTimer);
       dragReleaseTimer = setTimeout(() => {
         isDragging = false;
@@ -232,13 +237,16 @@ export class SidebarWidthSyncController {
     doc.addEventListener('pointerup', onPointerEnd, true);
     doc.addEventListener('pointercancel', onPointerEnd, true);
 
-    // Sync initial width in rAF (non-blocking during React commit) + short fallback
+    // Sync initial width in rAF (non-blocking during React commit); skip DOM ancestor walk if already synced
     const runInitialSync = () => {
       if (!mountEl.isConnected) return;
-      const w = mountEl.clientWidth || mountEl.getBoundingClientRect().width;
+      const w = mountEl.clientWidth;
       if (w < 120) return;
-      detected = detectSizingTarget(mountEl);
       if (this.sharedWidthPx !== null) {
+        if (Math.abs(w - this.sharedWidthPx) <= 2) {
+          lastAppliedWidth = this.sharedWidthPx;
+          return;
+        }
         applyWidth(this.sharedWidthPx);
       } else if (w >= MIN_SIDEBAR_WIDTH) {
         this.setSharedWidth(w, doc);
@@ -251,7 +259,7 @@ export class SidebarWidthSyncController {
         ? win.requestAnimationFrame(runInitialSync)
         : null;
     if (rafId === null) runInitialSync();
-    timers.push(setTimeout(runInitialSync, 120));
+    timers.push(setTimeout(runInitialSync, 140));
 
     const onExternalSync = () => {
       if (this.sharedWidthPx === null || isDragging || !mountEl.isConnected || mountEl.clientWidth === 0) {
@@ -271,7 +279,15 @@ export class SidebarWidthSyncController {
         if (applyingOverride) return;
 
         // If user is dragging OR resizing after initial settle, record new shared width
-        if (isDragging || (Date.now() - attachedAt > 450 && Math.abs(w - lastAppliedWidth) > 3)) {
+        if (isDragging) {
+          if (Math.abs(w - lastAppliedWidth) > 2) {
+            dragObservedResize = true;
+            this.setSharedWidth(w, doc);
+            lastAppliedWidth = this.sharedWidthPx ?? Math.round(w);
+          }
+          return;
+        }
+        if (Date.now() - attachedAt > 450 && Math.abs(w - lastAppliedWidth) > 3) {
           this.setSharedWidth(w, doc);
           lastAppliedWidth = this.sharedWidthPx ?? Math.round(w);
           return;

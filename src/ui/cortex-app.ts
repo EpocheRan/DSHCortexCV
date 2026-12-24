@@ -38,6 +38,8 @@ export class CortexApp {
   private readonly options: CortexAppOptions;
 
   private monitorOn = true;
+  private suspended = false;
+  private dirtyWhileSuspended = false;
   private localVisor!: LocalVisorView;
   private macroArray!: MacroArrayView;
   private opticalField!: OpticalFieldEngine;
@@ -243,23 +245,31 @@ export class CortexApp {
     this.opticalField.start();
 
     this.unsubscribeStore = this.store.subscribe((ev) => {
-      // Never deep-clone/serialize or persist back to host during hydrate; debounce persist for mutations
-      if (this.options.onPersist && ev.kind !== 'hydrate') {
+      // Never deep-clone/serialize or persist back to host during hydrate or pure active-node teleport
+      if (this.options.onPersist && ev.kind !== 'hydrate' && ev.kind !== 'teleport') {
         if (this.persistTimer !== null) clearTimeout(this.persistTimer);
         this.persistTimer = setTimeout(() => {
           this.persistTimer = null;
           const snap = this.store.getSnapshot();
           this.options.onPersist?.(snap.graph, snap.transcripts);
-        }, 350);
+        }, 450);
+      }
+
+      if (this.suspended) {
+        this.dirtyWhileSuspended = true;
+        return;
       }
 
       // Skip DOM/SVG redraws while this sidebar pane is collapsed/hidden
       const isHidden =
         this.mode === 'sidebar-panel' &&
-        this.container.isConnected &&
-        (this.container.clientWidth === 0 || this.container.clientHeight === 0) &&
+        (!this.container.isConnected ||
+          (this.container.clientWidth === 0 || this.container.clientHeight === 0)) &&
         !this.macroArray.isOpen();
-      if (isHidden) return;
+      if (isHidden) {
+        this.dirtyWhileSuspended = true;
+        return;
+      }
 
       this.localVisor.render(ev.kind === 'spawn' || ev.kind === 'teleport');
       if (ev.kind === 'spawn' || ev.kind === 'teleport') {
@@ -364,6 +374,26 @@ export class CortexApp {
             void this.handleTermBranchOrTeleport(term, '划词分化', excerpt);
           },
         });
+      }
+    }
+  }
+
+  setSuspended(suspended: boolean): void {
+    if (this.suspended === suspended) return;
+    this.suspended = suspended;
+    if (suspended) {
+      this.opticalField.stop();
+      return;
+    }
+    if (this.monitorOn) {
+      this.opticalField.markInteractiveWake();
+      this.opticalField.start();
+    }
+    if (this.dirtyWhileSuspended) {
+      this.dirtyWhileSuspended = false;
+      this.localVisor.render(false);
+      if (this.macroArray.isOpen()) {
+        this.macroArray.render();
       }
     }
   }

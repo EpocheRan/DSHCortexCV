@@ -1166,16 +1166,21 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
 .crt-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 `;
 
+const INJECTED_STYLE_DOCS = new WeakSet<Document>();
+
 export function ensureCortexStylesInjected(doc: Document = document): void {
+  if (INJECTED_STYLE_DOCS.has(doc)) return;
   const existing = doc.getElementById(STYLE_ELEMENT_ID);
   if (existing) {
     if (existing.textContent !== CORTEX_STYLES) {
       existing.textContent = CORTEX_STYLES;
     }
+    INJECTED_STYLE_DOCS.add(doc);
     return;
   }
   const styleEl = doc.createElement('style');
   styleEl.id = STYLE_ELEMENT_ID;
   styleEl.textContent = CORTEX_STYLES;
   doc.head.appendChild(styleEl);
+  INJECTED_STYLE_DOCS.add(doc);
 }

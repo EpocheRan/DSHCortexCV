@@ -37,6 +37,19 @@ export interface GlobalOpticSource {
   readonly stepMorphIfNeeded: () => boolean;
 }
 
+const SHARED_GRAIN_TILES = new WeakMap<Document, HTMLCanvasElement>();
+
+const DOT_BUCKET_COLORS = [
+  'rgba(200,255,0,0.28)',   // 0: acid high
+  'rgba(200,255,0,0.14)',   // 1: acid low
+  'rgba(232,236,230,0.21)', // 2: bone high
+  'rgba(232,236,230,0.10)', // 3: bone low
+  'rgba(44,230,168,0.22)',  // 4: bio high
+  'rgba(44,230,168,0.10)',  // 5: bio low
+  'rgba(255,51,75,0.23)',   // 6: decay high
+  'rgba(255,51,75,0.11)',   // 7: decay low
+] as const;
+
 export class OpticalFieldEngine {
   private readonly store: CortexStore;
   private readonly localVisor: LocalVisorView;
@@ -46,11 +59,11 @@ export class OpticalFieldEngine {
   private rafId: number | null = null;
   private lastInteractionTs = performance.now();
   private lastFrameTs = 0;
-  private grainTile: HTMLCanvasElement | null = null;
   private readonly grainPatternCache = new WeakMap<
     CanvasRenderingContext2D,
     CanvasPattern | null
   >();
+  private readonly dotBuckets: number[][] = Array.from({ length: DOT_BUCKET_COLORS.length }, () => []);
 
   constructor(
     store: CortexStore,
@@ -128,7 +141,8 @@ export class OpticalFieldEngine {
   }
 
   private ensureGrainTile(ownerDoc: Document): HTMLCanvasElement {
-    if (this.grainTile && this.grainTile.ownerDocument === ownerDoc) return this.grainTile;
+    const cached = SHARED_GRAIN_TILES.get(ownerDoc);
+    if (cached) return cached;
     const tile = ownerDoc.createElement('canvas');
     tile.width = 128;
     tile.height = 128;
@@ -148,7 +162,7 @@ export class OpticalFieldEngine {
       }
       ctx.putImageData(img, 0, 0);
     }
-    this.grainTile = tile;
+    SHARED_GRAIN_TILES.set(ownerDoc, tile);
     return tile;
   }
 
@@ -293,34 +307,59 @@ export class OpticalFieldEngine {
     }
     ctx.stroke();
 
+    // Batched crosshairs: 2 stroke calls instead of dozens of per-intersection CSS color parses
+    const boostR2 = 145 * 145;
+    const litCrossX: number[] = [];
+    const litCrossY: number[] = [];
+    ctx.strokeStyle = 'rgba(170,192,206,0.20)';
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
     for (let wx = mX; wx <= wxMax; wx += lod.majorStep) {
       const sx = Math.round(toSX(wx));
+      const ddx = sx - probeSX;
       for (let wy = mY; wy <= wyMax; wy += lod.majorStep) {
         const sy = Math.round(toSY(wy));
-        const boost = Math.max(0, 1 - Math.hypot(sx - probeSX, sy - probeSY) / 145);
-        const a = 0.16 + boost * 0.34;
-        ctx.strokeStyle =
-          boost > 0.25
-            ? `rgba(200,255,0,${(a * 0.85).toFixed(3)})`
-            : `rgba(170,192,206,${a.toFixed(3)})`;
-        ctx.lineWidth = 0.85;
-        ctx.beginPath();
+        const ddy = sy - probeSY;
+        if (ddx * ddx + ddy * ddy < boostR2 * 0.56) {
+          litCrossX.push(sx);
+          litCrossY.push(sy);
+        } else {
+          ctx.moveTo(sx - 3.5, sy + 0.5);
+          ctx.lineTo(sx + 4.5, sy + 0.5);
+          ctx.moveTo(sx + 0.5, sy - 3.5);
+          ctx.lineTo(sx + 0.5, sy + 4.5);
+        }
+      }
+    }
+    ctx.stroke();
+
+    if (litCrossX.length > 0) {
+      ctx.strokeStyle = 'rgba(200,255,0,0.34)';
+      ctx.beginPath();
+      for (let i = 0; i < litCrossX.length; i++) {
+        const sx = litCrossX[i]!;
+        const sy = litCrossY[i]!;
         ctx.moveTo(sx - 3.5, sy + 0.5);
         ctx.lineTo(sx + 4.5, sy + 0.5);
         ctx.moveTo(sx + 0.5, sy - 3.5);
         ctx.lineTo(sx + 0.5, sy + 4.5);
-        ctx.stroke();
       }
+      ctx.stroke();
     }
 
-    // 4. Strata depth dashed lines (L0/L1/L2/L3)
-    const visibleNodes = this.store
-      .getClusterNodes(cur.cluster)
-      .filter((n) => !this.store.getNodeMetrics(n.id).hiddenByFold);
+    // 4. Strata depth dashed lines (L0/L1/L2/L3) — cache node metrics once per frame
+    const clusterNodes = this.store.getClusterNodes(cur.cluster);
+    const metricsMap = new Map<string, ReturnType<CortexStore['getNodeMetrics']>>();
+    const visibleNodes: typeof clusterNodes = [];
+    for (const n of clusterNodes) {
+      const m = this.store.getNodeMetrics(n.id);
+      metricsMap.set(n.id, m);
+      if (!m.hiddenByFold) visibleNodes.push(n);
+    }
     const visIds = new Set(visibleNodes.map((n) => n.id));
     const strataMap = new Map<number, number>();
     for (const n of visibleNodes) {
-      const d = this.store.getNodeMetrics(n.id).depth;
+      const d = metricsMap.get(n.id)!.depth;
       if (!strataMap.has(d)) strataMap.set(d, n.ly);
     }
     const strataNames = ['L0 // 起源层', 'L1 // 一级分化', 'L2 // 二级深潜', 'L3 // 三级推演'];
@@ -343,10 +382,19 @@ export class OpticalFieldEngine {
     }
     ctx.restore();
 
-    // 5. Token-radius dot-matrix breathing field
-    const pitch = 6;
-    visibleNodes.forEach((n, nIdx) => {
-      const metrics = this.store.getNodeMetrics(n.id);
+    // 5. Token-radius dot-matrix breathing field (batched into <=8 fill calls, zero string allocs)
+    const pitch = 8;
+    const minDistS = 18 * Math.min(1.2, effK);
+    const minDistS2 = minDistS * minDistS;
+    const waveFactor = (Math.PI * 2) / ((effK > 1.45 ? 14 : 22) * effK);
+    const ephemTick = Math.floor(tSec * 7);
+    for (let b = 0; b < this.dotBuckets.length; b++) {
+      this.dotBuckets[b]!.length = 0;
+    }
+
+    for (let nIdx = 0; nIdx < visibleNodes.length; nIdx++) {
+      const n = visibleNodes[nIdx]!;
+      const metrics = metricsMap.get(n.id)!;
       const sx = toSX(n.lx);
       const sy = toSY(n.ly);
       const isAct = n.id === cur.id;
@@ -360,9 +408,11 @@ export class OpticalFieldEngine {
         sy + screenRadius < 0 ||
         sy - screenRadius > cssH
       ) {
-        return;
+        continue;
       }
 
+      const maxR2 = screenRadius * screenRadius;
+      const invScreenR = 1 / screenRadius;
       const minGX = Math.max(18, Math.floor((sx - screenRadius) / pitch) * pitch);
       const maxGX = Math.min(cssW - 4, Math.ceil((sx + screenRadius) / pitch) * pitch);
       const minGY = Math.max(18, Math.floor((sy - screenRadius) / pitch) * pitch);
@@ -372,42 +422,60 @@ export class OpticalFieldEngine {
         : metrics.ephemeral
           ? tSec * 4.5 + nIdx
           : Math.sin(tSec * 1.15 + nIdx * 1.7) * 1.25;
-      const waveLenWorld = effK > 1.45 ? 14 : 22;
+      const th = metrics.ephemeral ? 0.86 : 0.7;
+      const invOneMinusTh = 1 / (1 - th);
 
       for (let gy = minGY; gy <= maxGY; gy += pitch) {
+        const ddy = gy - sy;
+        const ddy2 = ddy * ddy;
         for (let gx = minGX; gx <= maxGX; gx += pitch) {
-          const distS = Math.hypot(gx - sx, gy - sy);
-          if (distS > screenRadius || distS < 18 * Math.min(1.2, effK)) continue;
-          const wave = Math.cos(((distS / effK) / waveLenWorld) * Math.PI * 2 + phase);
-          const th = metrics.ephemeral ? 0.86 : 0.7;
+          const ddx = gx - sx;
+          const d2 = ddx * ddx + ddy2;
+          if (d2 > maxR2 || d2 < minDistS2) continue;
+          const distS = Math.sqrt(d2);
+          const wave = Math.cos(distS * waveFactor + phase);
           if (wave <= th) continue;
           if (
             metrics.ephemeral &&
-            Math.sin(gx * 12.9898 + gy * 78.233 + Math.floor(tSec * 7)) < 0.25
+            Math.sin(gx * 12.9898 + gy * 78.233 + ephemTick) < 0.25
           ) {
             continue;
           }
-          const intensity = ((wave - th) / (1 - th)) * (1 - distS / screenRadius);
-          const alpha = Math.min(0.3, (isAct ? 0.27 : 0.18) * intensity + 0.03);
-          ctx.fillStyle = isAct
-            ? intensity > 0.55
-              ? `rgba(200,255,0,${alpha.toFixed(3)})`
-              : `rgba(232,236,230,${(alpha * 0.75).toFixed(3)})`
-            : metrics.ephemeral
-              ? `rgba(255,51,75,${(alpha * 0.9).toFixed(3)})`
-              : n.isRoot
-                ? `rgba(232,236,230,${(alpha * 0.85).toFixed(3)})`
-                : `rgba(44,230,168,${alpha.toFixed(3)})`;
-          ctx.fillRect(gx, gy, isAct && intensity > 0.6 ? 2 : 1.3, 1.2);
+          const intensity = (wave - th) * invOneMinusTh * (1 - distS * invScreenR);
+          const hi = intensity > 0.45;
+          let bucketIdx: number;
+          if (isAct) {
+            bucketIdx = intensity > 0.55 ? 0 : hi ? 2 : 3;
+          } else if (metrics.ephemeral) {
+            bucketIdx = hi ? 6 : 7;
+          } else if (n.isRoot) {
+            bucketIdx = hi ? 2 : 3;
+          } else {
+            bucketIdx = hi ? 4 : 5;
+          }
+          const bucket = this.dotBuckets[bucketIdx]!;
+          bucket.push(gx, gy, isAct && intensity > 0.6 ? 2 : 1.4);
         }
       }
-    });
+    }
+
+    for (let b = 0; b < this.dotBuckets.length; b++) {
+      const pts = this.dotBuckets[b]!;
+      if (pts.length === 0) continue;
+      ctx.fillStyle = DOT_BUCKET_COLORS[b]!;
+      ctx.beginPath();
+      for (let i = 0; i < pts.length; i += 3) {
+        ctx.rect(pts[i]!, pts[i + 1]!, pts[i + 2]!, 1.3);
+      }
+      ctx.fill();
+    }
 
     // 6. Wire signal photons
+    const nodeById = new Map(visibleNodes.map((n) => [n.id, n]));
     graph.edges.forEach((e, eIdx) => {
       if (e.cross || !visIds.has(e.from) || !visIds.has(e.to)) return;
-      const a = this.store.getNode(e.from);
-      const b = this.store.getNode(e.to);
+      const a = nodeById.get(e.from);
+      const b = nodeById.get(e.to);
       if (!a || !b) return;
       const pw = buildCVPolyline(
         a.lx,
@@ -417,7 +485,7 @@ export class OpticalFieldEngine {
         b.ly,
         b.isRoot ? 52 : 46,
       );
-      const bDecay = this.store.getNodeMetrics(b.id).ephemeral;
+      const bDecay = metricsMap.get(b.id)?.ephemeral ?? false;
       const touchesCur = e.from === cur.id || e.to === cur.id;
       const speed = touchesCur ? 0.42 : 0.27;
       const count = touchesCur ? 2 : 1;
