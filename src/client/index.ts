@@ -14,6 +14,10 @@ import {
   DomConceptHighlightManager,
   findAssistantMessageContainers,
 } from '../ui/dom-concept-overlay.js';
+import {
+  SidebarWidthSyncController,
+  type SidebarRightWidthApiLike,
+} from '../ui/sidebar-width-sync.js';
 import { ensureCortexStylesInjected } from '../ui/styles.js';
 
 const CORTEX_API_ROUTE = '/api/cortex-cv';
@@ -239,6 +243,28 @@ async function archiveHostSessions(
   }
 }
 
+async function sendHostInitialPrompt(targetSessionId: string, text: string): Promise<boolean> {
+  if (!targetSessionId || !text.trim()) return false;
+  try {
+    const res = await fetch(CORTEX_API_ROUTE, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        action: 'prompt',
+        sessionId: targetSessionId,
+        targetSessionId,
+        text: text.trim(),
+      }),
+    });
+    if (!res.ok) return false;
+    const data = (await res.json()) as { ok?: boolean };
+    return data.ok === true;
+  } catch {
+    return false;
+  }
+}
+
 async function resetHostState(sessionId: string | undefined): Promise<HostGraphSnapshot | null> {
   try {
     const res = await fetch(CORTEX_API_ROUTE, {
@@ -401,9 +427,14 @@ export function apply(ctx: DshClientContextLike): void {
     notifyUi();
   });
 
+  const sidebarWidthSync = new SidebarWidthSyncController();
+  const autoOpenedSessionIds = new Set<string>();
+  const autoPromptedSessionIds = new Set<string>();
+  let pendingAutoOpenSid: string | null = null;
+
   const openCortexSidebar = () => {
     const sidebarRight = ctx.get?.('sidebarRight') as
-      | { openTab?: (kind: string) => void }
+      | { openTab?: (kind: string) => void; isExpanded?: () => boolean }
       | undefined;
     try {
       sidebarRight?.openTab?.('dsh-cortex-cv');
@@ -412,11 +443,33 @@ export function apply(ctx: DshClientContextLike): void {
     }
   };
 
+  const ensureCortexSidebarOpenForSession = (targetSid: string) => {
+    openCortexSidebar();
+    const retryOpen = () => {
+      if (activeSessionId !== targetSid) return;
+      const sidebarRight = ctx.get?.('sidebarRight') as
+        | { openTab?: (kind: string) => void; isExpanded?: () => boolean }
+        | undefined;
+      try {
+        if (typeof sidebarRight?.isExpanded !== 'function' || !sidebarRight.isExpanded()) {
+          sidebarRight?.openTab?.('dsh-cortex-cv');
+        }
+      } catch {
+        // Ignore
+      }
+    };
+    setTimeout(retryOpen, 80);
+    setTimeout(retryOpen, 240);
+  };
+
   const knownChildSessionIds = new Set<string>();
   const spawningTerms = new Set<string>();
 
   const switchHostSession = (sessionId: string) => {
     if (!sessionId || sessionId.startsWith('sess-')) return;
+    // Mark destination session to auto-open CORTEX rightbar once it activates
+    pendingAutoOpenSid = sessionId;
+    autoOpenedSessionIds.delete(sessionId);
     // DSH uiWorkspace.openSession accepts SessionTarget = SessionId (string) | SubagentAddress
     const uiWorkspace = ctx.get?.('uiWorkspace') as
       | { openSession?: (target: string) => void }
@@ -426,6 +479,77 @@ export function apply(ctx: DshClientContextLike): void {
     } catch {
       // Ignore if session id is local-only
     }
+  };
+
+  const sendInitialQuestionToSession = async (
+    targetSessionId: string,
+    conceptTerm: string,
+  ): Promise<void> => {
+    const clean = conceptTerm.trim();
+    if (!targetSessionId || targetSessionId.startsWith('sess-') || !clean) return;
+    if (autoPromptedSessionIds.has(targetSessionId)) return;
+    autoPromptedSessionIds.add(targetSessionId);
+
+    const question = `什么是${clean}？`;
+
+    const sessionsSvc = ctx.get?.('sessions') as
+      | {
+          using?<T>(
+            target: string,
+            options: { source: 'controllerOperation' },
+            op: (ref: {
+              readonly ready: Promise<{
+                readonly session: {
+                  beginSubmission?(input: {
+                    mode: 'queue' | 'steer';
+                    text: string;
+                    attachments: readonly unknown[];
+                  }): { requestId: string; abandon(): void };
+                  prompt(
+                    content: readonly { type: 'text'; text: string }[],
+                    mode: 'queue' | 'steer',
+                    signal?: AbortSignal,
+                    requestId?: string,
+                  ): Promise<{ ok?: boolean }>;
+                };
+              }>;
+            }) => Promise<T>,
+          ): Promise<T>;
+        }
+      | undefined;
+
+    if (typeof sessionsSvc?.using === 'function') {
+      try {
+        const sent = await sessionsSvc.using(
+          targetSessionId,
+          { source: 'controllerOperation' },
+          async (ref) => {
+            const binding = await ref.ready;
+            const sub = binding.session.beginSubmission?.({
+              mode: 'queue',
+              text: question,
+              attachments: [],
+            });
+            const res = await binding.session.prompt(
+              [{ type: 'text', text: question }],
+              'queue',
+              undefined,
+              sub?.requestId,
+            );
+            if (res && res.ok === false) {
+              sub?.abandon();
+              return false;
+            }
+            return true;
+          },
+        );
+        if (sent) return;
+      } catch {
+        // Fall through to host sessionController.prompt fallback
+      }
+    }
+
+    await sendHostInitialPrompt(targetSessionId, question);
   };
 
   const forkChildSessionViaClient = async (rootSessionId: string): Promise<string | undefined> => {
@@ -700,7 +824,9 @@ export function apply(ctx: DshClientContextLike): void {
     }
 
     // Mode 2: Session not cortexified yet — never silently create a sector
-    const sourceParent = store.getNodeBySessionId(sid);
+    const sourceParent =
+      store.getNodeBySessionId(sid) ??
+      (activeSessionId ? store.getNodeBySessionId(activeSessionId) : undefined);
     if (!sourceParent) {
       showFloatingNotice(hostDoc, '请先点击输入框下方「CORTEX」确认建区，再选词分化');
       return;
@@ -712,16 +838,20 @@ export function apply(ctx: DshClientContextLike): void {
       return;
     }
 
-    // Existing node -> focus in CORTEX & switch DSH session (NEVER spawn duplicate!)
+    // Existing node -> focus in CORTEX & switch DSH session immediately (NEVER spawn duplicate!)
     const cleanTerm = term.trim();
     const existing = store.getNode(cleanTerm);
     if (existing) {
       const existingCl = store.getCluster(existing.cluster);
-      openCortexSidebar();
       store.teleportTo(existing.id);
       if (!existingCl?.signalLost) {
-        switchHostSession(existing.sessionId);
+        if (existing.sessionId === activeSessionId) {
+          openCortexSidebar();
+        } else {
+          switchHostSession(existing.sessionId);
+        }
       } else {
+        openCortexSidebar();
         showFloatingNotice(hostDoc, 'SIGNAL LOST // 目标扇区根会话已删除，无法返回原会话');
       }
       return;
@@ -730,7 +860,6 @@ export function apply(ctx: DshClientContextLike): void {
     if (spawningTerms.has(cleanTerm)) return;
     spawningTerms.add(cleanTerm);
     try {
-      openCortexSidebar();
       // Prefer client-side sessions.fork so the child session is immediately catalogued in DSH
       // and inherits the root session's Workspace automatically (zero "select workspace" prompt!)
       const rootNode = parentCluster ? store.getNode(parentCluster.rootId) : undefined;
@@ -740,13 +869,43 @@ export function apply(ctx: DshClientContextLike): void {
           : sourceParent.sessionId;
       const clientChildId = await forkChildSessionViaClient(forkRootId);
 
+      if (clientChildId) {
+        // Optimistic instant jump + auto-question without waiting for HTTP persistence round-trip
+        knownChildSessionIds.add(clientChildId);
+        store.spawnOrTeleport({
+          term: cleanTerm,
+          spawnKind,
+          parentNodeId: sourceParent.id,
+          sessionId: clientChildId,
+        });
+        switchHostSession(clientChildId);
+        void sendInitialQuestionToSession(clientChildId, cleanTerm);
+
+        const hostSnap = await spawnHostChildNode({
+          sessionId: sid,
+          term: cleanTerm,
+          spawnKind,
+          parentNodeId: sourceParent.id,
+          sourceExcerpt: excerpt,
+          childSessionId: clientChildId,
+        });
+        if (hostSnap) {
+          const prevActive = store.getActiveNodeOrNull()?.id;
+          store.hydrate(hostSnap.graph, hostSnap.transcripts);
+          if (prevActive && store.getNode(prevActive)) {
+            store.teleportTo(prevActive);
+          }
+        }
+        return;
+      }
+
+      // Fallback when client sessions.fork is unavailable: create on host, refresh projections, then jump + ask
       const hostSnap = await spawnHostChildNode({
         sessionId: sid,
         term: cleanTerm,
         spawnKind,
         parentNodeId: sourceParent.id,
         sourceExcerpt: excerpt,
-        ...(clientChildId ? { childSessionId: clientChildId } : {}),
       });
       if (hostSnap) {
         store.hydrate(hostSnap.graph, hostSnap.transcripts);
@@ -754,11 +913,12 @@ export function apply(ctx: DshClientContextLike): void {
         if (spawned) {
           knownChildSessionIds.add(spawned.sessionId);
           store.teleportTo(spawned.id);
+          const sessionsSvc = ctx.get?.('sessions') as
+            | { refreshProjections?(id: string): Promise<void> }
+            | undefined;
+          await sessionsSvc?.refreshProjections?.(spawned.sessionId).catch(() => undefined);
           switchHostSession(spawned.sessionId);
-        }
-        if (!clientChildId) {
-          const sessionsSvc = ctx.get?.('sessions') as { refresh?(): Promise<void> } | undefined;
-          void sessionsSvc?.refresh?.().catch(() => undefined);
+          void sendInitialQuestionToSession(spawned.sessionId, cleanTerm);
         }
       } else {
         await branchController.branchOrTeleport(cleanTerm, spawnKind, excerpt, sourceParent.id);
@@ -870,6 +1030,16 @@ export function apply(ctx: DshClientContextLike): void {
       const el = ref.current;
       if (!el) return;
       hostDoc = el.ownerDocument;
+      if (props.sessionId) {
+        autoOpenedSessionIds.add(props.sessionId);
+        if (pendingAutoOpenSid === props.sessionId) {
+          pendingAutoOpenSid = null;
+        }
+      }
+      const detachWidthSync = sidebarWidthSync.attach(
+        el,
+        ctx.get?.('sidebarRight') as SidebarRightWidthApiLike | undefined,
+      );
       let saveTimer: ReturnType<typeof setTimeout> | null = null;
       let hydrating = true;
 
@@ -929,6 +1099,7 @@ export function apply(ctx: DshClientContextLike): void {
 
       return () => {
         if (saveTimer !== null) clearTimeout(saveTimer);
+        detachWidthSync();
         app.destroy();
       };
     }, [props.sessionId]);
@@ -1034,6 +1205,21 @@ export function apply(ctx: DshClientContextLike): void {
     const isPickingRoot = Boolean(sid && pendingRootPickSessionId === sid);
     const isExternalChild =
       !isCortexified && Boolean(isSubagentSession || (sid && knownChildSessionIds.has(sid)));
+
+    // Item 2: Automatically open CORTEX right sidebar whenever entering a CORTEX child session or navigating via CORTEX,
+    // and keep right-sidebar width synchronized between root and every child session.
+    const nodeIsRoot = node?.isRoot;
+    React.useEffect(() => {
+      if (!sid || !isCortexified) return;
+      sidebarWidthSync.syncNow();
+      const shouldAutoOpen = nodeIsRoot === false || pendingAutoOpenSid === sid;
+      if (!shouldAutoOpen || autoOpenedSessionIds.has(sid)) return;
+      autoOpenedSessionIds.add(sid);
+      if (pendingAutoOpenSid === sid) {
+        pendingAutoOpenSid = null;
+      }
+      ensureCortexSidebarOpenForSession(sid);
+    }, [sid, isCortexified, nodeIsRoot]);
 
     // Item 1: Child sessions never create a new sector; wait for session role check before showing create
     if (isExternalChild || (!isCortexified && sid && checkedSid !== sid)) {

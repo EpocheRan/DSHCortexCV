@@ -190,15 +190,12 @@ export function createCortexHostController(
       // Never create a duplicate child session if the node already exists
       if (existing) {
         store.teleportTo(existing.id);
-        const anchor = await runOriginAnchorPrompt(
-          {
-            parentNodeTitle: parent.title,
-            sectorSlogan: cluster?.slogan ?? parent.cluster,
-            conceptTerm: cleanTerm,
-            ...(sourceExcerpt ? { sourceExcerpt } : {}),
-          },
-          adapter.getLlmInvoker(),
-        );
+        const anchor = await runOriginAnchorPrompt({
+          parentNodeTitle: parent.title,
+          sectorSlogan: cluster?.slogan ?? parent.cluster,
+          conceptTerm: cleanTerm,
+          ...(sourceExcerpt ? { sourceExcerpt } : {}),
+        });
         return {
           nodeId: existing.id,
           sessionId: existing.sessionId,
@@ -208,15 +205,13 @@ export function createCortexHostController(
       }
 
       const rootNode = cluster ? store.getNode(cluster.rootId) : undefined;
-      const anchor = await runOriginAnchorPrompt(
-        {
-          parentNodeTitle: parent.title,
-          sectorSlogan: cluster?.slogan ?? parent.cluster,
-          conceptTerm: cleanTerm,
-          ...(sourceExcerpt ? { sourceExcerpt } : {}),
-        },
-        adapter.getLlmInvoker(),
-      );
+      // Use deterministic governed origin-anchor so interactive spawn jumps instantly without waiting on a 12s background LLM stream
+      const anchor = await runOriginAnchorPrompt({
+        parentNodeTitle: parent.title,
+        sectorSlogan: cluster?.slogan ?? parent.cluster,
+        conceptTerm: cleanTerm,
+        ...(sourceExcerpt ? { sourceExcerpt } : {}),
+      });
 
       let sessionId = childSessionId?.trim() || '';
       if (!sessionId) {
@@ -544,6 +539,43 @@ export function apply(
                   ...(childSessionId ? { childSessionId } : {}),
                 });
                 return jsonResponse({ ok: true, result });
+              }
+              case 'prompt': {
+                const targetSessionId =
+                  typeof body.targetSessionId === 'string' && body.targetSessionId.trim()
+                    ? body.targetSessionId.trim()
+                    : sessionId;
+                const text = typeof body.text === 'string' ? body.text.trim() : '';
+                if (!targetSessionId || !text) {
+                  return jsonResponse({ ok: false, error: 'Missing targetSessionId or text' }, 400);
+                }
+                const sessionCtrl = ctx.get?.('sessionController') as
+                  | {
+                      prompt?(
+                        req: {
+                          requestId: string;
+                          sessionId: string;
+                          mode: 'queue' | 'steer';
+                          content: readonly { type: 'text'; text: string }[];
+                        },
+                        signal: AbortSignal,
+                      ): Promise<unknown>;
+                    }
+                  | undefined;
+                if (typeof sessionCtrl?.prompt !== 'function') {
+                  return jsonResponse({ ok: false, error: 'sessionController.prompt unavailable' }, 501);
+                }
+                const ac = new AbortController();
+                await sessionCtrl.prompt(
+                  {
+                    requestId: `cortex-init-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+                    sessionId: targetSessionId,
+                    mode: 'queue',
+                    content: [{ type: 'text', text }],
+                  },
+                  ac.signal,
+                );
+                return jsonResponse({ ok: true });
               }
               case 'extract': {
                 const nodeId = typeof body.nodeId === 'string' ? body.nodeId : '';

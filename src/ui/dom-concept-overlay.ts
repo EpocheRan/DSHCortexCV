@@ -119,10 +119,10 @@ function pointInRange(range: Range, clientX: number, clientY: number): boolean {
     const r = rects[i];
     if (!r || r.width <= 0 || r.height <= 0) continue;
     if (
-      clientX >= r.left - 1 &&
-      clientX <= r.right + 1 &&
-      clientY >= r.top - 1 &&
-      clientY <= r.bottom + 1
+      clientX >= r.left - 2 &&
+      clientX <= r.right + 2 &&
+      clientY >= r.top - 2 &&
+      clientY <= r.bottom + 2
     ) {
       return true;
     }
@@ -315,14 +315,22 @@ export class DomConceptHighlightManager {
     api.registry.delete('cortex-term-spawn');
   }
 
-  private findHitAt(clientX: number, clientY: number): HighlightHitEntry | null {
+  private findHitAt(clientX: number, clientY: number, target?: Node | null): HighlightHitEntry | null {
+    const win = this.targetDoc?.defaultView;
+    let fallback: HighlightHitEntry | null = null;
     for (const entry of this.entries) {
       if (!entry.containerEl.isConnected) continue;
-      if (pointInRange(entry.range, clientX, clientY)) {
+      if (win) {
+        const cs = win.getComputedStyle(entry.containerEl);
+        if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+      }
+      if (!pointInRange(entry.range, clientX, clientY)) continue;
+      if (target && entry.containerEl.contains(target)) {
         return entry;
       }
+      if (!fallback) fallback = entry;
     }
-    return null;
+    return fallback;
   }
 
   private handleDocumentMouseMove(ev: MouseEvent): void {
@@ -336,7 +344,7 @@ export class DomConceptHighlightManager {
       return;
     }
 
-    const hit = this.findHitAt(ev.clientX, ev.clientY);
+    const hit = this.findHitAt(ev.clientX, ev.clientY, target);
     if (hit !== this.hoveredEntry) {
       this.hoveredEntry = hit;
       if (hit) {
@@ -358,7 +366,7 @@ export class DomConceptHighlightManager {
     const sel = targetWin.getSelection();
     if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return;
 
-    const hit = this.findHitAt(ev.clientX, ev.clientY);
+    const hit = this.findHitAt(ev.clientX, ev.clientY, target);
     if (!hit) return;
 
     ev.preventDefault();
