@@ -340,6 +340,9 @@ function showFloatingNotice(doc: Document | null, message: string): void {
   }, 2400);
 }
 
+export const name = 'dsh-cortex-cv';
+export const inject = ['slots', 'locale', 'connection'] as const;
+
 export function apply(ctx: DshClientContextLike): void {
   const disposeLocale = ctx.locale?.register?.('dsh-cortex-cv', LOCALES);
   const t =
@@ -1289,14 +1292,56 @@ export function apply(ctx: DshClientContextLike): void {
     };
   };
 
-  let sidebarDispose = registerSidebar(ctx);
-  ctx.inject?.(['sidebarRightTabs'], (readyCtx) => {
-    sidebarDispose?.();
-    sidebarDispose = registerSidebar(readyCtx);
-  });
+  let sidebarDispose: (() => void) | undefined;
+  try {
+    sidebarDispose = registerSidebar(ctx);
+    ctx.inject?.(['sidebarRightTabs'], (readyCtx) => {
+      try {
+        sidebarDispose?.();
+        sidebarDispose = registerSidebar(readyCtx);
+      } catch (err) {
+        console.error('[dsh-cortex-cv] sidebarRightTabs inject failed:', err);
+      }
+    });
+  } catch (err) {
+    console.error('[dsh-cortex-cv] registerSidebar failed:', err);
+  }
 
-  // Requirement 1 & 2 & 3: Composer bottom-left CORTEX button
-  const composerGraphDispose = ctx.slots?.inject?.('conversation.input.left', () =>
+  const safeSlotDisposers: (() => void)[] = [];
+  const safeInjectSlot = (
+    slotName: string,
+    registerFn: () => (() => void) | readonly ((() => void) | void)[] | void,
+  ): void => {
+    try {
+      const dispose = ctx.slots?.inject?.(slotName, () => {
+        try {
+          const res = registerFn();
+          if (Array.isArray(res)) {
+            const valid = res.filter((d): d is () => void => typeof d === 'function');
+            return () => {
+              for (const d of [...valid].reverse()) {
+                try {
+                  d();
+                } catch {
+                  // ignore
+                }
+              }
+            };
+          }
+          return typeof res === 'function' ? res : () => {};
+        } catch (err) {
+          console.error(`[dsh-cortex-cv] slot register failed (${slotName}):`, err);
+          return () => {};
+        }
+      });
+      if (typeof dispose === 'function') safeSlotDisposers.push(dispose);
+    } catch (err) {
+      console.error(`[dsh-cortex-cv] slot inject failed (${slotName}):`, err);
+    }
+  };
+
+  // Requirement 1, 2, 3, 6: Composer bottom-left CORTEX button + independent Highlight toggle
+  safeInjectSlot('conversation.input.left', () => [
     ctx.slots?.register?.(
       {
         name: 'conversation.input.left',
@@ -1313,10 +1358,6 @@ export function apply(ctx: DshClientContextLike): void {
             })
           : null,
     ),
-  );
-
-  // Requirement 6: Independent Composer bottom-left Highlight toggle
-  const composerHighlightDispose = ctx.slots?.inject?.('conversation.input.left', () =>
     ctx.slots?.register?.(
       {
         name: 'conversation.input.left',
@@ -1326,10 +1367,10 @@ export function apply(ctx: DshClientContextLike): void {
       },
       () => (React ? React.createElement(ComposerHighlightToggle, null) : null),
     ),
-  );
+  ]);
 
   // Requirement 2: Left workspace sidebar root session child-session count badge
-  const sidebarRowBadgeDispose = ctx.slots?.inject?.('sidebar.session.row.trailing', () =>
+  safeInjectSlot('sidebar.session.row.trailing', () =>
     ctx.slots?.register?.(
       {
         name: 'sidebar.session.row.trailing',
@@ -1345,7 +1386,7 @@ export function apply(ctx: DshClientContextLike): void {
   );
 
   // Native DSH floating selection pill action right next to "Quote text"
-  const selectionSlotDispose = ctx.slots?.inject?.('conversation.chat.selection-actions', () =>
+  safeInjectSlot('conversation.chat.selection-actions', () =>
     ctx.slots?.register?.(
       {
         name: 'conversation.chat.selection-actions',
@@ -1366,7 +1407,7 @@ export function apply(ctx: DshClientContextLike): void {
   );
 
   // Silent assistant message anchor for DOM concept scanning (no visible button clutter!)
-  const assistantSlotDispose = ctx.slots?.inject?.('conversation.chat.assistant-actions', () =>
+  safeInjectSlot('conversation.chat.assistant-actions', () =>
     ctx.slots?.register?.(
       {
         name: 'conversation.chat.assistant-actions',
@@ -1390,11 +1431,13 @@ export function apply(ctx: DshClientContextLike): void {
     removeRootPickBanner();
     domHighlightManager.destroy();
     sidebarDispose?.();
-    if (typeof composerGraphDispose === 'function') composerGraphDispose();
-    if (typeof composerHighlightDispose === 'function') composerHighlightDispose();
-    if (typeof sidebarRowBadgeDispose === 'function') sidebarRowBadgeDispose();
-    if (typeof selectionSlotDispose === 'function') selectionSlotDispose();
-    if (typeof assistantSlotDispose === 'function') assistantSlotDispose();
+    for (const d of [...safeSlotDisposers].reverse()) {
+      try {
+        d();
+      } catch {
+        // ignore
+      }
+    }
     if (typeof disposeLocale === 'function') disposeLocale();
   }, 'dsh-cortex-cv: lifecycle');
 }

@@ -92,6 +92,10 @@ export function extractKnowledgeNodeName(rawText: string | undefined): string {
   return text.length > 14 ? text.slice(0, 14) : text;
 }
 
+function cloneJson<T>(val: T): T {
+  return JSON.parse(JSON.stringify(val)) as T;
+}
+
 export class CortexStore {
   private graph: WorkspaceGraph;
   private transcripts: Map<string, SessionTranscript>;
@@ -104,9 +108,9 @@ export class CortexStore {
     initialGraph: WorkspaceGraph,
     initialTranscripts: Readonly<Record<string, SessionTranscript>> = {},
   ) {
-    this.graph = assertValidWorkspaceGraph(structuredClone(initialGraph));
+    this.graph = assertValidWorkspaceGraph(cloneJson(initialGraph));
     this.transcripts = new Map(
-      Object.entries(initialTranscripts).map(([sid, tr]) => [sid, structuredClone(tr)]),
+      Object.entries(initialTranscripts).map(([sid, tr]) => [sid, cloneJson(tr)]),
     );
     this.edgeSeq = this.graph.edges.length + 1;
     this.nodeSeq = this.graph.nodes.length + 1;
@@ -132,10 +136,10 @@ export class CortexStore {
   getSnapshot(): { graph: WorkspaceGraph; transcripts: Record<string, SessionTranscript> } {
     const transcriptsObj: Record<string, SessionTranscript> = {};
     for (const [sid, tr] of this.transcripts.entries()) {
-      transcriptsObj[sid] = structuredClone(tr);
+      transcriptsObj[sid] = cloneJson(tr);
     }
     return {
-      graph: assertValidWorkspaceGraph(structuredClone(this.graph)),
+      graph: assertValidWorkspaceGraph(cloneJson(this.graph)),
       transcripts: transcriptsObj,
     };
   }
@@ -144,9 +148,9 @@ export class CortexStore {
     graph: WorkspaceGraph,
     transcripts: Readonly<Record<string, SessionTranscript>>,
   ): void {
-    this.graph = assertValidWorkspaceGraph(structuredClone(graph));
+    this.graph = assertValidWorkspaceGraph(cloneJson(graph));
     this.transcripts = new Map(
-      Object.entries(transcripts).map(([sid, tr]) => [sid, structuredClone(tr)]),
+      Object.entries(transcripts).map(([sid, tr]) => [sid, cloneJson(tr)]),
     );
     this.prevVisitedNodeId = null;
     this.emit({ kind: 'hydrate', activeNodeId: this.graph.activeNodeId });

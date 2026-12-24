@@ -163,6 +163,10 @@ test('Stage 4: DSH plugin client bundle and standalone workbench bundle build ar
   const clientCode = await fs.readFile(path.resolve('dist/client.js'), 'utf8');
   assert.match(clientCode, /window\.__ModuleLoader__\.load\(\{ id: "dsh-explore"/);
   assert.match(clientCode, /sidebarRightTabs/);
+  // Ensure Cordis client lifecycle exports (name, inject, apply) are preserved
+  assert.match(clientCode, /name:\s*\(\)\s*=>\s*name/);
+  assert.match(clientCode, /inject:\s*\(\)\s*=>\s*inject/);
+  assert.match(clientCode, /apply:\s*\(\)\s*=>\s*apply/);
 
   const workbenchCode = await fs.readFile(path.resolve('dist/workbench.js'), 'utf8');
   assert.ok(workbenchCode.length > 5000);
