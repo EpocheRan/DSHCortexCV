@@ -47,6 +47,7 @@ export class CortexApp {
   private overlayEl!: HTMLElement;
   private toastEl!: HTMLElement;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
+  private persistTimer: ReturnType<typeof setTimeout> | null = null;
   private unsubscribeStore: (() => void) | null = null;
 
   constructor(options: CortexAppOptions) {
@@ -242,8 +243,24 @@ export class CortexApp {
     this.opticalField.start();
 
     this.unsubscribeStore = this.store.subscribe((ev) => {
-      const snap = this.store.getSnapshot();
-      this.options.onPersist?.(snap.graph, snap.transcripts);
+      // Never deep-clone/serialize or persist back to host during hydrate; debounce persist for mutations
+      if (this.options.onPersist && ev.kind !== 'hydrate') {
+        if (this.persistTimer !== null) clearTimeout(this.persistTimer);
+        this.persistTimer = setTimeout(() => {
+          this.persistTimer = null;
+          const snap = this.store.getSnapshot();
+          this.options.onPersist?.(snap.graph, snap.transcripts);
+        }, 350);
+      }
+
+      // Skip DOM/SVG redraws while this sidebar pane is hidden
+      const isHidden =
+        this.mode === 'sidebar-panel' &&
+        this.container.isConnected &&
+        this.container.offsetParent === null &&
+        !this.macroArray.isOpen();
+      if (isHidden) return;
+
       this.localVisor.render(ev.kind === 'spawn' || ev.kind === 'teleport');
       if (ev.kind === 'spawn' || ev.kind === 'teleport') {
         const next = this.store.getActiveNodeOrNull();
@@ -563,6 +580,7 @@ export class CortexApp {
 
   destroy(): void {
     if (this.toastTimer !== null) clearTimeout(this.toastTimer);
+    if (this.persistTimer !== null) clearTimeout(this.persistTimer);
     this.unsubscribeStore?.();
     this.selectionPill?.destroy();
     this.splitters?.destroy();

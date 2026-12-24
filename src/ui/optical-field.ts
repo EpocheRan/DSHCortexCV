@@ -47,6 +47,10 @@ export class OpticalFieldEngine {
   private lastInteractionTs = performance.now();
   private lastFrameTs = 0;
   private grainTile: HTMLCanvasElement | null = null;
+  private readonly grainPatternCache = new WeakMap<
+    CanvasRenderingContext2D,
+    CanvasPattern | null
+  >();
 
   constructor(
     store: CortexStore,
@@ -88,6 +92,15 @@ export class OpticalFieldEngine {
 
   private tick(now: number): void {
     const globalOpen = this.globalSource.isOpen();
+    const localCvs = this.localVisor.getOpticCanvas();
+    const localHidden =
+      !localCvs ||
+      !localCvs.isConnected ||
+      localCvs.offsetParent === null ||
+      localCvs.clientWidth === 0 ||
+      localCvs.clientHeight === 0;
+    if (!globalOpen && localHidden) return;
+
     const isSpineAndGlobalClosed = this.localVisor.getCurrentTier() === 'spine' && !globalOpen;
     const layoutMoving = globalOpen ? this.globalSource.stepMorphIfNeeded() : false;
     const isHot =
@@ -96,7 +109,7 @@ export class OpticalFieldEngine {
       now - this.lastInteractionTs < HOT_WINDOW_MS ||
       this.localVisor.isReticleAnimating();
 
-    const hostDoc = this.localVisor.getOpticCanvas()?.ownerDocument ?? this.globalSource.getCanvas()?.ownerDocument;
+    const hostDoc = localCvs?.ownerDocument ?? this.globalSource.getCanvas()?.ownerDocument;
     const interval = computeOpticFrameIntervalMs({
       isHot,
       monitorOn: this.monitorOn,
@@ -107,7 +120,7 @@ export class OpticalFieldEngine {
     if (now - this.lastFrameTs < interval) return;
     this.lastFrameTs = now;
 
-    if (this.localVisor.getCurrentTier() !== 'spine') {
+    if (!localHidden && this.localVisor.getCurrentTier() !== 'spine') {
       this.drawLocalOpticField(now);
     }
     if (globalOpen) {
@@ -141,17 +154,35 @@ export class OpticalFieldEngine {
   }
 
   private syncHiDPI(canvas: HTMLCanvasElement): { cssW: number; cssH: number; dpr: number } | null {
-    const rect = canvas.getBoundingClientRect();
-    if (!rect.width || !rect.height) return null;
+    let cssW = canvas.clientWidth;
+    let cssH = canvas.clientHeight;
+    if (!cssW || !cssH) {
+      const rect = canvas.getBoundingClientRect();
+      cssW = rect.width;
+      cssH = rect.height;
+    }
+    if (!cssW || !cssH) return null;
     const win = canvas.ownerDocument.defaultView;
     const dpr = Math.min(2, win?.devicePixelRatio || 1);
-    const targetW = Math.round(rect.width * dpr);
-    const targetH = Math.round(rect.height * dpr);
+    const targetW = Math.round(cssW * dpr);
+    const targetH = Math.round(cssH * dpr);
     if (canvas.width !== targetW || canvas.height !== targetH) {
       canvas.width = targetW;
       canvas.height = targetH;
     }
-    return { cssW: rect.width, cssH: rect.height, dpr };
+    return { cssW, cssH, dpr };
+  }
+
+  private getCachedGrainPattern(
+    ctx: CanvasRenderingContext2D,
+    ownerDoc: Document,
+  ): CanvasPattern | null {
+    if (this.grainPatternCache.has(ctx)) {
+      return this.grainPatternCache.get(ctx) ?? null;
+    }
+    const pattern = ctx.createPattern(this.ensureGrainTile(ownerDoc), 'repeat');
+    this.grainPatternCache.set(ctx, pattern);
+    return pattern;
   }
 
   private drawLocalOpticField(nowMs: number): void {
@@ -166,8 +197,8 @@ export class OpticalFieldEngine {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     const tSec = nowMs * 0.001;
 
-    // 1. Pre-baked 128x128 micro-noise background
-    const pattern = ctx.createPattern(this.ensureGrainTile(cvs.ownerDocument), 'repeat');
+    // 1. Pre-baked 128x128 micro-noise background (cached CanvasPattern)
+    const pattern = this.getCachedGrainPattern(ctx, cvs.ownerDocument);
     if (pattern) {
       ctx.fillStyle = pattern;
       ctx.fillRect(0, 0, cssW, cssH);
@@ -428,7 +459,7 @@ export class OpticalFieldEngine {
 
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     const tSec = nowMs * 0.001;
-    const pattern = ctx.createPattern(this.ensureGrainTile(cvs.ownerDocument), 'repeat');
+    const pattern = this.getCachedGrainPattern(ctx, cvs.ownerDocument);
     ctx.fillStyle = pattern ?? '#060a0e';
     ctx.fillRect(0, 0, cssW, cssH);
 

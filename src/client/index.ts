@@ -405,15 +405,38 @@ export function apply(ctx: DshClientContextLike): void {
 
   const extractedCache = new Map<string, ExtractedConcept[]>();
   const uiSubscribers = new Set<() => void>();
+  let notifyScheduled = false;
+  let hasHydratedOnce = false;
+  let lastSyncedWsVersion = '';
+  const inflightStateFetches = new Map<string, Promise<HostStateResponse | null>>();
 
   const notifyUi = () => {
-    for (const fn of uiSubscribers) {
-      try {
-        fn();
-      } catch {
-        // ignore subscriber errors
+    if (notifyScheduled) return;
+    notifyScheduled = true;
+    queueMicrotask(() => {
+      notifyScheduled = false;
+      for (const fn of uiSubscribers) {
+        try {
+          fn();
+        } catch {
+          // ignore subscriber errors
+        }
       }
-    }
+    });
+  };
+
+  const fetchHostStateDedup = (
+    sid: string | undefined,
+    title?: string,
+  ): Promise<HostStateResponse | null> => {
+    const key = sid ?? '__default__';
+    const existing = inflightStateFetches.get(key);
+    if (existing) return existing;
+    const p = fetchHostState(sid, title).finally(() => {
+      inflightStateFetches.delete(key);
+    });
+    inflightStateFetches.set(key, p);
+    return p;
   };
 
   const subscribeUi = (fn: () => void): (() => void) => {
@@ -1030,18 +1053,10 @@ export function apply(ctx: DshClientContextLike): void {
       const el = ref.current;
       if (!el) return;
       hostDoc = el.ownerDocument;
-      if (props.sessionId) {
-        autoOpenedSessionIds.add(props.sessionId);
-        if (pendingAutoOpenSid === props.sessionId) {
-          pendingAutoOpenSid = null;
-        }
-      }
       const detachWidthSync = sidebarWidthSync.attach(
         el,
         ctx.get?.('sidebarRight') as SidebarRightWidthApiLike | undefined,
       );
-      let saveTimer: ReturnType<typeof setTimeout> | null = null;
-      let hydrating = true;
 
       const app = new CortexApp({
         container: el,
@@ -1079,29 +1094,39 @@ export function apply(ctx: DshClientContextLike): void {
           });
         },
         onPersist: (graph, transcripts) => {
-          if (hydrating) return;
-          if (saveTimer !== null) clearTimeout(saveTimer);
-          saveTimer = setTimeout(() => {
-            void saveHostState(sessionIdRef.current, graph, transcripts);
-          }, 300);
+          void saveHostState(sessionIdRef.current, graph, transcripts);
         },
       });
 
-      void fetchHostState(props.sessionId, liveTitle).then((res) => {
-        if (res) {
-          if (props.sessionId && res.isChildSession) {
-            knownChildSessionIds.add(props.sessionId);
-          }
-          store.hydrate(res.snapshot.graph, res.snapshot.transcripts);
-        }
-        hydrating = false;
-      });
-
       return () => {
-        if (saveTimer !== null) clearTimeout(saveTimer);
         detachWidthSync();
         app.destroy();
       };
+    }, []);
+
+    React.useEffect(() => {
+      const sid = props.sessionId;
+      if (!sid) return;
+      autoOpenedSessionIds.add(sid);
+      if (pendingAutoOpenSid === sid) {
+        pendingAutoOpenSid = null;
+      }
+      const existingNode = store.getNodeBySessionId(sid);
+      if (existingNode) {
+        if (store.getActiveNodeOrNull()?.id !== existingNode.id) {
+          store.teleportTo(existingNode.id);
+        }
+        return;
+      }
+      if (!hasHydratedOnce) {
+        void fetchHostStateDedup(sid, liveTitle).then((res) => {
+          if (res) {
+            hasHydratedOnce = true;
+            if (res.isChildSession) knownChildSessionIds.add(sid);
+            store.hydrate(res.snapshot.graph, res.snapshot.transcripts);
+          }
+        });
+      }
     }, [props.sessionId]);
 
     return React.createElement('div', {
@@ -1182,14 +1207,46 @@ export function apply(ctx: DshClientContextLike): void {
       }
       if (!sid) return;
       closeConfirmPopover();
+
+      const wsChanged = wsVersion !== lastSyncedWsVersion;
+      const knownNode = store.getNodeBySessionId(sid);
+
+      // Fast zero-HTTP path: graph already hydrated & switching between known CORTEX nodes
+      if (hasHydratedOnce && knownNode && !wsChanged) {
+        if (store.getActiveNodeOrNull()?.id !== knownNode.id) {
+          store.teleportTo(knownNode.id);
+        }
+        setCheckedSid(sid);
+        return;
+      }
+
       let cancelled = false;
-      void fetchHostState(sid, liveTitle).then((res) => {
+      void fetchHostStateDedup(sid, liveTitle).then((res) => {
         if (cancelled) return;
         if (res) {
+          hasHydratedOnce = true;
+          lastSyncedWsVersion = wsVersion;
           if (res.isChildSession) {
             knownChildSessionIds.add(sid);
           }
-          store.hydrate(res.snapshot.graph, res.snapshot.transcripts);
+          const curGraph = store.getGraph();
+          const nextGraph = res.snapshot.graph;
+          const sameTopology =
+            curGraph.nodes.length === nextGraph.nodes.length &&
+            curGraph.edges.length === nextGraph.edges.length &&
+            Object.keys(curGraph.clusters).length === Object.keys(nextGraph.clusters).length &&
+            curGraph.nodes.every((n, i) => {
+              const m = nextGraph.nodes[i];
+              return m && m.id === n.id && m.updatedAt === n.updatedAt && m.userTurns === n.userTurns;
+            }) &&
+            Object.values(curGraph.clusters).every(
+              (c) => nextGraph.clusters[c.id]?.signalLost === c.signalLost,
+            );
+          if (!sameTopology) {
+            store.hydrate(nextGraph, res.snapshot.transcripts);
+          } else if (knownNode && store.getActiveNodeOrNull()?.id !== knownNode.id) {
+            store.teleportTo(knownNode.id);
+          }
         }
         setCheckedSid(sid);
       });
@@ -1206,12 +1263,10 @@ export function apply(ctx: DshClientContextLike): void {
     const isExternalChild =
       !isCortexified && Boolean(isSubagentSession || (sid && knownChildSessionIds.has(sid)));
 
-    // Item 2: Automatically open CORTEX right sidebar whenever entering a CORTEX child session or navigating via CORTEX,
-    // and keep right-sidebar width synchronized between root and every child session.
+    // Item 2: Automatically open CORTEX right sidebar whenever entering a CORTEX child session or navigating via CORTEX
     const nodeIsRoot = node?.isRoot;
     React.useEffect(() => {
       if (!sid || !isCortexified) return;
-      sidebarWidthSync.syncNow();
       const shouldAutoOpen = nodeIsRoot === false || pendingAutoOpenSid === sid;
       if (!shouldAutoOpen || autoOpenedSessionIds.has(sid)) return;
       autoOpenedSessionIds.add(sid);
@@ -1555,7 +1610,7 @@ export function apply(ctx: DshClientContextLike): void {
           id: SIDEBAR_TAB_ID,
           kind: SIDEBAR_TAB_KIND,
           priority: 'main',
-          keepMounted: true,
+          keepMounted: false,
           title: () => t('panel.tab'),
           guide: [
             {

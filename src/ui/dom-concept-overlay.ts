@@ -167,6 +167,9 @@ export class DomConceptHighlightManager {
   private tooltipEl: HTMLElement | null = null;
   private hoveredEntry: HighlightHitEntry | null = null;
   private unsubscribeStore: (() => void) | null = null;
+  private rebuildRafId: number | null = null;
+  private lastStoreSig = '';
+  private lastMouseMoveTs = 0;
 
   private readonly onDocClickBound: (ev: MouseEvent) => void;
   private readonly onDocMouseMoveBound: (ev: MouseEvent) => void;
@@ -182,6 +185,24 @@ export class DomConceptHighlightManager {
     this.onDocMouseMoveBound = (ev) => this.handleDocumentMouseMove(ev);
 
     this.unsubscribeStore = this.store.subscribe(() => {
+      if (this.messageConcepts.size === 0) return;
+      const g = this.store.getGraph();
+      const sig = `${g.activeNodeId}::${g.nodes.map((n) => n.id).join('\0')}`;
+      if (sig === this.lastStoreSig) return;
+      this.lastStoreSig = sig;
+      this.scheduleRebuild();
+    });
+  }
+
+  private scheduleRebuild(): void {
+    const win = this.targetDoc?.defaultView;
+    if (!win || typeof win.requestAnimationFrame !== 'function') {
+      this.rebuildHighlights();
+      return;
+    }
+    if (this.rebuildRafId !== null) return;
+    this.rebuildRafId = win.requestAnimationFrame(() => {
+      this.rebuildRafId = null;
       this.rebuildHighlights();
     });
   }
@@ -197,6 +218,10 @@ export class DomConceptHighlightManager {
 
   private detachDocument(): void {
     if (!this.targetDoc) return;
+    if (this.rebuildRafId !== null) {
+      this.targetDoc.defaultView?.cancelAnimationFrame?.(this.rebuildRafId);
+      this.rebuildRafId = null;
+    }
     this.clearHighlights();
     this.hideTooltip();
     this.tooltipEl?.remove();
@@ -212,7 +237,7 @@ export class DomConceptHighlightManager {
       this.clearHighlights();
       this.hideTooltip();
     } else {
-      this.rebuildHighlights();
+      this.scheduleRebuild();
     }
   }
 
@@ -232,12 +257,12 @@ export class DomConceptHighlightManager {
       concepts: [...concepts],
       ...(sessionId ? { sessionId } : {}),
     });
-    this.rebuildHighlights();
+    this.scheduleRebuild();
   }
 
   unregisterMessage(messageId: string): void {
     if (this.messageConcepts.delete(messageId)) {
-      this.rebuildHighlights();
+      this.scheduleRebuild();
     }
   }
 
@@ -315,32 +340,54 @@ export class DomConceptHighlightManager {
     api.registry.delete('cortex-term-spawn');
   }
 
+  private isTargetInsideAnyMessage(target: Node | null): boolean {
+    if (!target) return false;
+    for (const item of this.messageConcepts.values()) {
+      for (const el of item.els) {
+        if (el.isConnected && el.contains(target)) return true;
+      }
+    }
+    return false;
+  }
+
   private findHitAt(clientX: number, clientY: number, target?: Node | null): HighlightHitEntry | null {
-    const win = this.targetDoc?.defaultView;
     let fallback: HighlightHitEntry | null = null;
     for (const entry of this.entries) {
-      if (!entry.containerEl.isConnected) continue;
-      if (win) {
-        const cs = win.getComputedStyle(entry.containerEl);
-        if (cs.display === 'none' || cs.visibility === 'hidden') continue;
-      }
+      const el = entry.containerEl;
+      if (!el.isConnected || el.offsetParent === null) continue;
+      if (target && !el.contains(target)) continue;
       if (!pointInRange(entry.range, clientX, clientY)) continue;
-      if (target && entry.containerEl.contains(target)) {
-        return entry;
+      return entry;
+    }
+    if (target) {
+      for (const entry of this.entries) {
+        const el = entry.containerEl;
+        if (!el.isConnected || el.offsetParent === null) continue;
+        if (pointInRange(entry.range, clientX, clientY)) {
+          fallback = entry;
+          break;
+        }
       }
-      if (!fallback) fallback = entry;
     }
     return fallback;
   }
 
   private handleDocumentMouseMove(ev: MouseEvent): void {
     if (!this.enabled || this.entries.length === 0) {
-      this.hideTooltip();
+      if (this.hoveredEntry) this.hideTooltip();
       return;
     }
+    const now = performance.now();
+    if (now - this.lastMouseMoveTs < 48) return;
+    this.lastMouseMoveTs = now;
+
     const target = ev.target as HTMLElement | null;
+    if (!this.isTargetInsideAnyMessage(target)) {
+      if (this.hoveredEntry) this.hideTooltip();
+      return;
+    }
     if (target?.closest('.cortex-root, .global-overlay')) {
-      this.hideTooltip();
+      if (this.hoveredEntry) this.hideTooltip();
       return;
     }
 
