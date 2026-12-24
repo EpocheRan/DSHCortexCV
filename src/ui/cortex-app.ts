@@ -271,6 +271,9 @@ export class CortexApp {
         return;
       }
 
+      if (ev.kind === 'teleport') {
+        this.opticalField.markSessionSwitchCooldown(160);
+      }
       this.localVisor.render(ev.kind === 'spawn' || ev.kind === 'teleport');
       if (ev.kind === 'spawn' || ev.kind === 'teleport') {
         const next = this.store.getActiveNodeOrNull();

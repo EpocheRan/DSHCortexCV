@@ -545,11 +545,11 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
 .local-graph-svg.has-hover .edge-group:not(.hl-causal) { opacity: 0.14; }
 .hover-roi { opacity: 0; transition: opacity 0.07s; }
 .node-group:hover .hover-roi { opacity: 1; }
-.node-lock-flash { animation: cvExposureLock 0.25s steps(4, end); }
+.node-lock-flash { animation: cvExposureLock 0.22s steps(3, end); }
 @keyframes cvExposureLock {
-  0% { filter: brightness(2.3) contrast(1.25); }
-  50% { filter: brightness(1.3); }
-  100% { filter: brightness(1); }
+  0% { opacity: 0.58; }
+  50% { opacity: 0.88; }
+  100% { opacity: 1; }
 }
 .cv-scan-sweep {
   animation: roiLockPulse 0.4s cubic-bezier(0.16, 1, 0.3, 1) forwards;

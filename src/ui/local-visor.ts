@@ -15,6 +15,7 @@ import {
   renderReticleSvgMarkup,
   type ReticleState,
 } from './local-svg.js';
+import { evalPolyline } from '../core/layout.js';
 import {
   bridgeIconHtml,
   cortexGlyphActiveSvg,
@@ -106,6 +107,28 @@ export class LocalVisorView {
   private vyElCache: HTMLElement | null = null;
   private readoutElCache: HTMLElement | null = null;
   private lastReadoutKey = '';
+  private lastRulerKey = '';
+  private lastWaferKey = '';
+  private lastSvgTopoSig = '';
+  private lastActiveNodeId: string | null = null;
+  private reticleDom: {
+    group: SVGGElement;
+    crossL: SVGLineElement;
+    crossR: SVGLineElement;
+    crossT: SVGLineElement;
+    crossB: SVGLineElement;
+    aimL: SVGLineElement;
+    aimR: SVGLineElement;
+    frame: SVGRectElement;
+    corners: SVGPathElement;
+    dotTL: SVGRectElement;
+    dotTR: SVGRectElement;
+    dotBL: SVGRectElement;
+    dotBR: SVGRectElement;
+    label: SVGTextElement;
+    packetLine: SVGLineElement;
+    packetHead: SVGRectElement;
+  } | null = null;
 
   private readonly onWindowMouseMoveBound: (ev: MouseEvent) => void;
   private readonly onWindowMouseUpBound: () => void;
@@ -462,10 +485,207 @@ export class LocalVisorView {
     }
   }
 
+  private ensureReticleDom(rg: SVGGElement): NonNullable<LocalVisorView['reticleDom']> {
+    if (this.reticleDom && this.reticleDom.group === rg && rg.isConnected) {
+      return this.reticleDom;
+    }
+    const ns = 'http://www.w3.org/2000/svg';
+    const doc = rg.ownerDocument;
+    const mk = <K extends keyof SVGElementTagNameMap>(
+      tag: K,
+      attrs: Record<string, string>,
+    ): SVGElementTagNameMap[K] => {
+      const el = doc.createElementNS(ns, tag);
+      for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+      rg.appendChild(el);
+      return el;
+    };
+
+    rg.textContent = '';
+    const crossL = mk('line', {
+      x1: '-2400',
+      stroke: 'rgba(200,255,0,0.16)',
+      'stroke-width': '0.55',
+      'stroke-dasharray': '16 3 4 2',
+    });
+    const crossR = mk('line', {
+      x2: '3200',
+      stroke: 'rgba(200,255,0,0.16)',
+      'stroke-width': '0.55',
+      'stroke-dasharray': '16 3 4 2',
+    });
+    const crossT = mk('line', {
+      y1: '-2400',
+      stroke: 'rgba(200,255,0,0.14)',
+      'stroke-width': '0.55',
+      'stroke-dasharray': '16 3 4 2',
+    });
+    const crossB = mk('line', {
+      y2: '3200',
+      stroke: 'rgba(200,255,0,0.14)',
+      'stroke-width': '0.55',
+      'stroke-dasharray': '16 3 4 2',
+    });
+    const aimL = mk('line', {
+      class: 'reticle-aim-h-left',
+      stroke: '#c8ff00',
+      'stroke-width': '1.4',
+    });
+    const aimR = mk('line', {
+      class: 'reticle-aim-h-right',
+      stroke: '#c8ff00',
+      'stroke-width': '1.4',
+    });
+    const frame = mk('rect', {
+      fill: 'none',
+      stroke: 'rgba(200,255,0,0.26)',
+      'stroke-width': '0.5',
+      'stroke-dasharray': '8 3 2 3',
+    });
+    const corners = mk('path', {
+      fill: 'none',
+      stroke: '#c8ff00',
+      'stroke-width': '2.3',
+    });
+    const dotTL = mk('rect', { width: '2.4', height: '2.4', fill: '#ffffff' });
+    const dotTR = mk('rect', { width: '2.4', height: '2.4', fill: '#ffffff' });
+    const dotBL = mk('rect', { width: '2.4', height: '2.4', fill: '#ffffff' });
+    const dotBR = mk('rect', { width: '2.4', height: '2.4', fill: '#ffffff' });
+    const label = mk('text', {
+      'text-anchor': 'end',
+      'font-family': 'JetBrains Mono, monospace',
+      'font-size': '7',
+      'font-weight': '900',
+      fill: '#c8ff00',
+    });
+    const packetLine = mk('line', {
+      class: 'reticle-pulse-packet',
+      stroke: '#c8ff00',
+      'stroke-width': '3.2',
+      display: 'none',
+    });
+    const packetHead = mk('rect', {
+      width: '5',
+      height: '5',
+      fill: '#ffffff',
+      display: 'none',
+    });
+
+    this.reticleDom = {
+      group: rg,
+      crossL,
+      crossR,
+      crossT,
+      crossB,
+      aimL,
+      aimR,
+      frame,
+      corners,
+      dotTL,
+      dotTR,
+      dotBL,
+      dotBR,
+      label,
+      packetLine,
+      packetHead,
+    };
+    return this.reticleDom;
+  }
+
   private updateReticleDom(dist = 0): void {
-    const rg = this.hostEl.querySelector<SVGGElement>('.reticle-group');
+    const rg =
+      this.reticleDom?.group && this.reticleDom.group.isConnected
+        ? this.reticleDom.group
+        : this.hostEl.querySelector<SVGGElement>('.reticle-group');
     if (!rg) return;
-    rg.innerHTML = renderReticleSvgMarkup(this.reticle, dist);
+    if (typeof rg.ownerDocument.createElementNS !== 'function') {
+      rg.innerHTML = renderReticleSvgMarkup(this.reticle, dist);
+      return;
+    }
+    const dom = this.ensureReticleDom(rg);
+    const rx = this.reticle.x;
+    const ry = this.reticle.y;
+    const pad = 8 + this.reticle.spread;
+    const x0 = rx - this.reticle.w / 2 - pad;
+    const y0 = ry - this.reticle.h / 2 - pad;
+    const x1 = rx + this.reticle.w / 2 + pad;
+    const y1 = ry + this.reticle.h / 2 + pad;
+    const arm = 13;
+
+    const sRx = rx.toFixed(1);
+    const sRy = ry.toFixed(1);
+    const sX0 = x0.toFixed(1);
+    const sY0 = y0.toFixed(1);
+    const sX1 = x1.toFixed(1);
+    const sY1 = y1.toFixed(1);
+
+    dom.crossL.setAttribute('y1', sRy);
+    dom.crossL.setAttribute('x2', (x0 - 6).toFixed(1));
+    dom.crossL.setAttribute('y2', sRy);
+
+    dom.crossR.setAttribute('x1', (x1 + 6).toFixed(1));
+    dom.crossR.setAttribute('y1', sRy);
+    dom.crossR.setAttribute('y2', sRy);
+
+    dom.crossT.setAttribute('x1', sRx);
+    dom.crossT.setAttribute('x2', sRx);
+    dom.crossT.setAttribute('y2', (y0 - 6).toFixed(1));
+
+    dom.crossB.setAttribute('x1', sRx);
+    dom.crossB.setAttribute('y1', (y1 + 6).toFixed(1));
+    dom.crossB.setAttribute('x2', sRx);
+
+    dom.aimL.setAttribute('x1', (x0 - 4).toFixed(1));
+    dom.aimL.setAttribute('y1', sRy);
+    dom.aimL.setAttribute('x2', (x0 + 1).toFixed(1));
+    dom.aimL.setAttribute('y2', sRy);
+
+    dom.aimR.setAttribute('x1', (x1 - 1).toFixed(1));
+    dom.aimR.setAttribute('y1', sRy);
+    dom.aimR.setAttribute('x2', (x1 + 4).toFixed(1));
+    dom.aimR.setAttribute('y2', sRy);
+
+    dom.frame.setAttribute('x', sX0);
+    dom.frame.setAttribute('y', sY0);
+    dom.frame.setAttribute('width', (x1 - x0).toFixed(1));
+    dom.frame.setAttribute('height', (y1 - y0).toFixed(1));
+
+    dom.corners.setAttribute(
+      'd',
+      `M ${sX0} ${(y0 + arm).toFixed(1)} L ${sX0} ${sY0} L ${(x0 + arm).toFixed(1)} ${sY0} M ${(x1 - arm).toFixed(1)} ${sY0} L ${sX1} ${sY0} L ${sX1} ${(y0 + arm).toFixed(1)} M ${sX0} ${(y1 - arm).toFixed(1)} L ${sX0} ${sY1} L ${(x0 + arm).toFixed(1)} ${sY1} M ${(x1 - arm).toFixed(1)} ${sY1} L ${sX1} ${sY1} L ${sX1} ${(y1 - arm).toFixed(1)}`,
+    );
+
+    dom.dotTL.setAttribute('x', (x0 - 1).toFixed(1));
+    dom.dotTL.setAttribute('y', (y0 - 1).toFixed(1));
+    dom.dotTR.setAttribute('x', (x1 - 1.4).toFixed(1));
+    dom.dotTR.setAttribute('y', (y0 - 1).toFixed(1));
+    dom.dotBL.setAttribute('x', (x0 - 1).toFixed(1));
+    dom.dotBL.setAttribute('y', (y1 - 1.4).toFixed(1));
+    dom.dotBR.setAttribute('x', (x1 - 1.4).toFixed(1));
+    dom.dotBR.setAttribute('y', (y1 - 1.4).toFixed(1));
+
+    dom.label.setAttribute('x', (x1 - 2).toFixed(1));
+    dom.label.setAttribute('y', (y0 - 4).toFixed(1));
+    dom.label.textContent =
+      dist > 1.5
+        ? `SLEW Δ${String(Math.round(dist)).padStart(3, '0')}px`
+        : `XY [${Math.round(rx)}, ${Math.round(ry)}]`;
+
+    if (this.reticle.packetT < 1 && this.reticle.polyPts) {
+      const [hx, hy] = evalPolyline(this.reticle.polyPts, this.reticle.packetT);
+      const [tx, ty] = evalPolyline(this.reticle.polyPts, Math.max(0, this.reticle.packetT - 0.16));
+      dom.packetLine.setAttribute('x1', tx.toFixed(1));
+      dom.packetLine.setAttribute('y1', ty.toFixed(1));
+      dom.packetLine.setAttribute('x2', hx.toFixed(1));
+      dom.packetLine.setAttribute('y2', hy.toFixed(1));
+      dom.packetLine.removeAttribute('display');
+      dom.packetHead.setAttribute('x', (hx - 2.5).toFixed(1));
+      dom.packetHead.setAttribute('y', (hy - 2.5).toFixed(1));
+      dom.packetHead.removeAttribute('display');
+    } else {
+      dom.packetLine.setAttribute('display', 'none');
+      dom.packetHead.setAttribute('display', 'none');
+    }
   }
 
   private mountSkeleton(): void {
@@ -1141,6 +1361,9 @@ export class LocalVisorView {
   }
 
   private renderRulers(cssW: number, cssH: number, txEff: number, tyEff: number): void {
+    const key = `${cssW}:${cssH}:${txEff.toFixed(1)}:${tyEff.toFixed(1)}:${this.vp.k.toFixed(3)}`;
+    if (key === this.lastRulerKey) return;
+    this.lastRulerKey = key;
     const topSvg = this.hostEl.querySelector<SVGSVGElement>('.ruler-top-svg');
     const leftSvg = this.hostEl.querySelector<SVGSVGElement>('.ruler-left-svg');
     if (!topSvg || !leftSvg) return;
@@ -1407,14 +1630,20 @@ export class LocalVisorView {
       0,
     );
 
-    const bank = buildWaferBank(clusters, cl.id, graph.nodes, graph.edges);
-    const waferInner = renderWaferBadgeSvgInner(bank);
-    const hWafer = this.hostEl.querySelector('.header-wafer-svg');
-    const sWafer = this.hostEl.querySelector('.spine-wafer-svg');
-    if (hWafer) hWafer.innerHTML = waferInner;
-    if (sWafer) sWafer.innerHTML = waferInner;
+    const waferKey = `${cl.id}:${clusters.length}:${graph.nodes.length}:${graph.edges.length}:${ephemCount}:${cl.signalLost ? 1 : 0}`;
+    if (waferKey !== this.lastWaferKey) {
+      this.lastWaferKey = waferKey;
+      const bank = buildWaferBank(clusters, cl.id, graph.nodes, graph.edges);
+      const waferInner = renderWaferBadgeSvgInner(bank);
+      const hWafer = this.hostEl.querySelector('.header-wafer-svg');
+      const sWafer = this.hostEl.querySelector('.spine-wafer-svg');
+      if (hWafer) hWafer.innerHTML = waferInner;
+      if (sWafer) sWafer.innerHTML = waferInner;
+    }
 
-    this.renderTacticalSpine(cl, cur.id);
+    if (this.currentTier === 'spine') {
+      this.renderTacticalSpine(cl, cur.id);
+    }
 
     const mehCode = this.hostEl.querySelector('.meh-code');
     const mehSlot = this.hostEl.querySelector('.meh-slot-idx');
@@ -1527,23 +1756,69 @@ export class LocalVisorView {
       );
     });
 
-    const nodesMarkup = visibleNodes.map((n) =>
-      renderPhysicalCVNodeSvg(n, this.store.getNodeMetrics(n.id), cur.id, withLockFlash),
-    );
+    const topoSig = `${cl.id}|${this.currentTier}|${cssW}x${cssH}|${visibleNodes.map((n) => `${n.id}@${n.lx},${n.ly}:${n.userTurns}:${n.pinned ? 1 : 0}:${n.folded ? 1 : 0}`).join(';')}|${graph.edges.length}|${crossLocal.length}`;
+    const existingVpG = svg.querySelector<SVGGElement>('.local-viewport-g');
+    const existingEdgesLayer = svg.querySelector<SVGGElement>('.local-edges-layer');
 
-    svg.innerHTML = `
-      <defs>
-        <pattern id="acidPhosphorFill" width="6" height="2" patternUnits="userSpaceOnUse"><rect width="6" height="2" fill="#c8ff00"/><rect width="6" height="0.75" y="1.25" fill="#9ecc00"/></pattern>
-        <pattern id="boneCeramicFill" width="6" height="2" patternUnits="userSpaceOnUse"><rect width="6" height="2" fill="#e8ece6"/><rect width="6" height="0.7" y="1.3" fill="#cfd6cd"/></pattern>
-        <pattern id="decaySurfaceFill" width="8" height="6" patternUnits="userSpaceOnUse"><rect width="8" height="6" fill="rgba(18, 7, 10, 0.86)"/><rect x="0" y="2" width="5" height="0.8" fill="rgba(255,51,75,0.16)"/></pattern>
-      </defs>
-      <g class="local-viewport-g" transform="translate(${txEff.toFixed(1)}, ${tyEff.toFixed(1)}) scale(${this.vp.k.toFixed(3)})">
-        <g class="local-edges-layer">${edgesMarkup.join('')}</g>
-        ${stubsMarkup.join('')}
-        ${nodesMarkup.join('')}
-        <g class="reticle-group">${renderReticleSvgMarkup(this.reticle, Math.hypot(this.reticle.tx - this.reticle.x, this.reticle.ty - this.reticle.y))}</g>
-      </g>
-    `;
+    // Fast in-place patch when switching active node inside the same unchanged cluster topology (zero full SVG teardown!)
+    if (!clusterChanged && topoSig === this.lastSvgTopoSig && existingVpG && existingEdgesLayer) {
+      existingVpG.setAttribute(
+        'transform',
+        `translate(${txEff.toFixed(1)}, ${tyEff.toFixed(1)}) scale(${this.vp.k.toFixed(3)})`,
+      );
+      existingEdgesLayer.innerHTML = edgesMarkup.join('');
+
+      const idsToPatch = new Set<string>([cur.id]);
+      if (this.lastActiveNodeId) idsToPatch.add(this.lastActiveNodeId);
+      const ns = 'http://www.w3.org/2000/svg';
+      for (const nid of idsToPatch) {
+        const nodeObj = visibleNodes.find((n) => n.id === nid);
+        if (!nodeObj) continue;
+        const escapedId =
+          typeof globalThis.CSS !== 'undefined' && typeof globalThis.CSS.escape === 'function'
+            ? globalThis.CSS.escape(nid)
+            : nid.replace(/["\\]/g, '\\$&');
+        const oldEl = existingVpG.querySelector<SVGGElement>(
+          `.node-group[data-node-id="${escapedId}"]`,
+        );
+        if (!oldEl) continue;
+        const tmp = svg.ownerDocument.createElementNS(ns, 'g');
+        tmp.innerHTML = renderPhysicalCVNodeSvg(
+          nodeObj,
+          this.store.getNodeMetrics(nodeObj.id),
+          cur.id,
+          withLockFlash,
+        );
+        const replacement = tmp.firstElementChild;
+        if (replacement) {
+          oldEl.replaceWith(replacement);
+        }
+      }
+      this.lastActiveNodeId = cur.id;
+      this.updateReticleDom(Math.hypot(this.reticle.tx - this.reticle.x, this.reticle.ty - this.reticle.y));
+    } else {
+      const nodesMarkup = visibleNodes.map((n) =>
+        renderPhysicalCVNodeSvg(n, this.store.getNodeMetrics(n.id), cur.id, withLockFlash),
+      );
+
+      this.reticleDom = null;
+      svg.innerHTML = `
+        <defs>
+          <pattern id="acidPhosphorFill" width="6" height="2" patternUnits="userSpaceOnUse"><rect width="6" height="2" fill="#c8ff00"/><rect width="6" height="0.75" y="1.25" fill="#9ecc00"/></pattern>
+          <pattern id="boneCeramicFill" width="6" height="2" patternUnits="userSpaceOnUse"><rect width="6" height="2" fill="#e8ece6"/><rect width="6" height="0.7" y="1.3" fill="#cfd6cd"/></pattern>
+          <pattern id="decaySurfaceFill" width="8" height="6" patternUnits="userSpaceOnUse"><rect width="8" height="6" fill="rgba(18, 7, 10, 0.86)"/><rect x="0" y="2" width="5" height="0.8" fill="rgba(255,51,75,0.16)"/></pattern>
+        </defs>
+        <g class="local-viewport-g" transform="translate(${txEff.toFixed(1)}, ${tyEff.toFixed(1)}) scale(${this.vp.k.toFixed(3)})">
+          <g class="local-edges-layer">${edgesMarkup.join('')}</g>
+          ${stubsMarkup.join('')}
+          ${nodesMarkup.join('')}
+          <g class="reticle-group"></g>
+        </g>
+      `;
+      this.lastSvgTopoSig = topoSig;
+      this.lastActiveNodeId = cur.id;
+      this.updateReticleDom(Math.hypot(this.reticle.tx - this.reticle.x, this.reticle.ty - this.reticle.y));
+    }
 
     const needsNodeAnim = visibleNodes.some((n) => {
       const a = this.animNodes.get(n.id);

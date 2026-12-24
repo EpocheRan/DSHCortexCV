@@ -59,6 +59,9 @@ export class OpticalFieldEngine {
   private rafId: number | null = null;
   private lastInteractionTs = performance.now();
   private lastFrameTs = 0;
+  private switchCooldownUntil = 0;
+  private staticLayerCanvas: HTMLCanvasElement | null = null;
+  private staticLayerKey = '';
   private readonly grainPatternCache = new WeakMap<
     CanvasRenderingContext2D,
     CanvasPattern | null
@@ -77,6 +80,10 @@ export class OpticalFieldEngine {
 
   markInteractiveWake(): void {
     this.lastInteractionTs = performance.now();
+  }
+
+  markSessionSwitchCooldown(durationMs = 160): void {
+    this.switchCooldownUntil = performance.now() + durationMs;
   }
 
   setMonitorEnabled(enabled: boolean): void {
@@ -176,7 +183,7 @@ export class OpticalFieldEngine {
     }
     if (!cssW || !cssH) return null;
     const win = canvas.ownerDocument.defaultView;
-    const dpr = Math.min(2, win?.devicePixelRatio || 1);
+    const dpr = Math.min(1.5, win?.devicePixelRatio || 1);
     const targetW = Math.round(cssW * dpr);
     const targetH = Math.round(cssH * dpr);
     if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -207,19 +214,7 @@ export class OpticalFieldEngine {
     const ctx = cvs.getContext('2d');
     if (!ctx) return;
 
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     const tSec = nowMs * 0.001;
-
-    // 1. Pre-baked 128x128 micro-noise background (cached CanvasPattern)
-    const pattern = this.getCachedGrainPattern(ctx, cvs.ownerDocument);
-    if (pattern) {
-      ctx.fillStyle = pattern;
-      ctx.fillRect(0, 0, cssW, cssH);
-    } else {
-      ctx.fillStyle = '#060a0e';
-      ctx.fillRect(0, 0, cssW, cssH);
-    }
-
     const { txEff, tyEff } = this.localVisor.getCameraOffsets(cssW, cssH);
     const effK = this.localVisor.vp.k;
     const toSX = (wx: number) => txEff + wx * effK;
@@ -231,123 +226,6 @@ export class OpticalFieldEngine {
     const cur = this.store.getActiveNodeOrNull();
     if (!cur) return;
 
-    // 2. Z-1 parallax (0.36) neighbor cluster silhouettes (up to 3)
-    const partnerIds = [...getClusterBridgePartners(cur.cluster, graph.nodes, graph.edges)];
-    const allClusters = this.store.getClusters();
-    for (const cl of allClusters) {
-      if (partnerIds.length >= 3) break;
-      if (cl.id !== cur.cluster && !partnerIds.includes(cl.id)) partnerIds.push(cl.id);
-    }
-    const z1Clusters = partnerIds.slice(0, 3);
-    ctx.save();
-    ctx.strokeStyle = 'rgba(130, 160, 178, 0.075)';
-    ctx.fillStyle = 'rgba(130, 160, 178, 0.045)';
-    ctx.lineWidth = 0.8;
-    z1Clusters.forEach((cid, idx) => {
-      const cNodes = this.store.getClusterNodes(cid);
-      const offsetX = (idx - 1) * 190 + this.localVisor.vp.tx * 0.36;
-      const offsetY = (idx % 2 === 0 ? -40 : 65) + this.localVisor.vp.ty * 0.36;
-      for (const n of cNodes) {
-        const sx = cssW * 0.5 + (n.lx - 204) * 0.65 * effK + offsetX;
-        const sy = cssH * 0.5 + (n.ly - 220) * 0.65 * effK + offsetY;
-        ctx.strokeRect(sx - 34, sy - 12, 68, 24);
-        ctx.fillRect(sx - 34, sy - 12, 68, 24);
-      }
-    });
-    ctx.restore();
-
-    // 3. Fractal LOD grid + cursor-proximity illuminated crosshairs
-    const lod = computeFractalLOD(effK);
-    const wxMin = toWX(0);
-    const wxMax = toWX(cssW);
-    const wyMin = toWY(0);
-    const wyMax = toWY(cssH);
-    const probeSX = this.localVisor.pointer.insideLocal
-      ? toSX(this.localVisor.pointer.wx)
-      : toSX(this.localVisor.reticle.x);
-    const probeSY = this.localVisor.pointer.insideLocal
-      ? toSY(this.localVisor.pointer.wy)
-      : toSY(this.localVisor.reticle.y);
-
-    if (lod.frac > 0.06) {
-      ctx.strokeStyle = `rgba(120, 150, 168, ${(lod.frac * 0.072).toFixed(3)})`;
-      ctx.lineWidth = 0.65;
-      const sX = Math.floor(wxMin / lod.subStep) * lod.subStep;
-      const sY = Math.floor(wyMin / lod.subStep) * lod.subStep;
-      ctx.beginPath();
-      for (let wx = sX; wx <= wxMax; wx += lod.subStep) {
-        if (Math.abs(wx % lod.majorStep) < 0.001) continue;
-        const sx = Math.round(toSX(wx)) + 0.5;
-        ctx.moveTo(sx, 15);
-        ctx.lineTo(sx, cssH);
-      }
-      for (let wy = sY; wy <= wyMax; wy += lod.subStep) {
-        if (Math.abs(wy % lod.majorStep) < 0.001) continue;
-        const sy = Math.round(toSY(wy)) + 0.5;
-        ctx.moveTo(16, sy);
-        ctx.lineTo(cssW, sy);
-      }
-      ctx.stroke();
-    }
-
-    const mX = Math.floor(wxMin / lod.majorStep) * lod.majorStep;
-    const mY = Math.floor(wyMin / lod.majorStep) * lod.majorStep;
-    ctx.strokeStyle = 'rgba(130, 156, 174, 0.055)';
-    ctx.lineWidth = 0.75;
-    ctx.beginPath();
-    for (let wx = mX; wx <= wxMax; wx += lod.majorStep) {
-      const sx = Math.round(toSX(wx)) + 0.5;
-      ctx.moveTo(sx, 15);
-      ctx.lineTo(sx, cssH);
-    }
-    for (let wy = mY; wy <= wyMax; wy += lod.majorStep) {
-      const sy = Math.round(toSY(wy)) + 0.5;
-      ctx.moveTo(16, sy);
-      ctx.lineTo(cssW, sy);
-    }
-    ctx.stroke();
-
-    // Batched crosshairs: 2 stroke calls instead of dozens of per-intersection CSS color parses
-    const boostR2 = 145 * 145;
-    const litCrossX: number[] = [];
-    const litCrossY: number[] = [];
-    ctx.strokeStyle = 'rgba(170,192,206,0.20)';
-    ctx.lineWidth = 0.85;
-    ctx.beginPath();
-    for (let wx = mX; wx <= wxMax; wx += lod.majorStep) {
-      const sx = Math.round(toSX(wx));
-      const ddx = sx - probeSX;
-      for (let wy = mY; wy <= wyMax; wy += lod.majorStep) {
-        const sy = Math.round(toSY(wy));
-        const ddy = sy - probeSY;
-        if (ddx * ddx + ddy * ddy < boostR2 * 0.56) {
-          litCrossX.push(sx);
-          litCrossY.push(sy);
-        } else {
-          ctx.moveTo(sx - 3.5, sy + 0.5);
-          ctx.lineTo(sx + 4.5, sy + 0.5);
-          ctx.moveTo(sx + 0.5, sy - 3.5);
-          ctx.lineTo(sx + 0.5, sy + 4.5);
-        }
-      }
-    }
-    ctx.stroke();
-
-    if (litCrossX.length > 0) {
-      ctx.strokeStyle = 'rgba(200,255,0,0.34)';
-      ctx.beginPath();
-      for (let i = 0; i < litCrossX.length; i++) {
-        const sx = litCrossX[i]!;
-        const sy = litCrossY[i]!;
-        ctx.moveTo(sx - 3.5, sy + 0.5);
-        ctx.lineTo(sx + 4.5, sy + 0.5);
-        ctx.moveTo(sx + 0.5, sy - 3.5);
-        ctx.lineTo(sx + 0.5, sy + 4.5);
-      }
-      ctx.stroke();
-    }
-
-    // 4. Strata depth dashed lines (L0/L1/L2/L3) — cache node metrics once per frame
     const clusterNodes = this.store.getClusterNodes(cur.cluster);
     const metricsMap = new Map<string, ReturnType<CortexStore['getNodeMetrics']>>();
     const visibleNodes: typeof clusterNodes = [];
@@ -357,117 +235,269 @@ export class OpticalFieldEngine {
       if (!m.hiddenByFold) visibleNodes.push(n);
     }
     const visIds = new Set(visibleNodes.map((n) => n.id));
-    const strataMap = new Map<number, number>();
-    for (const n of visibleNodes) {
-      const d = metricsMap.get(n.id)!.depth;
-      if (!strataMap.has(d)) strataMap.set(d, n.ly);
+    const allClusters = this.store.getClusters();
+    const lod = computeFractalLOD(effK);
+    const wxMin = toWX(0);
+    const wxMax = toWX(cssW);
+    const wyMin = toWY(0);
+    const wyMax = toWY(cssH);
+    const mX = Math.floor(wxMin / lod.majorStep) * lod.majorStep;
+    const mY = Math.floor(wyMin / lod.majorStep) * lod.majorStep;
+
+    // 1-4. Pre-baked offscreen static layer (grain + Z-1 silhouettes + LOD grid + dim crosshairs + strata lines/labels)
+    const staticKey = `${cvs.width}x${cvs.height}:${dpr}:${txEff.toFixed(1)}:${tyEff.toFixed(1)}:${effK.toFixed(3)}:${cur.cluster}:${visibleNodes.length}:${allClusters.length}`;
+    if (!this.staticLayerCanvas || this.staticLayerCanvas.ownerDocument !== cvs.ownerDocument) {
+      this.staticLayerCanvas = cvs.ownerDocument.createElement('canvas');
+      this.staticLayerKey = '';
     }
-    const strataNames = ['L0 // 起源层', 'L1 // 一级分化', 'L2 // 二级深潜', 'L3 // 三级推演'];
-    ctx.save();
-    ctx.setLineDash([3, 6]);
-    for (const [d, wy] of strataMap.entries()) {
-      const sy = Math.round(toSY(wy)) + 0.5;
-      if (sy < 18 || sy > cssH - 12) continue;
-      ctx.strokeStyle = 'rgba(150, 170, 184, 0.11)';
-      ctx.lineWidth = 0.75;
-      ctx.beginPath();
-      ctx.moveTo(18, sy);
-      ctx.lineTo(cssW - 8, sy);
-      ctx.stroke();
-      if (cssW >= 280) {
-        ctx.fillStyle = 'rgba(150, 170, 184, 0.36)';
-        ctx.font = '800 7px "JetBrains Mono", monospace';
-        ctx.fillText(strataNames[d] ?? `L${d}`, 21, sy - 4);
-      }
-    }
-    ctx.restore();
+    if (this.staticLayerKey !== staticKey) {
+      this.staticLayerCanvas.width = cvs.width;
+      this.staticLayerCanvas.height = cvs.height;
+      const sctx = this.staticLayerCanvas.getContext('2d');
+      if (sctx) {
+        sctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        const pattern = this.getCachedGrainPattern(sctx, cvs.ownerDocument);
+        if (pattern) {
+          sctx.fillStyle = pattern;
+          sctx.fillRect(0, 0, cssW, cssH);
+        } else {
+          sctx.fillStyle = '#060a0e';
+          sctx.fillRect(0, 0, cssW, cssH);
+        }
 
-    // 5. Token-radius dot-matrix breathing field (batched into <=8 fill calls, zero string allocs)
-    const pitch = 8;
-    const minDistS = 18 * Math.min(1.2, effK);
-    const minDistS2 = minDistS * minDistS;
-    const waveFactor = (Math.PI * 2) / ((effK > 1.45 ? 14 : 22) * effK);
-    const ephemTick = Math.floor(tSec * 7);
-    for (let b = 0; b < this.dotBuckets.length; b++) {
-      this.dotBuckets[b]!.length = 0;
-    }
+        // Z-1 parallax (0.36) neighbor cluster silhouettes (up to 3)
+        const partnerIds = [...getClusterBridgePartners(cur.cluster, graph.nodes, graph.edges)];
+        for (const cl of allClusters) {
+          if (partnerIds.length >= 3) break;
+          if (cl.id !== cur.cluster && !partnerIds.includes(cl.id)) partnerIds.push(cl.id);
+        }
+        const z1Clusters = partnerIds.slice(0, 3);
+        if (z1Clusters.length > 0) {
+          sctx.save();
+          sctx.strokeStyle = 'rgba(130, 160, 178, 0.075)';
+          sctx.fillStyle = 'rgba(130, 160, 178, 0.045)';
+          sctx.lineWidth = 0.8;
+          z1Clusters.forEach((cid, idx) => {
+            const cNodes = this.store.getClusterNodes(cid);
+            const offsetX = (idx - 1) * 190 + this.localVisor.vp.tx * 0.36;
+            const offsetY = (idx % 2 === 0 ? -40 : 65) + this.localVisor.vp.ty * 0.36;
+            for (const n of cNodes) {
+              const sx = cssW * 0.5 + (n.lx - 204) * 0.65 * effK + offsetX;
+              const sy = cssH * 0.5 + (n.ly - 220) * 0.65 * effK + offsetY;
+              sctx.strokeRect(sx - 34, sy - 12, 68, 24);
+              sctx.fillRect(sx - 34, sy - 12, 68, 24);
+            }
+          });
+          sctx.restore();
+        }
 
-    for (let nIdx = 0; nIdx < visibleNodes.length; nIdx++) {
-      const n = visibleNodes[nIdx]!;
-      const metrics = metricsMap.get(n.id)!;
-      const sx = toSX(n.lx);
-      const sy = toSY(n.ly);
-      const isAct = n.id === cur.id;
-      const worldRadius = metrics.ephemeral
-        ? 54
-        : Math.min(165, 74 + metrics.tokenEstimate * 0.23);
-      const screenRadius = worldRadius * effK;
-      if (
-        sx + screenRadius < 0 ||
-        sx - screenRadius > cssW ||
-        sy + screenRadius < 0 ||
-        sy - screenRadius > cssH
-      ) {
-        continue;
-      }
-
-      const maxR2 = screenRadius * screenRadius;
-      const invScreenR = 1 / screenRadius;
-      const minGX = Math.max(18, Math.floor((sx - screenRadius) / pitch) * pitch);
-      const maxGX = Math.min(cssW - 4, Math.ceil((sx + screenRadius) / pitch) * pitch);
-      const minGY = Math.max(18, Math.floor((sy - screenRadius) / pitch) * pitch);
-      const maxGY = Math.min(cssH - 4, Math.ceil((sy + screenRadius) / pitch) * pitch);
-      const phase = isAct
-        ? -tSec * 2.1
-        : metrics.ephemeral
-          ? tSec * 4.5 + nIdx
-          : Math.sin(tSec * 1.15 + nIdx * 1.7) * 1.25;
-      const th = metrics.ephemeral ? 0.86 : 0.7;
-      const invOneMinusTh = 1 / (1 - th);
-
-      for (let gy = minGY; gy <= maxGY; gy += pitch) {
-        const ddy = gy - sy;
-        const ddy2 = ddy * ddy;
-        for (let gx = minGX; gx <= maxGX; gx += pitch) {
-          const ddx = gx - sx;
-          const d2 = ddx * ddx + ddy2;
-          if (d2 > maxR2 || d2 < minDistS2) continue;
-          const distS = Math.sqrt(d2);
-          const wave = Math.cos(distS * waveFactor + phase);
-          if (wave <= th) continue;
-          if (
-            metrics.ephemeral &&
-            Math.sin(gx * 12.9898 + gy * 78.233 + ephemTick) < 0.25
-          ) {
-            continue;
+        // Fractal LOD sub-grid + major grid
+        if (lod.frac > 0.06) {
+          sctx.strokeStyle = `rgba(120, 150, 168, ${(lod.frac * 0.072).toFixed(3)})`;
+          sctx.lineWidth = 0.65;
+          const sX = Math.floor(wxMin / lod.subStep) * lod.subStep;
+          const sY = Math.floor(wyMin / lod.subStep) * lod.subStep;
+          sctx.beginPath();
+          for (let wx = sX; wx <= wxMax; wx += lod.subStep) {
+            if (Math.abs(wx % lod.majorStep) < 0.001) continue;
+            const sx = Math.round(toSX(wx)) + 0.5;
+            sctx.moveTo(sx, 15);
+            sctx.lineTo(sx, cssH);
           }
-          const intensity = (wave - th) * invOneMinusTh * (1 - distS * invScreenR);
-          const hi = intensity > 0.45;
-          let bucketIdx: number;
-          if (isAct) {
-            bucketIdx = intensity > 0.55 ? 0 : hi ? 2 : 3;
-          } else if (metrics.ephemeral) {
-            bucketIdx = hi ? 6 : 7;
-          } else if (n.isRoot) {
-            bucketIdx = hi ? 2 : 3;
-          } else {
-            bucketIdx = hi ? 4 : 5;
+          for (let wy = sY; wy <= wyMax; wy += lod.subStep) {
+            if (Math.abs(wy % lod.majorStep) < 0.001) continue;
+            const sy = Math.round(toSY(wy)) + 0.5;
+            sctx.moveTo(16, sy);
+            sctx.lineTo(cssW, sy);
           }
-          const bucket = this.dotBuckets[bucketIdx]!;
-          bucket.push(gx, gy, isAct && intensity > 0.6 ? 2 : 1.4);
+          sctx.stroke();
+        }
+
+        sctx.strokeStyle = 'rgba(130, 156, 174, 0.055)';
+        sctx.lineWidth = 0.75;
+        sctx.beginPath();
+        for (let wx = mX; wx <= wxMax; wx += lod.majorStep) {
+          const sx = Math.round(toSX(wx)) + 0.5;
+          sctx.moveTo(sx, 15);
+          sctx.lineTo(sx, cssH);
+        }
+        for (let wy = mY; wy <= wyMax; wy += lod.majorStep) {
+          const sy = Math.round(toSY(wy)) + 0.5;
+          sctx.moveTo(16, sy);
+          sctx.lineTo(cssW, sy);
+        }
+        sctx.stroke();
+
+        // Base dim crosshairs baked into static layer
+        sctx.strokeStyle = 'rgba(170,192,206,0.20)';
+        sctx.lineWidth = 0.85;
+        sctx.beginPath();
+        for (let wx = mX; wx <= wxMax; wx += lod.majorStep) {
+          const sx = Math.round(toSX(wx));
+          for (let wy = mY; wy <= wyMax; wy += lod.majorStep) {
+            const sy = Math.round(toSY(wy));
+            sctx.moveTo(sx - 3.5, sy + 0.5);
+            sctx.lineTo(sx + 4.5, sy + 0.5);
+            sctx.moveTo(sx + 0.5, sy - 3.5);
+            sctx.lineTo(sx + 0.5, sy + 4.5);
+          }
+        }
+        sctx.stroke();
+
+        // Strata depth dashed lines & labels
+        const strataMap = new Map<number, number>();
+        for (const n of visibleNodes) {
+          const d = metricsMap.get(n.id)!.depth;
+          if (!strataMap.has(d)) strataMap.set(d, n.ly);
+        }
+        const strataNames = ['L0 // 起源层', 'L1 // 一级分化', 'L2 // 二级深潜', 'L3 // 三级推演'];
+        sctx.save();
+        sctx.setLineDash([3, 6]);
+        for (const [d, wy] of strataMap.entries()) {
+          const sy = Math.round(toSY(wy)) + 0.5;
+          if (sy < 18 || sy > cssH - 12) continue;
+          sctx.strokeStyle = 'rgba(150, 170, 184, 0.11)';
+          sctx.lineWidth = 0.75;
+          sctx.beginPath();
+          sctx.moveTo(18, sy);
+          sctx.lineTo(cssW - 8, sy);
+          sctx.stroke();
+          if (cssW >= 280) {
+            sctx.fillStyle = 'rgba(150, 170, 184, 0.36)';
+            sctx.font = '800 7px "JetBrains Mono", monospace';
+            sctx.fillText(strataNames[d] ?? `L${d}`, 21, sy - 4);
+          }
+        }
+        sctx.restore();
+      }
+      this.staticLayerKey = staticKey;
+    }
+
+    // Blit pre-baked static layer in 1 GPU drawImage call
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(this.staticLayerCanvas, 0, 0);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    // Dynamic illuminated crosshairs ONLY within local probe radius (~4-6 intersections)
+    const probeSX = this.localVisor.pointer.insideLocal
+      ? toSX(this.localVisor.pointer.wx)
+      : toSX(this.localVisor.reticle.x);
+    const probeSY = this.localVisor.pointer.insideLocal
+      ? toSY(this.localVisor.pointer.wy)
+      : toSY(this.localVisor.reticle.y);
+    const litR = 110;
+    const litR2 = litR * litR;
+    const litWxMin = Math.floor(toWX(probeSX - litR) / lod.majorStep) * lod.majorStep;
+    const litWxMax = toWX(probeSX + litR);
+    const litWyMin = Math.floor(toWY(probeSY - litR) / lod.majorStep) * lod.majorStep;
+    const litWyMax = toWY(probeSY + litR);
+    ctx.strokeStyle = 'rgba(200,255,0,0.34)';
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    for (let wx = litWxMin; wx <= litWxMax; wx += lod.majorStep) {
+      const sx = Math.round(toSX(wx));
+      const ddx = sx - probeSX;
+      for (let wy = litWyMin; wy <= litWyMax; wy += lod.majorStep) {
+        const sy = Math.round(toSY(wy));
+        const ddy = sy - probeSY;
+        if (ddx * ddx + ddy * ddy <= litR2) {
+          ctx.moveTo(sx - 3.5, sy + 0.5);
+          ctx.lineTo(sx + 4.5, sy + 0.5);
+          ctx.moveTo(sx + 0.5, sy - 3.5);
+          ctx.lineTo(sx + 0.5, sy + 4.5);
         }
       }
     }
+    ctx.stroke();
 
-    for (let b = 0; b < this.dotBuckets.length; b++) {
-      const pts = this.dotBuckets[b]!;
-      if (pts.length === 0) continue;
-      ctx.fillStyle = DOT_BUCKET_COLORS[b]!;
-      ctx.beginPath();
-      for (let i = 0; i < pts.length; i += 3) {
-        ctx.rect(pts[i]!, pts[i + 1]!, pts[i + 2]!, 1.3);
+    // 5. Token-radius dot-matrix breathing field (skipped briefly during 160ms session-switch burst so DSH chat gets 99% CPU/GPU)
+    if (nowMs >= this.switchCooldownUntil) {
+      const pitch = 8;
+      const minDistS = 18 * Math.min(1.2, effK);
+      const minDistS2 = minDistS * minDistS;
+      const waveFactor = (Math.PI * 2) / ((effK > 1.45 ? 14 : 22) * effK);
+      const ephemTick = Math.floor(tSec * 7);
+      for (let b = 0; b < this.dotBuckets.length; b++) {
+        this.dotBuckets[b]!.length = 0;
       }
-      ctx.fill();
+
+      for (let nIdx = 0; nIdx < visibleNodes.length; nIdx++) {
+        const n = visibleNodes[nIdx]!;
+        const metrics = metricsMap.get(n.id)!;
+        const sx = toSX(n.lx);
+        const sy = toSY(n.ly);
+        const isAct = n.id === cur.id;
+        const worldRadius = metrics.ephemeral
+          ? 54
+          : Math.min(165, 74 + metrics.tokenEstimate * 0.23);
+        const screenRadius = worldRadius * effK;
+        if (
+          sx + screenRadius < 0 ||
+          sx - screenRadius > cssW ||
+          sy + screenRadius < 0 ||
+          sy - screenRadius > cssH
+        ) {
+          continue;
+        }
+
+        const maxR2 = screenRadius * screenRadius;
+        const invScreenR = 1 / screenRadius;
+        const minGX = Math.max(18, Math.floor((sx - screenRadius) / pitch) * pitch);
+        const maxGX = Math.min(cssW - 4, Math.ceil((sx + screenRadius) / pitch) * pitch);
+        const minGY = Math.max(18, Math.floor((sy - screenRadius) / pitch) * pitch);
+        const maxGY = Math.min(cssH - 4, Math.ceil((sy + screenRadius) / pitch) * pitch);
+        const phase = isAct
+          ? -tSec * 2.1
+          : metrics.ephemeral
+            ? tSec * 4.5 + nIdx
+            : Math.sin(tSec * 1.15 + nIdx * 1.7) * 1.25;
+        const th = metrics.ephemeral ? 0.86 : 0.7;
+        const invOneMinusTh = 1 / (1 - th);
+
+        for (let gy = minGY; gy <= maxGY; gy += pitch) {
+          const ddy = gy - sy;
+          const ddy2 = ddy * ddy;
+          for (let gx = minGX; gx <= maxGX; gx += pitch) {
+            const ddx = gx - sx;
+            const d2 = ddx * ddx + ddy2;
+            if (d2 > maxR2 || d2 < minDistS2) continue;
+            const distS = Math.sqrt(d2);
+            const wave = Math.cos(distS * waveFactor + phase);
+            if (wave <= th) continue;
+            if (
+              metrics.ephemeral &&
+              Math.sin(gx * 12.9898 + gy * 78.233 + ephemTick) < 0.25
+            ) {
+              continue;
+            }
+            const intensity = (wave - th) * invOneMinusTh * (1 - distS * invScreenR);
+            const hi = intensity > 0.45;
+            let bucketIdx: number;
+            if (isAct) {
+              bucketIdx = intensity > 0.55 ? 0 : hi ? 2 : 3;
+            } else if (metrics.ephemeral) {
+              bucketIdx = hi ? 6 : 7;
+            } else if (n.isRoot) {
+              bucketIdx = hi ? 2 : 3;
+            } else {
+              bucketIdx = hi ? 4 : 5;
+            }
+            const bucket = this.dotBuckets[bucketIdx]!;
+            bucket.push(gx, gy, isAct && intensity > 0.6 ? 2 : 1.4);
+          }
+        }
+      }
+
+      for (let b = 0; b < this.dotBuckets.length; b++) {
+        const pts = this.dotBuckets[b]!;
+        if (pts.length === 0) continue;
+        ctx.fillStyle = DOT_BUCKET_COLORS[b]!;
+        ctx.beginPath();
+        for (let i = 0; i < pts.length; i += 3) {
+          ctx.rect(pts[i]!, pts[i + 1]!, pts[i + 2]!, 1.3);
+        }
+        ctx.fill();
+      }
     }
 
     // 6. Wire signal photons

@@ -126,7 +126,31 @@ export class CortexStore {
     };
   }
 
+  private nodeMapCache: Map<string, GraphNode> | null = null;
+  private sessionMapCache: Map<string, GraphNode> | null = null;
+  private readonly metricsCache = new Map<
+    string,
+    {
+      depth: number;
+      ephemeral: boolean;
+      hiddenByFold: boolean;
+      childrenCount: number;
+      crossCount: number;
+      tokenEstimate: number;
+      messageCount: number;
+    }
+  >();
+
+  private invalidateDerivedCaches(): void {
+    this.nodeMapCache = null;
+    this.sessionMapCache = null;
+    this.metricsCache.clear();
+  }
+
   private emit(event: CortexStoreChangeEvent): void {
+    if (event.kind !== 'teleport') {
+      this.invalidateDerivedCaches();
+    }
     for (const listener of this.listeners) {
       listener(event);
     }
@@ -184,19 +208,30 @@ export class CortexStore {
       Object.entries(transcripts).map(([sid, tr]) => [sid, cloneJson(tr)]),
     );
     this.prevVisitedNodeId = null;
+    this.invalidateDerivedCaches();
     this.emit({ kind: 'hydrate', activeNodeId: this.graph.activeNodeId });
   }
 
   getNodeMap(): Map<string, GraphNode> {
-    return new Map(this.graph.nodes.map((n) => [n.id, n]));
+    if (!this.nodeMapCache || this.nodeMapCache.size !== this.graph.nodes.length) {
+      this.nodeMapCache = new Map(this.graph.nodes.map((n) => [n.id, n]));
+    }
+    return this.nodeMapCache;
   }
 
   getNode(id: string): GraphNode | undefined {
-    return this.graph.nodes.find((n) => n.id === id);
+    return this.getNodeMap().get(id);
   }
 
   getNodeBySessionId(sessionId: string): GraphNode | undefined {
-    return this.graph.nodes.find((n) => n.sessionId === sessionId);
+    if (!this.sessionMapCache || this.sessionMapCache.size !== this.graph.nodes.length) {
+      const m = new Map<string, GraphNode>();
+      for (const n of this.graph.nodes) {
+        m.set(n.sessionId, n);
+      }
+      this.sessionMapCache = m;
+    }
+    return this.sessionMapCache.get(sessionId);
   }
 
   renameNode(oldId: string, desiredName: string, fullTitle?: string): GraphNode | undefined {
@@ -365,6 +400,7 @@ export class CortexStore {
     const rootNode = this.getNode(cl.rootId)!;
     const oldSessionId = rootNode.sessionId;
     rootNode.sessionId = sessionId;
+    this.invalidateDerivedCaches();
     if (rawTitle && rawTitle.trim()) {
       rootNode.title = rawTitle.trim();
     }
@@ -408,6 +444,7 @@ export class CortexStore {
     this.graph.edges = this.graph.edges.filter(
       (e) => !removedIds.has(e.from) && !removedIds.has(e.to),
     );
+    this.invalidateDerivedCaches();
 
     if (this.prevVisitedNodeId && removedIds.has(this.prevVisitedNodeId)) {
       this.prevVisitedNodeId = null;
@@ -516,6 +553,8 @@ export class CortexStore {
     tokenEstimate: number;
     messageCount: number;
   } {
+    const cached = this.metricsCache.get(nodeId);
+    if (cached) return cached;
     const nodeMap = this.getNodeMap();
     const node = nodeMap.get(nodeId);
     if (!node) {
@@ -530,7 +569,7 @@ export class CortexStore {
       };
     }
     const transcript = this.transcripts.get(node.sessionId);
-    return {
+    const computed = {
       depth: computeNodeDepth(node, nodeMap),
       ephemeral: isEphemeralNode(node, this.graph.nodes),
       hiddenByFold: isHiddenByFold(node, nodeMap),
@@ -539,6 +578,8 @@ export class CortexStore {
       tokenEstimate: estimateTranscriptTokens(transcript),
       messageCount: transcript?.messages.length ?? 0,
     };
+    this.metricsCache.set(nodeId, computed);
+    return computed;
   }
 
   teleportTo(targetId: string): { changed: boolean; prevNodeId: string; switchedCluster: boolean } {
@@ -548,13 +589,18 @@ export class CortexStore {
       return { changed: false, prevNodeId: prev.id, switchedCluster: false };
     }
     // Unfold any collapsed ancestors so target becomes visible
+    let unfoldedAny = false;
     let cursor: GraphNode | undefined = target;
     while (cursor && cursor.parent !== null) {
       const parentNode = this.getNode(cursor.parent);
       if (parentNode && parentNode.folded) {
         parentNode.folded = false;
+        unfoldedAny = true;
       }
       cursor = parentNode;
+    }
+    if (unfoldedAny) {
+      this.invalidateDerivedCaches();
     }
 
     const switchedCluster = prev.cluster !== target.cluster;
@@ -663,6 +709,7 @@ export class CortexStore {
 
     this.graph.nodes.push(newNode);
     this.graph.edges.push(newEdge);
+    this.invalidateDerivedCaches();
     this.relayoutCluster(prev.cluster);
 
     const initialText =

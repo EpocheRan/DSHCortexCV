@@ -217,7 +217,7 @@ export class DomConceptHighlightManager {
       this.rebuildTimerId = setTimeout(() => {
         this.rebuildTimerId = null;
         this.scheduleRebuild(false);
-      }, 65);
+      }, 150);
       return;
     }
     if (this.rebuildRafId !== null) return;
@@ -533,6 +533,13 @@ export function findAssistantMessageContainer(anchorEl: HTMLElement): HTMLElemen
   return list[0] ?? null;
 }
 
+function hasMoreThanOneAnchor(root: HTMLElement, selfAnchor: HTMLElement): boolean {
+  const first = root.querySelector('[data-cortex-action-anchor="1"]');
+  if (first && first !== selfAnchor) return true;
+  if (root.children.length > 24) return true;
+  return root.querySelectorAll('[data-cortex-action-anchor="1"]').length > 1;
+}
+
 export function findAssistantMessageContainers(anchorEl: HTMLElement): HTMLElement[] {
   let cur: HTMLElement | null = anchorEl.parentElement;
   let lastValidRow: HTMLElement | null = null;
@@ -541,8 +548,7 @@ export function findAssistantMessageContainers(anchorEl: HTMLElement): HTMLEleme
     if (cur.tagName === 'BODY' || cur.tagName === 'HTML') break;
     if (cur.querySelector('textarea') !== null) break;
 
-    const anchorCount = cur.querySelectorAll('[data-cortex-action-anchor="1"]').length;
-    if (anchorCount > 1) {
+    if (hasMoreThanOneAnchor(cur, anchorEl)) {
       if (lastValidRow) {
         const blocks: HTMLElement[] = [];
         if (hasProseContent(lastValidRow)) blocks.push(lastValidRow);

@@ -450,6 +450,8 @@ export function apply(ctx: DshClientContextLike): void {
   let notifyScheduled = false;
   let hasHydratedOnce = false;
   let lastSyncedWsVersion = '';
+  const checkedNonCortexSessions = new Set<string>();
+  const hostExtractCountBySession = new Map<string, number>();
   const inflightStateFetches = new Map<string, Promise<HostStateResponse | null>>();
 
   const notifyUi = () => {
@@ -694,6 +696,7 @@ export function apply(ctx: DshClientContextLike): void {
     fallbackTitle?: string,
   ): Promise<void> => {
     const clean = extractKnowledgeNodeName(rawTerm) || rawTerm.trim().slice(0, 14) || '未命名主题';
+    checkedNonCortexSessions.delete(sessionId);
     pendingRootPickSessionId = null;
     removeRootPickBanner();
     syncHighlightManagerState();
@@ -1302,7 +1305,7 @@ export function apply(ctx: DshClientContextLike): void {
       const w = measureTarget.clientWidth;
       if (w > 0) setCompact(w < 740);
       return undefined;
-    }, [checkedSid, sid]);
+    }, [sid]);
 
     React.useEffect(() => {
       if (btnRef.current) {
@@ -1314,14 +1317,23 @@ export function apply(ctx: DshClientContextLike): void {
       closeConfirmPopover();
 
       const wsChanged = wsVersion !== lastSyncedWsVersion;
+      if (wsChanged) {
+        checkedNonCortexSessions.clear();
+      }
       const knownNode = store.getNodeBySessionId(sid);
 
-      // Fast zero-HTTP path: graph already hydrated & switching between known CORTEX nodes
-      if (hasHydratedOnce && knownNode && !wsChanged) {
-        if (store.getActiveNodeOrNull()?.id !== knownNode.id) {
-          store.teleportTo(knownNode.id);
+      // Fast zero-HTTP path: graph already hydrated & switching between known CORTEX nodes or already-checked sessions
+      if (hasHydratedOnce && !wsChanged) {
+        if (knownNode) {
+          if (store.getActiveNodeOrNull()?.id !== knownNode.id) {
+            store.teleportTo(knownNode.id);
+          }
+          return;
         }
-        return;
+        if (checkedNonCortexSessions.has(sid)) {
+          setCheckedSid(sid);
+          return;
+        }
       }
 
       let cancelled = false;
@@ -1332,6 +1344,9 @@ export function apply(ctx: DshClientContextLike): void {
           lastSyncedWsVersion = wsVersion;
           if (res.isChildSession) {
             knownChildSessionIds.add(sid);
+          }
+          if (!res.snapshot.graph.nodes.some((n) => n.sessionId === sid)) {
+            checkedNonCortexSessions.add(sid);
           }
           const curGraph = store.getGraph();
           const nextGraph = res.snapshot.graph;
@@ -1636,45 +1651,47 @@ export function apply(ctx: DshClientContextLike): void {
             }
           }
           if (initialList.length > 0) {
-            domHighlightManager.registerMessage(
-              msgId,
-              msgEls,
-              initialList.slice(0, 6),
-              props.sessionId,
-            );
+            const trimmed = initialList.slice(0, 6);
+            saveExtractedCache(msgId, trimmed);
+            domHighlightManager.registerMessage(msgId, msgEls, trimmed, props.sessionId);
           }
         });
 
-        // Step 2: Serialized background host LLM extraction via cortex.concept-extract
-        enqueueHostExtract(async () => {
-          if (cancelled || extractedCache.has(msgId)) return;
-          if (props.sessionId && activeSessionId && props.sessionId !== activeSessionId) return;
-          const concepts = await extractConceptsViaHostOrLocal({
-            ...(props.sessionId ? { sessionId: props.sessionId } : {}),
-            nodeId: active?.id ?? 'unassigned',
-            currentNodeTitle: currentTitle,
-            existingNodeIds,
-            messageId: msgId,
-            assistantReply: replyText,
-            boldCandidates,
+        // Step 2: Serialized background host LLM extraction (capped at 2 per session so old history never storms host)
+        const sessionKey = props.sessionId ?? '__active__';
+        const used = hostExtractCountBySession.get(sessionKey) ?? 0;
+        if (used < 2) {
+          hostExtractCountBySession.set(sessionKey, used + 1);
+          enqueueHostExtract(async () => {
+            if (cancelled) return;
+            if (props.sessionId && activeSessionId && props.sessionId !== activeSessionId) return;
+            const concepts = await extractConceptsViaHostOrLocal({
+              ...(props.sessionId ? { sessionId: props.sessionId } : {}),
+              nodeId: active?.id ?? 'unassigned',
+              currentNodeTitle: currentTitle,
+              existingNodeIds,
+              messageId: msgId,
+              assistantReply: replyText,
+              boldCandidates,
+            });
+            if (cancelled) return;
+            saveExtractedCache(msgId, concepts);
+            domHighlightManager.registerMessage(msgId, msgEls, concepts, props.sessionId);
           });
-          if (cancelled) return;
-          saveExtractedCache(msgId, concepts);
-          domHighlightManager.registerMessage(msgId, msgEls, concepts, props.sessionId);
-        });
+        }
       };
 
-      // Defer initial DOM scan until after session switch paint completes
+      // Defer initial DOM scan well past the session-switch paint window
       if (typeof win?.requestIdleCallback === 'function') {
         idleId = win.requestIdleCallback(() => {
           idleId = null;
           scanAndHighlight(0);
-        }, { timeout: 240 });
+        }, { timeout: 360 });
       } else {
         retryTimer = setTimeout(() => {
           retryTimer = null;
           scanAndHighlight(0);
-        }, 90);
+        }, 160);
       }
 
       return () => {
