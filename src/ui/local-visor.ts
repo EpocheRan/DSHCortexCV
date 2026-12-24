@@ -123,17 +123,35 @@ export class LocalVisorView {
     this.mountSkeleton();
     this.bindEvents();
     const active = this.store.getActiveNodeOrNull();
+    let pendingFromNode: GraphNode | null = null;
     if (active) {
-      this.reticle.x = active.lx;
-      this.reticle.y = active.ly;
-      this.reticle.tx = active.lx;
-      this.reticle.ty = active.ly;
-      this.reticle.w = active.isRoot ? 138 : 126;
-      this.reticle.h = active.isRoot ? 52 : 46;
+      const savedVp = this.store.getSavedLocalViewport(active.cluster);
+      if (savedVp) {
+        this.vp.tx = savedVp.tx;
+        this.vp.ty = savedVp.ty;
+        this.vp.k = savedVp.k;
+      }
+      const recentTr = this.store.consumeRecentTransition(1500);
+      if (recentTr && recentTr.toId === active.id && recentTr.fromId !== active.id) {
+        const candidate = this.store.getNode(recentTr.fromId);
+        if (candidate && candidate.cluster === active.cluster) {
+          pendingFromNode = candidate;
+        }
+      }
+      const startNode = pendingFromNode ?? active;
+      this.reticle.x = startNode.lx;
+      this.reticle.y = startNode.ly;
+      this.reticle.tx = startNode.lx;
+      this.reticle.ty = startNode.ly;
+      this.reticle.w = startNode.isRoot ? 138 : 126;
+      this.reticle.h = startNode.isRoot ? 52 : 46;
       this.reticle.tw = this.reticle.w;
       this.reticle.th = this.reticle.h;
     }
     this.render(false);
+    if (active && pendingFromNode) {
+      this.launchReticleTo(pendingFromNode, active);
+    }
   }
 
   getOpticCanvas(): HTMLCanvasElement | null {
@@ -1089,6 +1107,11 @@ export class LocalVisorView {
 
     const zoomLbl = this.hostEl.querySelector('.local-zoom-pct');
     if (zoomLbl) zoomLbl.textContent = `${Math.round(this.vp.k * 100)}%`;
+
+    const active = this.store.getActiveNodeOrNull();
+    if (active) {
+      this.store.setSavedLocalViewport(active.cluster, this.vp.tx, this.vp.ty, this.vp.k);
+    }
 
     this.renderRulers(cssW, cssH, txEff, tyEff);
     this.syncVernierAndReadout();

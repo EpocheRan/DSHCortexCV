@@ -253,11 +253,11 @@ export class CortexApp {
         }, 350);
       }
 
-      // Skip DOM/SVG redraws while this sidebar pane is hidden
+      // Skip DOM/SVG redraws while this sidebar pane is collapsed/hidden
       const isHidden =
         this.mode === 'sidebar-panel' &&
         this.container.isConnected &&
-        this.container.offsetParent === null &&
+        (this.container.clientWidth === 0 || this.container.clientHeight === 0) &&
         !this.macroArray.isOpen();
       if (isHidden) return;
 

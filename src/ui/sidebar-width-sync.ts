@@ -234,7 +234,7 @@ export class SidebarWidthSyncController {
 
     // Sync initial width in rAF (non-blocking during React commit) + short fallback
     const runInitialSync = () => {
-      if (!mountEl.isConnected || mountEl.offsetParent === null) return;
+      if (!mountEl.isConnected) return;
       const w = mountEl.clientWidth || mountEl.getBoundingClientRect().width;
       if (w < 120) return;
       detected = detectSizingTarget(mountEl);
@@ -254,7 +254,7 @@ export class SidebarWidthSyncController {
     timers.push(setTimeout(runInitialSync, 120));
 
     const onExternalSync = () => {
-      if (this.sharedWidthPx === null || isDragging || !mountEl.isConnected || mountEl.offsetParent === null) {
+      if (this.sharedWidthPx === null || isDragging || !mountEl.isConnected || mountEl.clientWidth === 0) {
         return;
       }
       applyWidth(this.sharedWidthPx);
@@ -265,7 +265,7 @@ export class SidebarWidthSyncController {
     const RO = doc.defaultView?.ResizeObserver ?? globalThis.ResizeObserver;
     if (typeof RO === 'function') {
       const ro = new RO((entries) => {
-        if (!mountEl.isConnected || mountEl.offsetParent === null) return;
+        if (!mountEl.isConnected) return;
         const w = entries[0]?.contentRect?.width ?? mountEl.clientWidth;
         if (w < MIN_SIDEBAR_WIDTH) return;
         if (applyingOverride) return;

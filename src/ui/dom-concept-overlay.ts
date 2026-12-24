@@ -354,7 +354,7 @@ export class DomConceptHighlightManager {
     let fallback: HighlightHitEntry | null = null;
     for (const entry of this.entries) {
       const el = entry.containerEl;
-      if (!el.isConnected || el.offsetParent === null) continue;
+      if (!el.isConnected || (el.clientWidth === 0 && el.clientHeight === 0)) continue;
       if (target && !el.contains(target)) continue;
       if (!pointInRange(entry.range, clientX, clientY)) continue;
       return entry;
@@ -362,7 +362,7 @@ export class DomConceptHighlightManager {
     if (target) {
       for (const entry of this.entries) {
         const el = entry.containerEl;
-        if (!el.isConnected || el.offsetParent === null) continue;
+        if (!el.isConnected || (el.clientWidth === 0 && el.clientHeight === 0)) continue;
         if (pointInRange(entry.range, clientX, clientY)) {
           fallback = entry;
           break;

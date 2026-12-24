@@ -96,7 +96,6 @@ export class OpticalFieldEngine {
     const localHidden =
       !localCvs ||
       !localCvs.isConnected ||
-      localCvs.offsetParent === null ||
       localCvs.clientWidth === 0 ||
       localCvs.clientHeight === 0;
     if (!globalOpen && localHidden) return;

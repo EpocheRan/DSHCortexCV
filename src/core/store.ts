@@ -100,6 +100,9 @@ export class CortexStore {
   private graph: WorkspaceGraph;
   private transcripts: Map<string, SessionTranscript>;
   private prevVisitedNodeId: string | null = null;
+  private lastTransition: { fromId: string; toId: string; at: number } | null = null;
+  private savedLocalViewport: { clusterId: string; tx: number; ty: number; k: number } | null =
+    null;
   private listeners = new Set<CortexStoreListener>();
   private edgeSeq: number;
   private nodeSeq: number;
@@ -131,6 +134,34 @@ export class CortexStore {
 
   getGraph(): WorkspaceGraph {
     return this.graph;
+  }
+
+  consumeRecentTransition(
+    maxAgeMs = 1500,
+  ): { readonly fromId: string; readonly toId: string } | null {
+    const tr = this.lastTransition;
+    if (!tr) return null;
+    if (Date.now() - tr.at > maxAgeMs) {
+      this.lastTransition = null;
+      return null;
+    }
+    this.lastTransition = null;
+    return { fromId: tr.fromId, toId: tr.toId };
+  }
+
+  getSavedLocalViewport(
+    clusterId: string,
+  ): { readonly tx: number; readonly ty: number; readonly k: number } | null {
+    if (!this.savedLocalViewport || this.savedLocalViewport.clusterId !== clusterId) return null;
+    return {
+      tx: this.savedLocalViewport.tx,
+      ty: this.savedLocalViewport.ty,
+      k: this.savedLocalViewport.k,
+    };
+  }
+
+  setSavedLocalViewport(clusterId: string, tx: number, ty: number, k: number): void {
+    this.savedLocalViewport = { clusterId, tx, ty, k };
   }
 
   getSnapshot(): { graph: WorkspaceGraph; transcripts: Record<string, SessionTranscript> } {
@@ -529,6 +560,7 @@ export class CortexStore {
     const switchedCluster = prev.cluster !== target.cluster;
     if (prev.id !== target.id) {
       this.prevVisitedNodeId = prev.id;
+      this.lastTransition = { fromId: prev.id, toId: target.id, at: Date.now() };
     }
     this.graph.activeNodeId = target.id;
     this.emit({ kind: 'teleport', prevNodeId: prev.id, activeNodeId: target.id });
@@ -654,6 +686,7 @@ export class CortexStore {
     });
 
     this.prevVisitedNodeId = prev.id;
+    this.lastTransition = { fromId: prev.id, toId: newNode.id, at: Date.now() };
     this.graph.activeNodeId = newNode.id;
     this.emit({
       kind: 'spawn',
