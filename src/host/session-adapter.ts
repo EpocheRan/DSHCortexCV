@@ -1,6 +1,6 @@
 import type { HostGraphSnapshot } from '../contracts/bridge.schema.js';
 import type { SessionTranscript, WorkspaceGraph } from '../contracts/graph.schema.js';
-import { createEmptyWorkspace, createSeedWorkspace } from '../core/seed.js';
+import { createBlankWorkspace, createEmptyWorkspace, createSeedWorkspace } from '../core/seed.js';
 import {
   loadSessionTranscripts,
   loadWorkspaceGraph,
@@ -34,11 +34,30 @@ export interface DshSessionHostAdapter {
   ): Promise<void>;
   createChildSession(params: CreateChildSessionParams): Promise<{ sessionId: string }>;
   switchSession(sessionId: string): Promise<void>;
+  archiveSessions(sessionIds: readonly string[]): Promise<string[]>;
   getLlmInvoker(): LlmInvokeFn | undefined;
 }
 
 export interface CordisHostContextLike {
   get?(serviceName: string): unknown;
+  on?(eventName: string, listener: (...args: unknown[]) => unknown): (() => void) | void;
+}
+
+interface DshSessionControllerLike {
+  fork?(request: {
+    sessionId: string;
+    atSeq?: number;
+    origin?: 'side';
+  }): Promise<{ sessionId?: string }>;
+  create?(request: { cwd?: string }): Promise<{ sessionId?: string }>;
+  rename?(request: { sessionId: string; title: string }): Promise<unknown>;
+}
+
+interface DshWorkspaceRegistryLike {
+  archiveSession?(
+    sessionId: string,
+    options?: { stopActivity?: boolean },
+  ): Promise<void>;
 }
 
 interface DshSessionsServiceLike {
@@ -89,14 +108,14 @@ export class LocalFallbackHostAdapter implements DshSessionHostAdapter {
     nativeSelectionSlot: false,
   };
   private readonly persistToDisk: boolean;
-  private readonly seedMode: 'demo' | 'empty';
+  private readonly seedMode: 'demo' | 'empty' | 'blank';
   private memoryGraph: WorkspaceGraph | null = null;
   private memoryTranscripts: Record<string, SessionTranscript> = {};
   private sessionSeq = 1;
 
   constructor(
     workspaceRoot: string,
-    options?: { persistToDisk?: boolean; seedMode?: 'demo' | 'empty' },
+    options?: { persistToDisk?: boolean; seedMode?: 'demo' | 'empty' | 'blank' },
   ) {
     this.workspaceRoot = workspaceRoot;
     this.persistToDisk = options?.persistToDisk ?? true;
@@ -121,7 +140,11 @@ export class LocalFallbackHostAdapter implements DshSessionHostAdapter {
     if (!this.memoryGraph) {
       const wsId = deriveWorkspaceId(this.workspaceRoot);
       const seed =
-        this.seedMode === 'empty' ? createEmptyWorkspace(wsId) : createSeedWorkspace(wsId);
+        this.seedMode === 'blank'
+          ? createBlankWorkspace(wsId)
+          : this.seedMode === 'empty'
+            ? createEmptyWorkspace(wsId)
+            : createSeedWorkspace(wsId);
       this.memoryGraph = seed.graph;
       this.memoryTranscripts = seed.transcripts;
       if (this.persistToDisk) {
@@ -158,6 +181,10 @@ export class LocalFallbackHostAdapter implements DshSessionHostAdapter {
     // No-op in standalone local mode; UI store handles active session view switching
   }
 
+  async archiveSessions(_sessionIds: readonly string[]): Promise<string[]> {
+    return [];
+  }
+
   getLlmInvoker(): LlmInvokeFn | undefined {
     return undefined;
   }
@@ -168,17 +195,38 @@ export class CordisDshHostAdapter extends LocalFallbackHostAdapter {
   override readonly capabilities: DshSessionHostCapabilities;
 
   constructor(ctx: CordisHostContextLike, workspaceRoot: string) {
-    super(workspaceRoot, { persistToDisk: true, seedMode: 'empty' });
+    super(workspaceRoot, { persistToDisk: true, seedMode: 'blank' });
     this.ctx = ctx;
     const sessions = this.getSessionsService();
+    const sessionCtrl = this.getSessionController();
     const llm = this.getLlmService();
     this.capabilities = {
-      nativeSessionApi: typeof sessions?.create === 'function' || typeof sessions?.select === 'function',
+      nativeSessionApi:
+        typeof sessionCtrl?.fork === 'function' ||
+        typeof sessionCtrl?.create === 'function' ||
+        typeof sessions?.create === 'function' ||
+        typeof sessions?.select === 'function',
       nativeLlmApi: typeof llm?.stream === 'function' || typeof llm?.complete === 'function',
       nativeMenubarSlot: false,
       nativeLeftSidebarFilter: false,
       nativeSelectionSlot: true,
     };
+  }
+
+  private getSessionController(): DshSessionControllerLike | undefined {
+    const raw = this.ctx.get?.('sessionController');
+    if (typeof raw === 'object' && raw !== null) {
+      return raw as DshSessionControllerLike;
+    }
+    return undefined;
+  }
+
+  private getWorkspaceRegistry(): DshWorkspaceRegistryLike | undefined {
+    const raw = this.ctx.get?.('workspaceRegistry');
+    if (typeof raw === 'object' && raw !== null) {
+      return raw as DshWorkspaceRegistryLike;
+    }
+    return undefined;
   }
 
   private getSessionsService(): DshSessionsServiceLike | undefined {
@@ -198,6 +246,58 @@ export class CordisDshHostAdapter extends LocalFallbackHostAdapter {
   }
 
   override async createChildSession(params: CreateChildSessionParams): Promise<{ sessionId: string }> {
+    const ctrl = this.getSessionController();
+    const isRealParent =
+      Boolean(params.parentSessionId) && !params.parentSessionId.startsWith('sess-');
+
+    if (ctrl) {
+      let createdId: string | undefined;
+      if (isRealParent && typeof ctrl.fork === 'function') {
+        try {
+          const forked = await ctrl.fork({
+            sessionId: params.parentSessionId,
+            origin: 'side',
+            atSeq: 0,
+          });
+          if (typeof forked?.sessionId === 'string' && forked.sessionId.length > 0) {
+            createdId = forked.sessionId;
+          }
+        } catch {
+          try {
+            const forked = await ctrl.fork({
+              sessionId: params.parentSessionId,
+              origin: 'side',
+            });
+            if (typeof forked?.sessionId === 'string' && forked.sessionId.length > 0) {
+              createdId = forked.sessionId;
+            }
+          } catch {
+            // Fall through to sessionController.create
+          }
+        }
+      }
+      if (!createdId && typeof ctrl.create === 'function') {
+        try {
+          const created = await ctrl.create({ cwd: this.workspaceRoot });
+          if (typeof created?.sessionId === 'string' && created.sessionId.length > 0) {
+            createdId = created.sessionId;
+          }
+        } catch {
+          // Fall through
+        }
+      }
+      if (createdId) {
+        if (typeof ctrl.rename === 'function' && params.title.trim()) {
+          try {
+            await ctrl.rename({ sessionId: createdId, title: params.title.trim() });
+          } catch {
+            // Best-effort title pin
+          }
+        }
+        return { sessionId: createdId };
+      }
+    }
+
     const sessions = this.getSessionsService();
     if (typeof sessions?.create === 'function') {
       try {
@@ -216,6 +316,24 @@ export class CordisDshHostAdapter extends LocalFallbackHostAdapter {
       }
     }
     return super.createChildSession(params);
+  }
+
+  override async archiveSessions(sessionIds: readonly string[]): Promise<string[]> {
+    const registry = this.getWorkspaceRegistry();
+    if (!registry || typeof registry.archiveSession !== 'function') {
+      return [];
+    }
+    const archived: string[] = [];
+    for (const sid of sessionIds) {
+      if (!sid || sid.startsWith('sess-')) continue;
+      try {
+        await registry.archiveSession(sid, { stopActivity: true });
+        archived.push(sid);
+      } catch {
+        // Already archived or nonexistent
+      }
+    }
+    return archived;
   }
 
   override async switchSession(sessionId: string): Promise<void> {

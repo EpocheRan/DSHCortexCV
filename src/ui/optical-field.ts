@@ -184,7 +184,8 @@ export class OpticalFieldEngine {
     const toWY = (sy: number) => (sy - tyEff) / effK;
 
     const graph = this.store.getGraph();
-    const cur = this.store.getActiveNode();
+    const cur = this.store.getActiveNodeOrNull();
+    if (!cur) return;
 
     // 2. Z-1 parallax (0.36) neighbor cluster silhouettes (up to 3)
     const partnerIds = [...getClusterBridgePartners(cur.cluster, graph.nodes, graph.edges)];
@@ -509,7 +510,7 @@ export class OpticalFieldEngine {
       if (elapsed > 2200) {
         this.globalSource.clearSweepIfExpired(nowMs);
       } else {
-        const curCl = this.store.getActiveNode().cluster;
+        const curCl = this.store.getActiveNodeOrNull()?.cluster ?? this.store.getClusters()[0]?.id ?? '';
         const origin = this.globalSource.getClusterCenter(curCl);
         const ox = toSX(origin.cx);
         const oy = toSY(origin.cy);

@@ -261,7 +261,7 @@ export class DomConceptHighlightManager {
     }
 
     const existingNodeIds = new Set(this.store.getGraph().nodes.map((n) => n.id));
-    const activeNodeId = this.store.getActiveNode().id;
+    const activeNodeId = this.store.getActiveNodeOrNull()?.id;
     const allEntries: HighlightHitEntry[] = [];
 
     for (const item of this.messageConcepts.values()) {

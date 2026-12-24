@@ -11,6 +11,7 @@ export const SectorClusterSchema = Type.Object(
     slogan: Type.String({ minLength: 1 }),
     rootId: Type.String({ minLength: 1 }),
     collapsed: Type.Boolean(),
+    signalLost: Type.Optional(Type.Boolean()),
     w: Type.Number({ minimum: 120 }),
     h: Type.Number({ minimum: 60 }),
   },
@@ -55,7 +56,7 @@ export const WorkspaceGraphSchema = Type.Object(
   {
     version: Type.Integer({ minimum: 1 }),
     workspaceId: Type.String({ minLength: 1 }),
-    activeNodeId: Type.String({ minLength: 1 }),
+    activeNodeId: Type.String(),
     clusters: Type.Record(Type.String({ minLength: 1 }), SectorClusterSchema),
     nodes: Type.Array(GraphNodeSchema),
     edges: Type.Array(GraphEdgeSchema),

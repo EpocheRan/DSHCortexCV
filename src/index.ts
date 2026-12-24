@@ -82,6 +82,7 @@ export {
 } from './core/wafer.js';
 
 export {
+  createBlankWorkspace,
   createEmptyWorkspace,
   createSeedWorkspace,
   type SeedWorkspaceBundle,

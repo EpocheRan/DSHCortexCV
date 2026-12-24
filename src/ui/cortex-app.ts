@@ -25,6 +25,8 @@ export interface CortexAppOptions {
     transcripts: Record<string, SessionTranscript>,
   ) => void;
   readonly onHostSessionSwitch?: (sessionId: string) => void;
+  readonly onArchiveSessions?: (sessionIds: readonly string[]) => void;
+  readonly onDeleteSector?: (clusterId: string) => void;
   readonly onPowerChange?: (enabled: boolean) => void;
   readonly onResetWorkspace?: () => void;
 }
@@ -188,27 +190,49 @@ export class CortexApp {
       onWakeFromNative: () => this.setPowerEnabled(true),
       onToast: (msg) => this.showToast(msg),
       onInteract: () => this.opticalField?.markInteractiveWake(),
+      onSessionsArchived: (sessionIds) => this.options.onArchiveSessions?.(sessionIds),
       onNodeActivated: (nodeId) => {
         const node = this.store.getNode(nodeId);
-        if (node) this.options.onHostSessionSwitch?.(node.sessionId);
+        const cl = node ? this.store.getCluster(node.cluster) : undefined;
+        if (node && !cl?.signalLost) {
+          this.options.onHostSessionSwitch?.(node.sessionId);
+        }
         this.renderWorkbenchChrome(true);
       },
     });
 
     this.macroArray = new MacroArrayView(this.overlayEl, this.store, {
       onTeleportClose: (nodeId) => {
-        const prev = this.store.getActiveNode();
+        const prev = this.store.getActiveNodeOrNull();
         const res = this.store.teleportTo(nodeId);
         if (res.switchedCluster) {
           this.localVisor.vp.tx = 0;
           this.localVisor.vp.ty = 0;
         }
-        const next = this.store.getActiveNode();
-        this.options.onHostSessionSwitch?.(next.sessionId);
+        const next = this.store.getActiveNodeOrNull();
+        if (!next) return;
+        const cl = this.store.getCluster(next.cluster);
+        if (!cl?.signalLost) {
+          this.options.onHostSessionSwitch?.(next.sessionId);
+        }
         this.localVisor.render(true);
         this.localVisor.launchReticleTo(prev, next);
         this.renderWorkbenchChrome(true);
-        this.showToast(`TELEPORTED // 已从星域迁入 【${next.id}】`);
+        this.showToast(
+          cl?.signalLost
+            ? `SIGNAL LOST // 【${next.id}】根会话已删除，只读检视`
+            : `TELEPORTED // 已从星域迁入 【${next.id}】`,
+        );
+      },
+      onDeleteSector: (clusterId) => {
+        if (this.options.onDeleteSector) {
+          this.options.onDeleteSector(clusterId);
+        } else {
+          const removed = this.store.deleteSector(clusterId);
+          if (removed && removed.childSessionIds.length > 0) {
+            this.options.onArchiveSessions?.(removed.childSessionIds);
+          }
+        }
       },
       onToast: (msg) => this.showToast(msg),
       onInteract: () => this.opticalField?.markInteractiveWake(),
@@ -222,11 +246,17 @@ export class CortexApp {
       this.options.onPersist?.(snap.graph, snap.transcripts);
       this.localVisor.render(ev.kind === 'spawn' || ev.kind === 'teleport');
       if (ev.kind === 'spawn' || ev.kind === 'teleport') {
-        const next = this.store.getActiveNode();
+        const next = this.store.getActiveNodeOrNull();
         const prev = ev.prevNodeId ? (this.store.getNode(ev.prevNodeId) ?? null) : null;
-        this.localVisor.launchReticleTo(prev, next);
+        if (next) this.localVisor.launchReticleTo(prev, next);
       }
-      if (ev.kind === 'spawn' || ev.kind === 'fold' || ev.kind === 'prune' || ev.kind === 'gc') {
+      if (
+        ev.kind === 'spawn' ||
+        ev.kind === 'fold' ||
+        ev.kind === 'prune' ||
+        ev.kind === 'gc' ||
+        ev.kind === 'sector-create'
+      ) {
         this.localVisor.frameClusterSmooth();
       }
       if (this.macroArray.isOpen()) {
@@ -465,7 +495,8 @@ export class CortexApp {
   }
 
   private renderCenterChat(animateChat: boolean): void {
-    const cur = this.store.getActiveNode();
+    const cur = this.store.getActiveNodeOrNull();
+    if (!cur) return;
     const cl = this.store.getCluster(cur.cluster);
     const m = this.store.getNodeMetrics(cur.id);
     const tr = this.store.getTranscript(cur.sessionId);

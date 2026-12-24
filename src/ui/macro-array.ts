@@ -20,6 +20,7 @@ export function isMacroBeaconMode(k: number): boolean {
 
 export interface MacroArrayCallbacks {
   readonly onTeleportClose: (nodeId: string) => void;
+  readonly onDeleteSector?: (clusterId: string) => void;
   readonly onToast: (msg: string) => void;
   readonly onInteract: () => void;
 }
@@ -32,6 +33,7 @@ export class MacroArrayView implements GlobalOpticSource {
   private topologyMode: MacroTopologyMode = 'matrix';
   private filterMode: 'all' | 'bridge' = 'all';
   private selectedNodeId: string;
+  private pendingDeleteClusterId: string | null = null;
   private sweepStartTime = -1;
   private morphActive = false;
   private waveTimers: ReturnType<typeof setTimeout>[] = [];
@@ -59,7 +61,7 @@ export class MacroArrayView implements GlobalOpticSource {
     this.overlayEl = overlayEl;
     this.store = store;
     this.callbacks = callbacks;
-    this.selectedNodeId = store.getActiveNode().id;
+    this.selectedNodeId = store.getActiveNodeOrNull()?.id ?? '';
 
     this.onWindowMouseUpBound = () => {
       this.dragging = false;
@@ -112,7 +114,8 @@ export class MacroArrayView implements GlobalOpticSource {
 
   open(expandAllImmediately = false): void {
     this.callbacks.onInteract();
-    this.selectedNodeId = this.store.getActiveNode().id;
+    this.selectedNodeId = this.store.getActiveNodeOrNull()?.id ?? '';
+    this.pendingDeleteClusterId = null;
     this.overlayEl.classList.add('open');
     this.recomputeLayout(true);
     requestAnimationFrame(() => {
@@ -231,10 +234,56 @@ export class MacroArrayView implements GlobalOpticSource {
         return;
       }
 
+      const delReqEl = target.closest<Element>('[data-gl-del-req]');
+      if (delReqEl) {
+        const cid = delReqEl.getAttribute('data-gl-del-req');
+        if (cid) {
+          const cl = this.store.getCluster(cid);
+          if (cl) {
+            this.selectedNodeId = cl.rootId;
+            this.pendingDeleteClusterId = cid;
+            this.render();
+          }
+        }
+        return;
+      }
+
+      const delConfirmEl = target.closest<Element>('[data-gl-del-confirm]');
+      if (delConfirmEl) {
+        const cid = delConfirmEl.getAttribute('data-gl-del-confirm');
+        if (cid) {
+          const cl = this.store.getCluster(cid);
+          this.pendingDeleteClusterId = null;
+          if (this.callbacks.onDeleteSector) {
+            this.callbacks.onDeleteSector(cid);
+          } else {
+            this.store.deleteSector(cid);
+          }
+          this.selectedNodeId = this.store.getActiveNodeOrNull()?.id ?? '';
+          this.recomputeLayout(false);
+          this.autoFitCamera(true);
+          this.render();
+          this.callbacks.onToast(`DELETED // 已删除扇区 [${cl?.code ?? cid}]`);
+        }
+        return;
+      }
+
+      const delCancelEl = target.closest<Element>('[data-gl-del-cancel]');
+      if (delCancelEl) {
+        this.pendingDeleteClusterId = null;
+        this.renderInspector();
+        return;
+      }
+
       const foldBtn = target.closest<Element>('[data-gl-fold]');
       if (foldBtn) {
         const cid = foldBtn.getAttribute('data-gl-fold');
-        if (cid) this.toggleSectorFold(cid);
+        if (cid) {
+          const cl = this.store.getCluster(cid);
+          if (cl) this.selectedNodeId = cl.rootId;
+          this.pendingDeleteClusterId = null;
+          this.toggleSectorFold(cid);
+        }
         return;
       }
 
@@ -243,6 +292,7 @@ export class MacroArrayView implements GlobalOpticSource {
         const nid = nodeEl.getAttribute('data-gl-node');
         if (nid) {
           this.selectedNodeId = nid;
+          this.pendingDeleteClusterId = null;
           this.render();
         }
       }
@@ -521,7 +571,7 @@ export class MacroArrayView implements GlobalOpticSource {
 
   private getVisibleClusters(): SectorCluster[] {
     const graph = this.store.getGraph();
-    const activeCl = this.store.getActiveNode().cluster;
+    const activeCl = this.store.getActiveNodeOrNull()?.cluster ?? '';
     return this.store.getClusters().filter((cl) => {
       if (this.filterMode === 'bridge') {
         return cl.id === activeCl || clusterHasBridge(cl.id, graph.nodes, graph.edges);
@@ -572,7 +622,7 @@ export class MacroArrayView implements GlobalOpticSource {
       .toLowerCase();
 
     const graph = this.store.getGraph();
-    const activeNode = this.store.getActiveNode();
+    const activeNode = this.store.getActiveNodeOrNull();
     const allClusters = this.store.getClusters();
     const unsealedCount = allClusters.filter((c) => !c.collapsed).length;
     const crossEdges = graph.edges.filter((e) => e.cross);
@@ -582,6 +632,12 @@ export class MacroArrayView implements GlobalOpticSource {
     const statsEl = this.overlayEl.querySelector('.gl-top-stats');
     if (statsEl) {
       statsEl.textContent = `${allClusters.length} SECTORS (${unsealedCount} OPEN) · ${graph.nodes.length} NODES · ${crossEdges.length} BRIDGES`;
+    }
+
+    if (allClusters.length === 0 || !activeNode) {
+      svg.innerHTML = `<text x="50%" y="50%" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="12" font-weight="800" fill="#8297a8">NO SECTORS // 当前工作区尚无 CORTEX 知识区</text>`;
+      this.renderInspector();
+      return;
     }
 
     const visibleClusters = this.getVisibleClusters();
@@ -640,19 +696,28 @@ export class MacroArrayView implements GlobalOpticSource {
         cNodes.some((n) => n.id.toLowerCase().includes(q));
       const dimOp = matchesQuery ? 1 : 0.18;
 
+      const isSignalLost = cl.signalLost === true;
+
       if (cl.collapsed) {
         const w = COLLAPSED_CLUSTER_W;
         const h = COLLAPSED_CLUSTER_H;
         const x0 = pos.cx - w * 0.5;
         const y0 = pos.cy - h * 0.5;
-        const borderCol = isCurCluster ? '#c8ff00' : brCnt > 0 ? '#ff881a' : '#2c4152';
+        const borderCol = isSignalLost
+          ? '#ff334b'
+          : isCurCluster
+            ? '#c8ff00'
+            : brCnt > 0
+              ? '#ff881a'
+              : '#2c4152';
         const segW = Math.min(18, Math.floor((w - 22) / Math.max(1, cNodes.length)) - 2);
 
         const pixelBar = cNodes
           .map((n, idx) => {
             const m = this.store.getNodeMetrics(n.id);
-            const col =
-              n.id === activeNode.id
+            const col = isSignalLost
+              ? '#ff334b'
+              : n.id === activeNode.id
                 ? '#c8ff00'
                 : n.isRoot
                   ? '#e8ece6'
@@ -665,16 +730,16 @@ export class MacroArrayView implements GlobalOpticSource {
 
         parts.push(`
           <g class="gl-sector-g" data-cid="${escapeHtml(cl.id)}" opacity="${dimOp}">
-            <g data-interactive="1" data-gl-fold="${escapeHtml(cl.id)}" data-probe="CASSETTE [${escapeHtml(cl.code)} ${escapeHtml(cl.shortName)}] · 点击解封展开内部 ${cNodes.length} 个节点" style="cursor:pointer;">
-              <rect x="${x0.toFixed(1)}" y="${y0.toFixed(1)}" width="${w}" height="${h}" fill="#091017" stroke="${borderCol}" stroke-width="${isCurCluster ? 2 : 1.2}"/>
+            <g data-interactive="1" data-gl-fold="${escapeHtml(cl.id)}" data-probe="CASSETTE [${escapeHtml(cl.code)} ${escapeHtml(cl.shortName)}]${isSignalLost ? ' · SIGNAL LOST (根会话已删除)' : ''} · 点击解封展开内部 ${cNodes.length} 个节点" style="cursor:pointer;">
+              <rect x="${x0.toFixed(1)}" y="${y0.toFixed(1)}" width="${w}" height="${h}" fill="${isSignalLost ? '#16090d' : '#091017'}" stroke="${borderCol}" stroke-width="${isCurCluster || isSignalLost ? 2 : 1.2}" ${isSignalLost ? 'stroke-dasharray="8 3"' : ''}/>
               <rect x="${x0.toFixed(1)}" y="${y0.toFixed(1)}" width="4" height="${h}" fill="${borderCol}"/>
-              <text x="${(x0 + 11).toFixed(1)}" y="${(y0 + 17).toFixed(1)}" font-family="JetBrains Mono, monospace" font-size="9" font-weight="900" fill="${isCurCluster ? '#c8ff00' : '#e8ece6'}">${escapeHtml(cl.code)} // ${escapeHtml(cl.enTag)}</text>
-              <text x="${(x0 + w - 9).toFixed(1)}" y="${(y0 + 17).toFixed(1)}" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="8.2" font-weight="900" fill="#2ce6a8">[+] ${cNodes.length}N</text>
-              <text x="${(x0 + 11).toFixed(1)}" y="${(y0 + 38).toFixed(1)}" font-family="Bahnschrift, PingFang SC, Microsoft YaHei" font-size="14" font-weight="900" fill="#e8ece6">${escapeHtml(cl.shortName)}</text>
+              <text x="${(x0 + 11).toFixed(1)}" y="${(y0 + 17).toFixed(1)}" font-family="JetBrains Mono, monospace" font-size="9" font-weight="900" fill="${isSignalLost ? '#ff334b' : isCurCluster ? '#c8ff00' : '#e8ece6'}">${escapeHtml(cl.code)} // ${isSignalLost ? 'SIGNAL LOST' : escapeHtml(cl.enTag)}</text>
+              <text x="${(x0 + w - 28).toFixed(1)}" y="${(y0 + 17).toFixed(1)}" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="8.2" font-weight="900" fill="${isSignalLost ? '#ff6b7d' : '#2ce6a8'}">[+] ${cNodes.length}N</text>
+              <text x="${(x0 + 11).toFixed(1)}" y="${(y0 + 38).toFixed(1)}" font-family="Bahnschrift, PingFang SC, Microsoft YaHei" font-size="14" font-weight="900" fill="${isSignalLost ? '#ffd0d6' : '#e8ece6'}">${escapeHtml(cl.shortName)}</text>
               ${
                 beaconMode
                   ? ''
-                  : `<text x="${(x0 + 11).toFixed(1)}" y="${(y0 + 56).toFixed(1)}" font-family="JetBrains Mono, monospace" font-size="8.2" fill="#8297a8">ORIGIN: ${escapeHtml(cl.rootId)}</text>`
+                  : `<text x="${(x0 + 11).toFixed(1)}" y="${(y0 + 56).toFixed(1)}" font-family="JetBrains Mono, monospace" font-size="8.2" fill="${isSignalLost ? '#ff6b7d' : '#8297a8'}">${isSignalLost ? '丢失信号 · 根会话已删除，无法返回' : `ORIGIN: ${escapeHtml(cl.rootId)}`}</text>`
               }
               ${
                 brCnt > 0
@@ -682,6 +747,10 @@ export class MacroArrayView implements GlobalOpticSource {
                   : ''
               }
               ${pixelBar}
+            </g>
+            <g data-interactive="1" data-gl-del-req="${escapeHtml(cl.id)}" data-probe="删除扇区 ${escapeHtml(cl.code)}" style="cursor:pointer;">
+              <rect x="${(x0 + w - 22).toFixed(1)}" y="${(y0 + 5).toFixed(1)}" width="17" height="15" fill="#18080c" stroke="#ff334b" stroke-width="0.9"/>
+              <text x="${(x0 + w - 13.5).toFixed(1)}" y="${(y0 + 15.5).toFixed(1)}" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="9" font-weight="900" fill="#ff334b">×</text>
             </g>
           </g>
         `);
@@ -693,15 +762,25 @@ export class MacroArrayView implements GlobalOpticSource {
       const h = cl.h;
       const x0 = pos.cx - w * 0.5;
       const y0 = pos.cy - h * 0.5;
-      const borderCol = isCurCluster ? '#c8ff00' : brCnt > 0 ? '#ff881a' : '#2ce6a8';
+      const borderCol = isSignalLost
+        ? '#ff334b'
+        : isCurCluster
+          ? '#c8ff00'
+          : brCnt > 0
+            ? '#ff881a'
+            : '#2ce6a8';
       const innerParts: string[] = [
         `<g class="gl-sector-g" data-cid="${escapeHtml(cl.id)}" opacity="${dimOp}">`,
-        `<rect x="${x0.toFixed(1)}" y="${y0.toFixed(1)}" width="${w}" height="${h}" fill="rgba(7, 13, 19, 0.92)" stroke="${borderCol}" stroke-width="${isCurCluster ? 1.8 : 1.1}" stroke-dasharray="14 3"/>`,
-        `<rect x="${x0.toFixed(1)}" y="${(y0 - 22).toFixed(1)}" width="${w}" height="22" fill="#0d161f" stroke="${borderCol}" stroke-width="1"/>`,
-        `<text x="${(x0 + 8).toFixed(1)}" y="${(y0 - 7.5).toFixed(1)}" font-family="JetBrains Mono, monospace" font-size="9" font-weight="900" fill="${borderCol}">${escapeHtml(cl.code)} // ${escapeHtml(cl.shortName)} (${cNodes.length}N)</text>`,
+        `<rect x="${x0.toFixed(1)}" y="${y0.toFixed(1)}" width="${w}" height="${h}" fill="${isSignalLost ? 'rgba(22, 8, 12, 0.92)' : 'rgba(7, 13, 19, 0.92)'}" stroke="${borderCol}" stroke-width="${isCurCluster || isSignalLost ? 1.8 : 1.1}" stroke-dasharray="${isSignalLost ? '6 4' : '14 3'}"/>`,
+        `<rect x="${x0.toFixed(1)}" y="${(y0 - 22).toFixed(1)}" width="${w}" height="22" fill="${isSignalLost ? '#1c0a0f' : '#0d161f'}" stroke="${borderCol}" stroke-width="1"/>`,
+        `<text x="${(x0 + 8).toFixed(1)}" y="${(y0 - 7.5).toFixed(1)}" font-family="JetBrains Mono, monospace" font-size="9" font-weight="900" fill="${borderCol}">${escapeHtml(cl.code)} // ${escapeHtml(cl.shortName)} (${cNodes.length}N)${isSignalLost ? ' · 丢失信号' : ''}</text>`,
         `<g data-interactive="1" data-gl-fold="${escapeHtml(cl.id)}" data-probe="封装 ${escapeHtml(cl.code)} 为记忆卡匣" style="cursor:pointer;">
-           <rect x="${(x0 + w - 44).toFixed(1)}" y="${(y0 - 19).toFixed(1)}" width="38" height="16" fill="#060a0e" stroke="${borderCol}" stroke-width="0.9"/>
-           <text x="${(x0 + w - 25).toFixed(1)}" y="${(y0 - 8).toFixed(1)}" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="8" font-weight="900" fill="#e8ece6">[−]</text>
+           <rect x="${(x0 + w - 66).toFixed(1)}" y="${(y0 - 19).toFixed(1)}" width="36" height="16" fill="#060a0e" stroke="${borderCol}" stroke-width="0.9"/>
+           <text x="${(x0 + w - 48).toFixed(1)}" y="${(y0 - 8).toFixed(1)}" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="8" font-weight="900" fill="#e8ece6">[−]</text>
+         </g>`,
+        `<g data-interactive="1" data-gl-del-req="${escapeHtml(cl.id)}" data-probe="删除扇区 ${escapeHtml(cl.code)}" style="cursor:pointer;">
+           <rect x="${(x0 + w - 26).toFixed(1)}" y="${(y0 - 19).toFixed(1)}" width="22" height="16" fill="#18080c" stroke="#ff334b" stroke-width="0.9"/>
+           <text x="${(x0 + w - 15).toFixed(1)}" y="${(y0 - 8).toFixed(1)}" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="9" font-weight="900" fill="#ff334b">×</text>
          </g>`,
       ];
 
@@ -783,31 +862,54 @@ export class MacroArrayView implements GlobalOpticSource {
   }
 
   private renderInspector(): void {
-    const node = this.store.getNode(this.selectedNodeId) ?? this.store.getActiveNode();
+    const node = this.store.getNode(this.selectedNodeId) ?? this.store.getActiveNodeOrNull();
+    const codeEl = this.overlayEl.querySelector('.gl-insp-code');
+    const cardEl = this.overlayEl.querySelector('.gl-insp-card');
+    const turnsEl = this.overlayEl.querySelector('.gl-turns-lbl');
+    const scrollEl = this.overlayEl.querySelector('.gl-insp-msg-scroll');
+
+    if (!node) {
+      if (codeEl) codeEl.textContent = 'STANDBY // 0 SECTORS';
+      if (cardEl) {
+        cardEl.innerHTML = `<div class="mono" style="font-size:10px; color:var(--cv-ink-muted);">暂无扇区，点击输入框下方「CORTEX 图谱」创建首个知识区。</div>`;
+      }
+      if (turnsEl) turnsEl.textContent = '0 MSGS';
+      if (scrollEl) scrollEl.innerHTML = '';
+      return;
+    }
+
     const cl = this.store.getCluster(node.cluster);
     if (!cl) return;
     const m = this.store.getNodeMetrics(node.id);
     const tr = this.store.getTranscript(node.sessionId);
+    const isSignalLost = cl.signalLost === true;
+    const confirmingDelete = this.pendingDeleteClusterId === cl.id;
 
-    const codeEl = this.overlayEl.querySelector('.gl-insp-code');
     if (codeEl) {
-      codeEl.textContent = `${cl.code} (${cl.idx}/${this.store.getClusters().length}) // ${node.code}`;
+      codeEl.textContent = `${cl.code} (${cl.idx}/${this.store.getClusters().length}) // ${node.code}${isSignalLost ? ' · SIGNAL LOST' : ''}`;
     }
-    const cardEl = this.overlayEl.querySelector('.gl-insp-card');
     if (cardEl) {
+      const primaryBtn = isSignalLost
+        ? `<span class="gls-signal-lost-pill mono">SIGNAL LOST · 根会话已删，无法返回</span>`
+        : `<button type="button" class="gls-teleport-btn mono" data-gl-act="teleport">迁入此独立会话 ↗</button>`;
+      const deleteControls = confirmingDelete
+        ? `<button type="button" class="gls-del-confirm mono" data-gl-del-confirm="${escapeHtml(cl.id)}">确认删除 ${escapeHtml(cl.code)}</button><button type="button" class="gls-del-cancel mono" data-gl-del-cancel="1">取消</button>`
+        : `<button type="button" class="gls-del-btn mono" data-gl-del-req="${escapeHtml(cl.id)}">× 删除此区</button>`;
+
       cardEl.innerHTML = `
-        <div class="disp" style="font-size:17px; font-weight:900; color:var(--ch-bone);">${escapeHtml(node.id)}</div>
-        <div class="mono" style="font-size:8.5px; color:${m.ephemeral ? 'var(--ch-decay)' : 'var(--ch-bio)'}; margin:2px 0 4px;">
-          ${escapeHtml(cl.code)} ${escapeHtml(cl.shortName)} · ${node.isRoot ? 'ORIGIN (L0)' : `L${m.depth}`} · 下级:${m.childrenCount} · 跨区:${m.crossCount}
+        <div class="disp" style="font-size:17px; font-weight:900; color:${isSignalLost ? '#ffd0d6' : 'var(--ch-bone)'};">${escapeHtml(node.id)}</div>
+        <div class="mono" style="font-size:8.5px; color:${isSignalLost || m.ephemeral ? 'var(--ch-decay)' : 'var(--ch-bio)'}; margin:2px 0 4px;">
+          ${escapeHtml(cl.code)} ${escapeHtml(cl.shortName)} · ${node.isRoot ? 'ORIGIN (L0)' : `L${m.depth}`} · 下级:${m.childrenCount} · 跨区:${m.crossCount}${isSignalLost ? ' · 丢失信号' : ''}
         </div>
-        <button type="button" class="gls-teleport-btn mono" data-gl-act="teleport">迁入此独立会话 ↗</button>
+        <div class="gls-insp-actions">
+          ${primaryBtn}
+          ${deleteControls}
+        </div>
       `;
     }
 
-    const turnsEl = this.overlayEl.querySelector('.gl-turns-lbl');
     if (turnsEl) turnsEl.textContent = `${tr.messages.length} MSGS · ~${m.tokenEstimate} TOK`;
 
-    const scrollEl = this.overlayEl.querySelector('.gl-insp-msg-scroll');
     if (scrollEl) {
       scrollEl.innerHTML = tr.messages
         .map(

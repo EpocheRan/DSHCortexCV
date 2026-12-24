@@ -45,6 +45,7 @@ export interface LocalVisorCallbacks {
   readonly onToast: (msg: string) => void;
   readonly onInteract?: () => void;
   readonly onNodeActivated?: (nodeId: string, prevNodeId: string | null) => void;
+  readonly onSessionsArchived?: (sessionIds: readonly string[]) => void;
 }
 
 interface AnimatedNodeVisual {
@@ -121,15 +122,17 @@ export class LocalVisorView {
 
     this.mountSkeleton();
     this.bindEvents();
-    const active = this.store.getActiveNode();
-    this.reticle.x = active.lx;
-    this.reticle.y = active.ly;
-    this.reticle.tx = active.lx;
-    this.reticle.ty = active.ly;
-    this.reticle.w = active.isRoot ? 138 : 126;
-    this.reticle.h = active.isRoot ? 52 : 46;
-    this.reticle.tw = this.reticle.w;
-    this.reticle.th = this.reticle.h;
+    const active = this.store.getActiveNodeOrNull();
+    if (active) {
+      this.reticle.x = active.lx;
+      this.reticle.y = active.ly;
+      this.reticle.tx = active.lx;
+      this.reticle.ty = active.ly;
+      this.reticle.w = active.isRoot ? 138 : 126;
+      this.reticle.h = active.isRoot ? 52 : 46;
+      this.reticle.tw = this.reticle.w;
+      this.reticle.th = this.reticle.h;
+    }
     this.render(false);
   }
 
@@ -171,9 +174,9 @@ export class LocalVisorView {
     anchorWX: number;
     anchorWY: number;
   } {
-    const cur = this.store.getActiveNode();
-    const anchorWX = this.currentTier === 'xs' ? cur.lx : 204;
-    const anchorWY = this.currentTier === 'xs' ? cur.ly : 228;
+    const cur = this.store.getActiveNodeOrNull();
+    const anchorWX = this.currentTier === 'xs' && cur ? cur.lx : 204;
+    const anchorWY = this.currentTier === 'xs' && cur ? cur.ly : 228;
     const txEff = cssW * 0.5 - anchorWX * this.vp.k + this.vp.tx;
     const tyEff = cssH * 0.5 - anchorWY * this.vp.k + this.vp.ty;
     return { txEff, tyEff, anchorWX, anchorWY };
@@ -196,7 +199,8 @@ export class LocalVisorView {
     const cssW = Math.max(200, rect.width || 480);
     const cssH = Math.max(240, rect.height || 500);
 
-    const cur = this.store.getActiveNode();
+    const cur = this.store.getActiveNodeOrNull();
+    if (!cur) return;
     const visibleNodes = this.store
       .getClusterNodes(cur.cluster)
       .filter((n) => !this.store.getNodeMetrics(n.id).hiddenByFold);
@@ -308,7 +312,8 @@ export class LocalVisorView {
 
     // 2. Smooth node spawn & sibling layout spring interpolation
     let nodesMoved = false;
-    const cur = this.store.getActiveNode();
+    const cur = this.store.getActiveNodeOrNull();
+    if (!cur) return;
     const visibleNodes = this.store
       .getClusterNodes(cur.cluster)
       .filter((n) => !this.store.getNodeMetrics(n.id).hiddenByFold);
@@ -402,7 +407,8 @@ export class LocalVisorView {
     const edgesLayer = svg.querySelector<SVGGElement>('.local-edges-layer');
     if (edgesLayer) {
       const graph = this.store.getGraph();
-      const cur = this.store.getActiveNode();
+      const cur = this.store.getActiveNodeOrNull();
+      if (!cur) return;
       const visIds = new Set(visibleNodes.map((n) => n.id));
       const edgesMarkup: string[] = [];
       for (const e of graph.edges) {
@@ -533,6 +539,10 @@ export class LocalVisorView {
 
           <button type="button" class="topo-toggle-chip mono" data-act="toggle-narrow-topo">≡ 拓扑</button>
           <div class="topology-outline mono"></div>
+
+          <div class="signal-lost-banner mono">
+            <span>SIGNAL LOST // 根会话已删除 · 信号丢失 — 过去会话无法返回（图谱节点只读留存）</span>
+          </div>
 
           <div class="link-mode-banner mono">MANUAL_LINK // 点击目标节点建立连线（ESC 取消）</div>
 
@@ -792,36 +802,45 @@ export class LocalVisorView {
       return;
     }
 
-    const prevNode = this.store.getActiveNode();
+    const prevNode = this.store.getActiveNodeOrNull();
     const res = this.store.teleportTo(targetId);
     if (res.switchedCluster) {
       this.vp.tx = 0;
       this.vp.ty = 0;
     }
-    const targetNode = this.store.getActiveNode();
+    const targetNode = this.store.getActiveNodeOrNull();
+    if (!targetNode) return;
     const cl = this.store.getCluster(targetNode.cluster);
     this.render(true);
     this.launchReticleTo(prevNode, targetNode);
-    this.callbacks.onNodeActivated?.(targetNode.id, prevNode.id);
-    this.callbacks.onToast(`SWITCHED // 已切入 [${cl?.code ?? targetNode.cluster}] 【${targetNode.id}】`);
+    this.callbacks.onNodeActivated?.(targetNode.id, prevNode?.id ?? null);
+    if (cl?.signalLost) {
+      this.callbacks.onToast(
+        `SIGNAL LOST // [${cl.code}] 根会话已删除，过去会话无法返回（只读检视 【${targetNode.id}】）`,
+      );
+    } else {
+      this.callbacks.onToast(`SWITCHED // 已切入 [${cl?.code ?? targetNode.cluster}] 【${targetNode.id}】`);
+    }
   }
 
   private handleJumpPrev(): void {
-    const prevNode = this.store.getActiveNode();
+    const prevNode = this.store.getActiveNodeOrNull();
     const ok = this.store.jumpBackPrev();
     if (!ok) return;
-    const nextNode = this.store.getActiveNode();
-    if (prevNode.cluster !== nextNode.cluster) {
+    const nextNode = this.store.getActiveNodeOrNull();
+    if (!nextNode) return;
+    if (prevNode && prevNode.cluster !== nextNode.cluster) {
       this.vp.tx = 0;
       this.vp.ty = 0;
     }
     this.render(true);
     this.launchReticleTo(prevNode, nextNode);
-    this.callbacks.onNodeActivated?.(nextNode.id, prevNode.id);
+    this.callbacks.onNodeActivated?.(nextNode.id, prevNode?.id ?? null);
   }
 
   private handleTogglePin(): void {
-    const active = this.store.getActiveNode();
+    const active = this.store.getActiveNodeOrNull();
+    if (!active) return;
     const pinned = this.store.togglePin(active.id);
     this.render(false);
     this.callbacks.onToast(
@@ -830,7 +849,8 @@ export class LocalVisorView {
   }
 
   private handleToggleFold(): void {
-    const active = this.store.getActiveNode();
+    const active = this.store.getActiveNodeOrNull();
+    if (!active) return;
     const folded = this.store.toggleFold(active.id);
     this.render(false);
     this.callbacks.onToast(
@@ -844,7 +864,9 @@ export class LocalVisorView {
       this.render(false);
       return;
     }
-    this.linkFromId = this.store.getActiveNode().id;
+    const active = this.store.getActiveNodeOrNull();
+    if (!active) return;
+    this.linkFromId = active.id;
     this.hostEl.querySelector('.link-mode-banner')?.classList.add('show');
     this.renderDock();
   }
@@ -855,25 +877,53 @@ export class LocalVisorView {
   }
 
   private handleAutoGC(): void {
+    const active = this.store.getActiveNodeOrNull();
+    if (!active) return;
+    const victimSessionIds = this.store
+      .getClusterNodes(active.cluster)
+      .filter((n) => this.store.getNodeMetrics(n.id).ephemeral)
+      .map((n) => n.sessionId);
     const victims = this.store.runAutoGC();
     if (victims.length === 0) {
       this.callbacks.onToast('CLEAN // 当前扇区无 0 轮待定节点');
       return;
     }
-    const cur = this.store.getActiveNode();
+    if (victimSessionIds.length > 0) {
+      this.callbacks.onSessionsArchived?.(victimSessionIds);
+    }
+    const cur = this.store.getActiveNodeOrNull();
     this.render(true);
-    this.launchReticleTo(null, cur);
+    if (cur) this.launchReticleTo(null, cur);
     this.callbacks.onToast(`PURGED // 已清退 [${victims.join(', ')}]`);
   }
 
   private handlePruneBranch(): void {
-    const active = this.store.getActiveNode();
-    if (active.isRoot) return;
+    const active = this.store.getActiveNodeOrNull();
+    if (!active || active.isRoot) return;
+    const graphNodes = this.store.getGraph().nodes;
+    const toDelete = new Set<string>([active.id]);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const candidate of graphNodes) {
+        if (candidate.parent !== null && toDelete.has(candidate.parent) && !toDelete.has(candidate.id)) {
+          toDelete.add(candidate.id);
+          changed = true;
+        }
+      }
+    }
+    const removedSessionIds = graphNodes
+      .filter((n) => toDelete.has(n.id) && !n.isRoot)
+      .map((n) => n.sessionId);
+
     const removed = this.store.pruneActiveNode(active.id);
     if (removed.length === 0) return;
-    const cur = this.store.getActiveNode();
+    if (removedSessionIds.length > 0) {
+      this.callbacks.onSessionsArchived?.(removedSessionIds);
+    }
+    const cur = this.store.getActiveNodeOrNull();
     this.render(true);
-    this.launchReticleTo(null, cur);
+    if (cur) this.launchReticleTo(null, cur);
     this.callbacks.onToast(`EXCISED // 已切除【${active.id}】及下属分支 (${removed.length} 节点)`);
   }
 
@@ -897,9 +947,9 @@ export class LocalVisorView {
 
   private renderDrawerWafer(): void {
     const graph = this.store.getGraph();
-    const cur = this.store.getActiveNode();
+    const cur = this.store.getActiveNodeOrNull();
     const clusters = this.store.getClusters();
-    const bank = buildWaferBank(clusters, cur.cluster, graph.nodes, graph.edges);
+    const bank = buildWaferBank(clusters, cur?.cluster ?? '', graph.nodes, graph.edges);
 
     const statsEl = this.hostEl.querySelector('.sd-title-stats');
     if (statsEl) {
@@ -918,15 +968,15 @@ export class LocalVisorView {
             'populated',
             slot.isCurrent ? 'is-cur' : '',
             slot.hasBridge ? 'has-bridge' : '',
-            slot.hasPending ? 'has-pending' : '',
+            slot.hasPending || slot.cluster.signalLost ? 'has-pending' : '',
           ]
             .filter(Boolean)
             .join(' ');
-          return `<div class="${cls}" data-cid="${escapeHtml(slot.cluster.id)}" title="${escapeHtml(slot.cluster.code)} ${escapeHtml(slot.cluster.shortName)}"></div>`;
+          return `<div class="${cls}" data-cid="${escapeHtml(slot.cluster.id)}" title="${escapeHtml(slot.cluster.code)} ${escapeHtml(slot.cluster.shortName)}${slot.cluster.signalLost ? ' (丢失信号)' : ''}"></div>`;
         })
         .join('');
     }
-    this.previewWaferSlot(cur.cluster);
+    if (cur) this.previewWaferSlot(cur.cluster);
   }
 
   private previewWaferSlot(cid: string): void {
@@ -950,7 +1000,7 @@ export class LocalVisorView {
     const listEl = this.hostEl.querySelector('.sd-list');
     if (!listEl) return;
     const graph = this.store.getGraph();
-    const cur = this.store.getActiveNode();
+    const cur = this.store.getActiveNodeOrNull();
     const q = (this.hostEl.querySelector<HTMLInputElement>('.sd-search')?.value ?? '')
       .trim()
       .toLowerCase();
@@ -974,14 +1024,15 @@ export class LocalVisorView {
       .map((cl) => {
         const cNodes = this.store.getClusterNodes(cl.id);
         const brCnt = getClusterBridgePartners(cl.id, graph.nodes, graph.edges).size;
-        const isCur = cl.id === cur.cluster;
+        const isCur = cl.id === cur?.cluster;
         return `
           <div class="sd-item ${isCur ? 'is-cur' : ''}" data-cid="${escapeHtml(cl.id)}">
             <div class="sd-item-left">
-              <span class="sd-item-code mono">${escapeHtml(cl.code)}</span>
+              <span class="sd-item-code mono" style="${cl.signalLost ? 'color:var(--ch-decay);' : ''}">${escapeHtml(cl.code)}</span>
               <span class="sd-item-title">${escapeHtml(cl.shortName)} · ${escapeHtml(cl.rootId)}</span>
             </div>
             <div class="sd-item-meta mono">
+              ${cl.signalLost ? '<span style="color:var(--ch-decay); font-weight:900;">丢失信号</span>' : ''}
               ${brCnt > 0 ? `<span style="color:var(--ch-bridge)">${bridgeIconHtml('#ff881a')} ${brCnt}</span>` : ''}
               <span>${cNodes.length}N</span>
             </div>
@@ -1070,7 +1121,11 @@ export class LocalVisorView {
     const cssH = Math.max(240, rect.height || 500);
     const { txEff, tyEff } = this.getCameraOffsets(cssW, cssH);
 
-    const cur = this.store.getActiveNode();
+    const cur = this.store.getActiveNodeOrNull();
+    if (!cur) {
+      readoutEl.innerHTML = `<div class="vcr-line-1">STANDBY // 0 SECTORS</div><div class="vcr-line-2">TARGET [NONE]</div><div class="vcr-line-3">STATE: UNBOUND</div>`;
+      return;
+    }
     const targetWX = this.pointer.insideLocal ? this.pointer.wx : this.reticle.x;
     const targetWY = this.pointer.insideLocal ? this.pointer.wy : this.reticle.y;
 
@@ -1143,7 +1198,33 @@ export class LocalVisorView {
   }
 
   private renderDock(): void {
-    const cur = this.store.getActiveNode();
+    const cur = this.store.getActiveNodeOrNull();
+    const prevBtn = this.hostEl.querySelector<HTMLButtonElement>('.prev-shell-btn');
+    const prevLbl = this.hostEl.querySelector('.prev-shell-lbl');
+    const captionEl = this.hostEl.querySelector('.transfer-caption');
+    const statsEl = this.hostEl.querySelector('.transfer-stats');
+    const nameEl = this.hostEl.querySelector('.dock-big-name');
+    const codeEl = this.hostEl.querySelector('.dock-code');
+    const subEl = this.hostEl.querySelector('.dock-sub');
+    const badgeEl = this.hostEl.querySelector('.dock-badge');
+    const keysEl = this.hostEl.querySelector('.editorial-keys');
+
+    if (!cur) {
+      if (prevBtn) prevBtn.disabled = true;
+      if (prevLbl) prevLbl.textContent = '待机';
+      if (captionEl) captionEl.textContent = 'STANDBY // 当前工作区尚未 CORTEX 化';
+      if (statsEl) statsEl.textContent = '0条';
+      if (nameEl) nameEl.textContent = '未建区';
+      if (codeEl) codeEl.textContent = '[--]';
+      if (subEl) subEl.textContent = '点击对话框下方「CORTEX 图谱」创建知识区并选词定根';
+      if (badgeEl) {
+        badgeEl.textContent = 'STANDBY';
+        badgeEl.className = 'dock-badge mono';
+      }
+      if (keysEl) keysEl.innerHTML = '';
+      return;
+    }
+
     const cl = this.store.getCluster(cur.cluster);
     const metrics = this.store.getNodeMetrics(cur.id);
     const isCompact = this.currentTier === 'sm' || this.currentTier === 'xs';
@@ -1153,9 +1234,6 @@ export class LocalVisorView {
     ).length;
 
     const prevNode = this.store.getPrevVisitedNode();
-    const prevBtn = this.hostEl.querySelector<HTMLButtonElement>('.prev-shell-btn');
-    const prevLbl = this.hostEl.querySelector('.prev-shell-lbl');
-    const captionEl = this.hostEl.querySelector('.transfer-caption');
     if (prevBtn && prevLbl && captionEl) {
       if (prevNode) {
         prevBtn.disabled = false;
@@ -1164,34 +1242,34 @@ export class LocalVisorView {
       } else {
         prevBtn.disabled = true;
         prevLbl.textContent = '起始点';
-        captionEl.textContent = `MOUNTED // [${cl?.code ?? cur.cluster} ${cur.id}]`;
+        captionEl.textContent = cl?.signalLost
+          ? `SIGNAL LOST // [${cl.code} ${cur.id}]`
+          : `MOUNTED // [${cl?.code ?? cur.cluster} ${cur.id}]`;
       }
     }
 
-    const statsEl = this.hostEl.querySelector('.transfer-stats');
     if (statsEl) statsEl.textContent = `${metrics.messageCount}条 · ~${metrics.tokenEstimate}t`;
 
-    const nameEl = this.hostEl.querySelector('.dock-big-name');
-    const codeEl = this.hostEl.querySelector('.dock-code');
-    const subEl = this.hostEl.querySelector('.dock-sub');
-    const badgeEl = this.hostEl.querySelector('.dock-badge');
     if (nameEl) nameEl.textContent = cur.id;
     if (codeEl) codeEl.textContent = `[${cur.code}]`;
     if (subEl) {
-      subEl.textContent = `L${metrics.depth} · ${cur.userTurns}轮(${metrics.messageCount}条) · 下级:${metrics.childrenCount} · 跨区:${metrics.crossCount}`;
+      subEl.textContent = cl?.signalLost
+        ? `L${metrics.depth} · 根会话已删除 · 过去会话无法返回（只读拓扑）`
+        : `L${metrics.depth} · ${cur.userTurns}轮(${metrics.messageCount}条) · 下级:${metrics.childrenCount} · 跨区:${metrics.crossCount}`;
     }
     if (badgeEl) {
-      badgeEl.textContent = cur.isRoot
-        ? 'ORIGIN'
-        : metrics.ephemeral
-          ? '0轮待定'
-          : `存活·${cur.userTurns}T`;
-      badgeEl.className = `dock-badge mono ${cur.isRoot ? 'root' : metrics.ephemeral ? 'ephem' : 'solid'}`;
+      badgeEl.textContent = cl?.signalLost
+        ? '丢失信号'
+        : cur.isRoot
+          ? 'ORIGIN'
+          : metrics.ephemeral
+            ? '0轮待定'
+            : `存活·${cur.userTurns}T`;
+      badgeEl.className = `dock-badge mono ${cl?.signalLost ? 'ephem' : cur.isRoot ? 'root' : metrics.ephemeral ? 'ephem' : 'solid'}`;
     }
 
-    const keysEl = this.hostEl.querySelector('.editorial-keys');
     if (keysEl) {
-      const showPinKey = !cur.isRoot && cur.userTurns === 0;
+      const showPinKey = !cur.isRoot && cur.userTurns === 0 && !cl?.signalLost;
       keysEl.innerHTML = [
         showPinKey
           ? `<button type="button" class="ed-key k-bio" data-act="pin">${cur.pinned ? '✓已固' : isCompact ? '固化' : '钉住固化'}</button>`
@@ -1199,9 +1277,13 @@ export class LocalVisorView {
         metrics.childrenCount > 0
           ? `<button type="button" class="ed-key" data-act="fold">${cur.folded ? (isCompact ? '▼解封' : '▼ 解封下级') : isCompact ? '▲封装' : '▲ 封装下级'}</button>`
           : '',
-        `<button type="button" class="ed-key k-acid ${this.linkFromId ? 'active' : ''}" data-act="link">${this.linkFromId ? '选目标…' : isCompact ? '+连线' : '+ 手动连线'}</button>`,
-        `<button type="button" class="ed-key k-decay" data-act="gc">${isCompact ? `清0轮(${ephemCount})` : `清退0轮(${ephemCount})`}</button>`,
-        !cur.isRoot
+        !cl?.signalLost
+          ? `<button type="button" class="ed-key k-acid ${this.linkFromId ? 'active' : ''}" data-act="link">${this.linkFromId ? '选目标…' : isCompact ? '+连线' : '+ 手动连线'}</button>`
+          : '',
+        !cl?.signalLost
+          ? `<button type="button" class="ed-key k-decay" data-act="gc">${isCompact ? `清0轮(${ephemCount})` : `清退0轮(${ephemCount})`}</button>`
+          : '',
+        !cur.isRoot && !cl?.signalLost
           ? `<button type="button" class="ed-key k-decay" data-act="prune">${isCompact ? '×切除' : '× 切除分支'}</button>`
           : '',
       ].join('');
@@ -1210,11 +1292,45 @@ export class LocalVisorView {
 
   render(withLockFlash: boolean): void {
     const graph = this.store.getGraph();
-    const cur = this.store.getActiveNode();
+    const cur = this.store.getActiveNodeOrNull();
+    const clusters = this.store.getClusters();
+    const stageEl = this.getStageElement();
+    const signalBanner = this.hostEl.querySelector<HTMLElement>('.signal-lost-banner');
+
+    if (!cur) {
+      const mehCode = this.hostEl.querySelector('.meh-code');
+      const mehSlot = this.hostEl.querySelector('.meh-slot-idx');
+      const mehSlogan = this.hostEl.querySelector('.meh-slogan');
+      const mehTel = this.hostEl.querySelector('.meh-telemetry');
+      const fullBtn = this.hostEl.querySelector('.meh-btn.full');
+      const stampMount = this.hostEl.querySelector('.stamp-mount');
+      const stampTok = this.hostEl.querySelector('.stamp-ctx-tok');
+      if (mehCode) mehCode.textContent = 'C-00';
+      if (mehSlot) mehSlot.textContent = '00 / 0';
+      if (mehSlogan) mehSlogan.textContent = 'STANDBY // 尚未 CORTEX 化';
+      if (mehTel) mehTel.textContent = '0节点 · 0待定 · 0跨区';
+      if (fullBtn) fullBtn.textContent = '星域(0)↗';
+      if (stampMount) stampMount.textContent = 'MOUNT // .dsh-knowledge (0 SECTORS)';
+      if (stampTok) stampTok.textContent = '~0';
+      stageEl?.classList.remove('signal-lost');
+      signalBanner?.classList.remove('show');
+      this.renderDock();
+      const svg = this.hostEl.querySelector<SVGSVGElement>('.local-graph-svg');
+      if (svg) {
+        svg.innerHTML = `
+          <text x="50%" y="46%" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" font-weight="900" fill="#c8ff00">CORTEX.CV // STANDBY</text>
+          <text x="50%" y="54%" text-anchor="middle" font-family="PingFang SC, Microsoft YaHei" font-size="11" fill="#8297a8">点击对话框下方「CORTEX 图谱」创建知识区并选词定根</text>
+        `;
+      }
+      this.syncVernierAndReadout();
+      return;
+    }
+
     const cl = this.store.getCluster(cur.cluster);
     if (!cl) return;
 
-    const clusters = this.store.getClusters();
+    stageEl?.classList.toggle('signal-lost', cl.signalLost === true);
+    signalBanner?.classList.toggle('show', cl.signalLost === true);
     const clusterNodes = this.store.getClusterNodes(cur.cluster);
     const visibleNodes = clusterNodes.filter(
       (n) => !this.store.getNodeMetrics(n.id).hiddenByFold,
@@ -1271,7 +1387,6 @@ export class LocalVisorView {
 
     if (this.currentTier === 'spine') return;
 
-    const stageEl = this.getStageElement();
     const svg = this.hostEl.querySelector<SVGSVGElement>('.local-graph-svg');
     if (!stageEl || !svg) return;
 

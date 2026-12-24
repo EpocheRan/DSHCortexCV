@@ -818,6 +818,43 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
 }
 .cortex-term-tip.show { opacity: 1; }
 
+/* Signal Lost & Sector Deletion UI */
+.signal-lost-banner {
+  position: absolute; top: 18px; left: 22px; right: 10px; z-index: 22;
+  display: none; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 5px 9px; background: rgba(34, 6, 12, 0.94);
+  border: 1px solid var(--ch-decay); border-left: 3px solid var(--ch-decay);
+  color: #ffd0d6; font-size: 8.5px; font-weight: 800; pointer-events: none;
+}
+.signal-lost-banner.show { display: flex; }
+.bio-visor-stage.signal-lost svg.local-graph-svg {
+  filter: saturate(0.45) contrast(1.04);
+}
+.gls-insp-actions {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 4px;
+}
+.gls-del-btn {
+  border: 1px solid var(--ch-decay); background: rgba(255, 51, 75, 0.1);
+  color: var(--ch-decay); font-size: 8.5px; font-weight: 900;
+  padding: 4px 9px; cursor: pointer;
+}
+.gls-del-btn:hover { background: var(--ch-decay); color: #05080b; }
+.gls-del-confirm {
+  border: 1px solid var(--ch-decay); background: var(--ch-decay);
+  color: #05080b; font-size: 8.5px; font-weight: 900;
+  padding: 4px 10px; cursor: pointer;
+}
+.gls-del-cancel {
+  border: 1px solid var(--cv-line-mid); background: #0a1016;
+  color: var(--cv-ink-sec); font-size: 8.5px; font-weight: 800;
+  padding: 4px 8px; cursor: pointer;
+}
+.gls-signal-lost-pill {
+  display: inline-flex; align-items: center; gap: 5px;
+  border: 1px solid var(--ch-decay); background: rgba(255, 51, 75, 0.14);
+  color: #ffb3bc; font-size: 8.5px; font-weight: 900; padding: 4px 9px;
+}
+
 /* Toast */
 .crt-toast {
   position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%) translateY(10px);

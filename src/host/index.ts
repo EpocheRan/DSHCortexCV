@@ -5,7 +5,7 @@ import {
   type SessionTranscript,
   type WorkspaceGraph,
 } from '../contracts/graph.schema.js';
-import { createEmptyWorkspace } from '../core/seed.js';
+import { createBlankWorkspace } from '../core/seed.js';
 import { CortexStore } from '../core/store.js';
 import {
   runConceptExtractPrompt,
@@ -30,7 +30,22 @@ export interface CortexHostConfig {
 export interface CortexHostController {
   readonly adapter: DshSessionHostAdapter;
   getSnapshot(sessionMeta?: { sessionId?: string; title?: string }): Promise<HostGraphSnapshot>;
-  resetWorkspace(sessionMeta?: { sessionId?: string; title?: string }): Promise<HostGraphSnapshot>;
+  resetWorkspace(): Promise<HostGraphSnapshot>;
+  cortexifySession(params: {
+    sessionId: string;
+    rootTerm: string;
+    title?: string;
+  }): Promise<{ clusterId: string; rootNodeId: string; snapshot: HostGraphSnapshot }>;
+  deleteSector(clusterId: string): Promise<{
+    deleted: boolean;
+    archivedSessionIds: string[];
+    snapshot: HostGraphSnapshot;
+  }>;
+  archiveSessions(sessionIds: readonly string[]): Promise<string[]>;
+  handleExternalSessionArchived(sessionId: string): Promise<{
+    signalLostClusterId?: string;
+    archivedChildSessionIds: string[];
+  }>;
   saveSnapshot(
     graph: WorkspaceGraph,
     transcripts: Readonly<Record<string, SessionTranscript>>,
@@ -38,6 +53,7 @@ export interface CortexHostController {
   spawnChildNode(params: {
     term: string;
     spawnKind: string;
+    parentNodeId?: string;
     sourceExcerpt?: string;
   }): Promise<{
     nodeId: string;
@@ -68,42 +84,92 @@ export function createCortexHostController(
     return storePromise;
   };
 
+  const buildSnapshot = (store: CortexStore): HostGraphSnapshot => {
+    const { graph, transcripts } = store.getSnapshot();
+    return assertValidHostGraphSnapshot({
+      graph,
+      transcripts,
+      hostCapabilities: { ...adapter.capabilities },
+    });
+  };
+
   return {
     adapter,
 
     async getSnapshot(sessionMeta): Promise<HostGraphSnapshot> {
       const store = await ensureStore();
+      // Never passively auto-create sectors for ordinary sessions; only focus if already cortexified.
       if (sessionMeta?.sessionId) {
-        const beforeCount = store.getGraph().nodes.length;
-        const beforeActive = store.getActiveNode().id;
-        store.bindOrCreateSessionOrigin(sessionMeta.sessionId, sessionMeta.title);
-        if (
-          store.getGraph().nodes.length !== beforeCount ||
-          store.getActiveNode().id !== beforeActive
-        ) {
-          const updated = store.getSnapshot();
-          await adapter.persistSnapshot(updated.graph, updated.transcripts);
+        const existing = store.getNodeBySessionId(sessionMeta.sessionId);
+        if (existing) {
+          store.teleportTo(existing.id);
         }
       }
-      const { graph, transcripts } = store.getSnapshot();
-      return assertValidHostGraphSnapshot({
-        graph,
-        transcripts,
-        hostCapabilities: { ...adapter.capabilities },
-      });
+      return buildSnapshot(store);
     },
 
-    async resetWorkspace(sessionMeta): Promise<HostGraphSnapshot> {
+    async resetWorkspace(): Promise<HostGraphSnapshot> {
       const store = await ensureStore();
       const wsId = store.getGraph().workspaceId;
-      const fresh = createEmptyWorkspace(wsId, sessionMeta);
+      // Archive derived child sessions before clearing graph
+      const childSessionIds = store
+        .getGraph()
+        .nodes.filter((n) => !n.isRoot)
+        .map((n) => n.sessionId);
+      if (childSessionIds.length > 0) {
+        await adapter.archiveSessions(childSessionIds);
+      }
+      const fresh = createBlankWorkspace(wsId);
       store.hydrate(fresh.graph, fresh.transcripts);
       await adapter.persistSnapshot(fresh.graph, fresh.transcripts);
-      return assertValidHostGraphSnapshot({
-        graph: fresh.graph,
-        transcripts: fresh.transcripts,
-        hostCapabilities: { ...adapter.capabilities },
-      });
+      return buildSnapshot(store);
+    },
+
+    async cortexifySession({ sessionId, rootTerm, title }) {
+      const store = await ensureStore();
+      const res = store.cortexifySession(sessionId, rootTerm, title);
+      const updated = store.getSnapshot();
+      await adapter.persistSnapshot(updated.graph, updated.transcripts);
+      return {
+        clusterId: res.cluster.id,
+        rootNodeId: res.rootNode.id,
+        snapshot: buildSnapshot(store),
+      };
+    },
+
+    async deleteSector(clusterId) {
+      const store = await ensureStore();
+      const removed = store.deleteSector(clusterId);
+      if (!removed) {
+        return { deleted: false, archivedSessionIds: [], snapshot: buildSnapshot(store) };
+      }
+      const archivedSessionIds = await adapter.archiveSessions(removed.childSessionIds);
+      const updated = store.getSnapshot();
+      await adapter.persistSnapshot(updated.graph, updated.transcripts);
+      return {
+        deleted: true,
+        archivedSessionIds,
+        snapshot: buildSnapshot(store),
+      };
+    },
+
+    async archiveSessions(sessionIds) {
+      return adapter.archiveSessions(sessionIds);
+    },
+
+    async handleExternalSessionArchived(sessionId) {
+      const store = await ensureStore();
+      const hit = store.markSectorSignalLostByRootSession(sessionId);
+      if (!hit) {
+        return { archivedChildSessionIds: [] };
+      }
+      const archivedChildSessionIds = await adapter.archiveSessions(hit.childSessionIds);
+      const updated = store.getSnapshot();
+      await adapter.persistSnapshot(updated.graph, updated.transcripts);
+      return {
+        signalLostClusterId: hit.cluster.id,
+        archivedChildSessionIds,
+      };
     },
 
     async saveSnapshot(graph, transcripts): Promise<void> {
@@ -112,10 +178,12 @@ export function createCortexHostController(
       await adapter.persistSnapshot(graph, transcripts);
     },
 
-    async spawnChildNode({ term, spawnKind, sourceExcerpt }) {
+    async spawnChildNode({ term, spawnKind, parentNodeId, sourceExcerpt }) {
       const store = await ensureStore();
-      const parent = store.getActiveNode();
+      const parent =
+        (parentNodeId ? store.getNode(parentNodeId) : undefined) ?? store.getActiveNode();
       const cluster = store.getCluster(parent.cluster);
+      const rootNode = cluster ? store.getNode(cluster.rootId) : undefined;
       const anchor = await runOriginAnchorPrompt(
         {
           parentNodeTitle: parent.title,
@@ -126,8 +194,14 @@ export function createCortexHostController(
         adapter.getLlmInvoker(),
       );
 
+      // Attach derived child session directly beneath the root session (DSH sidechat requires non-side parent)
+      const forkSourceSessionId =
+        rootNode && !rootNode.sessionId.startsWith('sess-')
+          ? rootNode.sessionId
+          : parent.sessionId;
+
       const { sessionId } = await adapter.createChildSession({
-        parentSessionId: parent.sessionId,
+        parentSessionId: forkSourceSessionId,
         title: term,
         anchorSystem: anchor.rendered.system,
         anchorUser: anchor.rendered.user,
@@ -136,6 +210,7 @@ export function createCortexHostController(
       const result = store.spawnOrTeleport({
         term,
         spawnKind,
+        parentNodeId: parent.id,
         sessionId,
         initialAssistantText: anchor.responseText,
       });
@@ -148,11 +223,7 @@ export function createCortexHostController(
         nodeId: result.node.id,
         sessionId: result.node.sessionId,
         anchor,
-        snapshot: assertValidHostGraphSnapshot({
-          graph,
-          transcripts,
-          hostCapabilities: { ...adapter.capabilities },
-        }),
+        snapshot: buildSnapshot(store),
       };
     },
 
@@ -336,11 +407,34 @@ export function apply(
                 return jsonResponse({ ok: true, workspaceRoot: meta.root, snapshot });
               }
               case 'reset': {
-                const snapshot = await ctrl.resetWorkspace({
-                  ...(sessionId ? { sessionId } : {}),
+                const snapshot = await ctrl.resetWorkspace();
+                return jsonResponse({ ok: true, workspaceRoot: meta.root, snapshot });
+              }
+              case 'cortexify': {
+                if (!sessionId) {
+                  return jsonResponse({ ok: false, error: 'Missing sessionId' }, 400);
+                }
+                const rootTerm = typeof body.rootTerm === 'string' ? body.rootTerm : '';
+                const result = await ctrl.cortexifySession({
+                  sessionId,
+                  rootTerm,
                   ...(meta.title ? { title: meta.title } : {}),
                 });
-                return jsonResponse({ ok: true, workspaceRoot: meta.root, snapshot });
+                return jsonResponse({ ok: true, workspaceRoot: meta.root, result });
+              }
+              case 'delete-sector': {
+                const clusterId = typeof body.clusterId === 'string' ? body.clusterId : '';
+                if (!clusterId) {
+                  return jsonResponse({ ok: false, error: 'Missing clusterId' }, 400);
+                }
+                const result = await ctrl.deleteSector(clusterId);
+                return jsonResponse({ ok: true, workspaceRoot: meta.root, result });
+              }
+              case 'archive-sessions': {
+                const rawIds = Array.isArray(body.sessionIds) ? body.sessionIds : [];
+                const sessionIds = rawIds.filter((x): x is string => typeof x === 'string');
+                const archived = await ctrl.archiveSessions(sessionIds);
+                return jsonResponse({ ok: true, archived });
               }
               case 'save': {
                 const graph = assertValidWorkspaceGraph(body.graph);
@@ -358,11 +452,14 @@ export function apply(
               case 'spawn': {
                 const term = typeof body.term === 'string' ? body.term : '';
                 const spawnKind = typeof body.spawnKind === 'string' ? body.spawnKind : '点词分化';
+                const parentNodeId =
+                  typeof body.parentNodeId === 'string' ? body.parentNodeId : undefined;
                 const sourceExcerpt =
                   typeof body.sourceExcerpt === 'string' ? body.sourceExcerpt : undefined;
                 const result = await ctrl.spawnChildNode({
                   term,
                   spawnKind,
+                  ...(parentNodeId ? { parentNodeId } : {}),
                   ...(sourceExcerpt ? { sourceExcerpt } : {}),
                 });
                 return jsonResponse({ ok: true, result });
@@ -397,6 +494,28 @@ export function apply(
       });
       return typeof dispose === 'function' ? dispose : undefined;
     }, 'dsh-cortex-cv: api route');
+  });
+
+  // Listen for native DSH session archival: if a CORTEX root session is deleted/archived,
+  // archive all derived child sessions and mark the sector SIGNAL LOST while preserving graph nodes.
+  ctx.on?.('workspace/session-archived', (rawReq: unknown) => {
+    const req = rawReq as { sessionId?: string } | undefined;
+    const archivedSessionId = req?.sessionId;
+    if (!archivedSessionId || typeof archivedSessionId !== 'string') return;
+    void (async () => {
+      try {
+        const meta = await resolveSessionMeta(ctx, archivedSessionId, defaultWorkspaceRoot);
+        const targetControllers = new Set<CortexHostController>([
+          getControllerForRoot(meta.root),
+          ...controllersByRoot.values(),
+        ]);
+        for (const ctrl of targetControllers) {
+          await ctrl.handleExternalSessionArchived(archivedSessionId);
+        }
+      } catch {
+        // Non-fatal background archival sync
+      }
+    })();
   });
 
   ctx.logger?.info?.(`dsh-cortex-cv: host plugin ready (route ${CORTEX_API_ROUTE})`);

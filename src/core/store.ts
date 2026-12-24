@@ -31,7 +31,9 @@ export interface CortexStoreChangeEvent {
     | 'gc'
     | 'prune'
     | 'cluster-fold'
-    | 'sector-create';
+    | 'sector-create'
+    | 'sector-delete'
+    | 'signal-lost';
   readonly prevNodeId?: string | null;
   readonly activeNodeId: string;
   readonly affectedIds?: readonly string[];
@@ -267,12 +269,159 @@ export class CortexStore {
     return createdRoot;
   }
 
+  hasNodes(): boolean {
+    return this.graph.nodes.length > 0;
+  }
+
+  getActiveNodeOrNull(): GraphNode | null {
+    if (this.graph.nodes.length === 0) return null;
+    return this.getNode(this.graph.activeNodeId) ?? this.graph.nodes[0] ?? null;
+  }
+
   getActiveNode(): GraphNode {
-    const active = this.getNode(this.graph.activeNodeId) ?? this.graph.nodes[0];
+    const active = this.getActiveNodeOrNull();
     if (!active) {
       throw new Error('WorkspaceGraph has no nodes');
     }
     return active;
+  }
+
+  isSessionCortexified(sessionId: string | undefined): boolean {
+    if (!sessionId) return false;
+    return this.getNodeBySessionId(sessionId) !== undefined;
+  }
+
+  getRootSectorForSession(sessionId: string | undefined): {
+    cluster: SectorCluster;
+    rootNode: GraphNode;
+    childCount: number;
+  } | null {
+    if (!sessionId) return null;
+    const node = this.getNodeBySessionId(sessionId);
+    if (!node || !node.isRoot) return null;
+    const cluster = this.graph.clusters[node.cluster];
+    if (!cluster) return null;
+    const childCount = Math.max(0, this.getClusterNodes(cluster.id).length - 1);
+    return { cluster, rootNode: node, childCount };
+  }
+
+  cortexifySession(
+    sessionId: string,
+    rawRootTerm: string,
+    rawTitle?: string,
+  ): { cluster: SectorCluster; rootNode: GraphNode; created: boolean } {
+    const existing = this.getNodeBySessionId(sessionId);
+    if (existing) {
+      const existingCl = this.graph.clusters[existing.cluster];
+      if (existingCl) {
+        this.teleportTo(existing.id);
+        return { cluster: existingCl, rootNode: existing, created: false };
+      }
+    }
+
+    const cleanTerm =
+      extractKnowledgeNodeName(rawRootTerm) ||
+      rawRootTerm.trim().slice(0, 14) ||
+      extractKnowledgeNodeName(rawTitle) ||
+      '未命名主题';
+    const shortName = cleanTerm.length > 8 ? cleanTerm.slice(0, 8) : cleanTerm;
+
+    const cl = this.createSector(cleanTerm, shortName, 'TOPIC');
+    const rootNode = this.getNode(cl.rootId)!;
+    const oldSessionId = rootNode.sessionId;
+    rootNode.sessionId = sessionId;
+    if (rawTitle && rawTitle.trim()) {
+      rootNode.title = rawTitle.trim();
+    }
+    const oldTr = this.transcripts.get(oldSessionId);
+    this.transcripts.delete(oldSessionId);
+    this.transcripts.set(
+      sessionId,
+      oldTr ? { ...oldTr, sessionId } : { sessionId, messages: [] },
+    );
+
+    this.emit({
+      kind: 'sector-create',
+      activeNodeId: rootNode.id,
+      affectedIds: [cl.id, rootNode.id],
+    });
+    return { cluster: cl, rootNode, created: true };
+  }
+
+  deleteSector(clusterId: string): {
+    deletedClusterId: string;
+    removedNodeIds: string[];
+    childSessionIds: string[];
+    rootSessionId: string | null;
+  } | null {
+    const cl = this.graph.clusters[clusterId];
+    if (!cl) return null;
+
+    const sectorNodes = this.getClusterNodes(clusterId);
+    const removedIds = new Set(sectorNodes.map((n) => n.id));
+    let rootSessionId: string | null = null;
+    const childSessionIds: string[] = [];
+
+    for (const n of sectorNodes) {
+      if (n.isRoot) rootSessionId = n.sessionId;
+      else childSessionIds.push(n.sessionId);
+      this.transcripts.delete(n.sessionId);
+    }
+
+    delete this.graph.clusters[clusterId];
+    this.graph.nodes = this.graph.nodes.filter((n) => !removedIds.has(n.id));
+    this.graph.edges = this.graph.edges.filter(
+      (e) => !removedIds.has(e.from) && !removedIds.has(e.to),
+    );
+
+    if (this.prevVisitedNodeId && removedIds.has(this.prevVisitedNodeId)) {
+      this.prevVisitedNodeId = null;
+    }
+    if (removedIds.has(this.graph.activeNodeId) || !this.getNode(this.graph.activeNodeId)) {
+      this.graph.activeNodeId = this.graph.nodes[0]?.id ?? '';
+    }
+
+    const removedNodeIds = [...removedIds];
+    this.emit({
+      kind: 'sector-delete',
+      activeNodeId: this.graph.activeNodeId,
+      affectedIds: [clusterId, ...removedNodeIds],
+    });
+
+    return {
+      deletedClusterId: clusterId,
+      removedNodeIds,
+      childSessionIds,
+      rootSessionId,
+    };
+  }
+
+  markSectorSignalLostByRootSession(rootSessionId: string): {
+    cluster: SectorCluster;
+    childSessionIds: string[];
+  } | null {
+    const rootNode = this.graph.nodes.find(
+      (n) => n.isRoot && n.sessionId === rootSessionId,
+    );
+    if (!rootNode) return null;
+    const cl = this.graph.clusters[rootNode.cluster];
+    if (!cl) return null;
+
+    const childSessionIds = this.getClusterNodes(cl.id)
+      .filter((n) => !n.isRoot)
+      .map((n) => n.sessionId);
+
+    if (cl.signalLost) {
+      return { cluster: cl, childSessionIds };
+    }
+
+    cl.signalLost = true;
+    this.emit({
+      kind: 'signal-lost',
+      activeNodeId: this.graph.activeNodeId,
+      affectedIds: [cl.id, rootNode.id],
+    });
+    return { cluster: cl, childSessionIds };
   }
 
   getPrevVisitedNode(): GraphNode | null {
@@ -425,6 +574,12 @@ export class CortexStore {
     if (existing) {
       this.teleportTo(existing.id);
       return { created: false, node: existing, prevNodeId: prev.id };
+    }
+
+    // Refuse spawning inside a signal-lost (archived root) sector
+    const parentCluster = this.graph.clusters[prev.cluster];
+    if (parentCluster?.signalLost) {
+      return { created: false, node: prev, prevNodeId: prev.id };
     }
 
     // Unfold parent if it was collapsed so the new child is immediately visible

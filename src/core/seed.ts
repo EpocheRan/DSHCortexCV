@@ -631,6 +631,18 @@ export function createSeedWorkspace(workspaceId = 'dsh-explore'): SeedWorkspaceB
   return { graph, transcripts };
 }
 
+export function createBlankWorkspace(workspaceId = 'dsh-live'): SeedWorkspaceBundle {
+  const graph = assertValidWorkspaceGraph({
+    version: 1,
+    workspaceId,
+    activeNodeId: '',
+    clusters: {},
+    nodes: [],
+    edges: [],
+  });
+  return { graph, transcripts: {} };
+}
+
 export function createEmptyWorkspace(
   workspaceId = 'dsh-live',
   initial?: { readonly sessionId?: string; readonly title?: string },

@@ -13,6 +13,7 @@ import {
   buildWaferBank,
   clampLeftPaneWidth,
   clampRightPaneWidth,
+  createBlankWorkspace,
   createCortexHostController,
   createEmptyWorkspace,
   createSeedWorkspace,
@@ -169,4 +170,98 @@ test('Stage 1: knowledge node naming strips question fillers & upgrades generic 
   store.bindOrCreateSessionOrigin('dsh-sess-1', '大型青贮牧场的定义和含义');
   assert.equal(store.getActiveNode().id, '大型青贮牧场');
   assert.equal(store.getCluster('c1')?.rootId, '大型青贮牧场');
+});
+
+test('Stage 1: explicit cortexify, child badge count, root archive signal-lost, and sector deletion', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cortex-cv-lifecycle-'));
+  try {
+    const archivedIds = [];
+    const forkedCalls = [];
+    let forkSeq = 1;
+    const mockCtx = {
+      get(serviceName) {
+        if (serviceName === 'sessionController') {
+          return {
+            async fork(req) {
+              forkedCalls.push(req);
+              return { sessionId: `dsh-child-sess-${forkSeq++}` };
+            },
+            async rename() {
+              return { ok: true };
+            },
+          };
+        }
+        if (serviceName === 'workspaceRegistry') {
+          return {
+            async archiveSession(sid) {
+              archivedIds.push(sid);
+            },
+          };
+        }
+        return undefined;
+      },
+    };
+
+    const adapter = new CordisDshHostAdapter(mockCtx, tmpDir);
+    const controller = createCortexHostController(adapter);
+
+    // 1. Fresh DSH workspace starts blank (0 sectors); passive getSnapshot never auto-cortexifies
+    const initSnap = await controller.getSnapshot({ sessionId: 'dsh-root-99', title: '普通会话' });
+    assert.equal(initSnap.graph.nodes.length, 0);
+    assert.equal(Object.keys(initSnap.graph.clusters).length, 0);
+
+    // 2. Explicit cortexify creates C-01 with user-picked root term
+    const ctxRes = await controller.cortexifySession({
+      sessionId: 'dsh-root-99',
+      rootTerm: '大型青贮牧场',
+      title: '什么是大型青贮牧场？',
+    });
+    assert.equal(ctxRes.rootNodeId, '大型青贮牧场');
+    assert.equal(ctxRes.snapshot.graph.nodes.length, 1);
+
+    // 3. Spawning 2 children forks real DSH side sessions under root session
+    const c1 = await controller.spawnChildNode({
+      term: '青贮',
+      spawnKind: '点词分化',
+      parentNodeId: '大型青贮牧场',
+    });
+    const c2 = await controller.spawnChildNode({
+      term: '万头牧场',
+      spawnKind: '点词分化',
+      parentNodeId: '大型青贮牧场',
+    });
+    assert.equal(c1.sessionId, 'dsh-child-sess-1');
+    assert.equal(c2.sessionId, 'dsh-child-sess-2');
+    assert.equal(forkedCalls.length, 2);
+    assert.equal(forkedCalls[0].origin, 'side');
+    assert.equal(forkedCalls[0].sessionId, 'dsh-root-99');
+
+    // Verify root session badge info reports 2 child sessions
+    const verifyStore = new CortexStore(c2.snapshot.graph, c2.snapshot.transcripts);
+    assert.equal(verifyStore.isSessionCortexified('dsh-root-99'), true);
+    assert.equal(verifyStore.isSessionCortexified('dsh-unregistered'), false);
+    assert.equal(verifyStore.getRootSectorForSession('dsh-root-99')?.childCount, 2);
+
+    // 4. Deleting/archiving root session in DSH archives all child sessions, keeps all nodes, marks signalLost
+    const lost = await controller.handleExternalSessionArchived('dsh-root-99');
+    assert.equal(lost.signalLostClusterId, ctxRes.clusterId);
+    assert.deepEqual(lost.archivedChildSessionIds, ['dsh-child-sess-1', 'dsh-child-sess-2']);
+    assert.deepEqual(archivedIds, ['dsh-child-sess-1', 'dsh-child-sess-2']);
+
+    const afterLostSnap = await controller.getSnapshot();
+    assert.equal(afterLostSnap.graph.nodes.length, 3);
+    assert.equal(afterLostSnap.graph.clusters[ctxRes.clusterId]?.signalLost, true);
+
+    // 5. Deleting sector from Macro Array removes sector & nodes cleanly
+    const delRes = await controller.deleteSector(ctxRes.clusterId);
+    assert.equal(delRes.deleted, true);
+    assert.equal(delRes.snapshot.graph.nodes.length, 0);
+    assert.equal(Object.keys(delRes.snapshot.graph.clusters).length, 0);
+
+    // Also verify createBlankWorkspace satisfies TypeBox schema
+    const blank = createBlankWorkspace('blank-check');
+    assertValidWorkspaceGraph(blank.graph);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });
