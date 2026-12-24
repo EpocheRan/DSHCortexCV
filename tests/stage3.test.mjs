@@ -1,15 +1,23 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 
 import {
   ConceptBranchController,
+  CordisDshHostAdapter,
   CortexStore,
   TREE_LEVEL_H,
   TREE_SLOT_W,
   computeTidyClusterLayout,
+  createCortexHostController,
   createEmptyWorkspace,
   createSeedWorkspace,
+  fallbackExtractConcepts,
+  isValidDomainTerm,
   renderHighlightedTextHtml,
+  runConceptExtractPrompt,
   segmentHighlightedText,
 } from '../dist/index.js';
 
@@ -198,5 +206,196 @@ test('Stage 3: message-scoped parent attribution spawns L1 siblings symmetricall
   }
   for (const t of terms) {
     assert.equal(layout.get(t).ly - rootPos.ly, TREE_LEVEL_H);
+  }
+});
+
+test('Stage 3: domain noun gatekeeper rejects clauses/meta headings and respects zero-noise LLM empty array', async () => {
+  // Clauses, process titles, generic fillers, and local camelCase vars MUST be rejected
+  const badTerms = [
+    '在正文中原文出现',
+    '第一阶段',
+    '自动返回激活',
+    '先落盘再归档',
+    '不会覆盖原数据',
+    'fallbackExtractConcepts',
+    '注意事项',
+    '系统',
+    '一个完整的架构',
+  ];
+  for (const bad of badTerms) {
+    assert.equal(isValidDomainTerm(bad, '当前会话'), false, `Expected gatekeeper to reject "${bad}"`);
+  }
+
+  // Genuine domain nouns MUST pass
+  const goodTerms = [
+    '霍金辐射',
+    '事件视界',
+    '全株玉米青贮',
+    'TMR日粮',
+    '反刍动物',
+    'TreeWalker',
+    'TypeBox',
+    '分布式架构',
+  ];
+  for (const good of goodTerms) {
+    assert.equal(isValidDomainTerm(good, '当前会话'), true, `Expected gatekeeper to accept "${good}"`);
+  }
+
+  // Exact regression sentence from user screenshot must NEVER extract "在正文中原文出现"
+  const screenshotText =
+    '当助手回复落地并在空闲帧（requestIdleCallback）扫描时，先运行 fallbackExtractConcepts，按优先级顺序最多凑齐 6 个词（每个词必须在正文中原文出现、长度 2~32）：';
+  const offline = fallbackExtractConcepts({
+    currentNodeTitle: '当前会话',
+    existingNodeIds: [],
+    assistantReply: screenshotText,
+  });
+  assert.equal(
+    offline.some((c) => c.term === '在正文中原文出现' || c.term === 'fallbackExtractConcepts'),
+    false,
+    `Unexpected noisy terms: ${JSON.stringify(offline)}`,
+  );
+
+  // When LLM explicitly returns [], runConceptExtractPrompt respects zero-noise without falling back
+  const emptyRes = await runConceptExtractPrompt(
+    {
+      currentNodeTitle: '黑洞',
+      existingNodeIds: [],
+      assistantReply: '好的，已经帮你保存了。',
+    },
+    async () => '[]',
+  );
+  assert.equal(emptyRes.usedFallback, false);
+  assert.deepEqual(emptyRes.concepts, []);
+});
+
+test('Stage 3: host CORTEX settings persist and route semantic extraction to selected host LLM or offline mode', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-settings-'));
+  const settingsPath = path.join(tmpDir, 'cortex-cv-settings.json');
+  const streamCalls = [];
+
+  try {
+    const mockCtx = {
+      get(serviceName) {
+        if (serviceName === 'modelController') {
+          return {
+            async catalog() {
+              return {
+                default: { provider: 'openai', model: 'gpt-5' },
+                groups: [
+                  {
+                    id: 'openai',
+                    name: 'OpenAI',
+                    models: [{ id: 'gpt-5', name: 'GPT-5' }],
+                  },
+                  {
+                    id: 'deepseek',
+                    name: 'DeepSeek',
+                    models: [
+                      {
+                        id: 'deepseek-chat',
+                        name: 'DeepSeek Chat',
+                        reasoning: { efforts: [{ id: 'none', name: 'None' }, { id: 'low', name: 'Low' }] },
+                      },
+                    ],
+                  },
+                ],
+              };
+            },
+          };
+        }
+        if (serviceName === 'agentDefaultModel') {
+          return {
+            currentSelection() {
+              return { provider: 'openai', model: 'gpt-5' };
+            },
+          };
+        }
+        if (serviceName === 'llm') {
+          return {
+            async *stream(opts) {
+              streamCalls.push({
+                provider: opts.provider,
+                model: opts.model,
+                reasoningEffort: opts.reasoningEffort,
+              });
+              yield {
+                type: 'text-delta',
+                text: JSON.stringify([
+                  { term: '青贮发酵', reason: '核心厌氧发酵工艺' },
+                  { term: '在正文中原文出现', reason: '应被守门器拦截的短句' },
+                ]),
+              };
+              yield { type: 'finish', reason: { kind: 'stop' } };
+            },
+          };
+        }
+        return undefined;
+      },
+    };
+
+    const adapter = new CordisDshHostAdapter(mockCtx, tmpDir);
+    const ctrl = createCortexHostController(adapter, { settingsPath });
+
+    // 1. Default settings expose live host catalog and follow-default mode
+    const initial = await ctrl.getSettings();
+    assert.equal(initial.settings.extractLlmMode, 'follow-default');
+    assert.equal(initial.catalog.groups.length, 2);
+    assert.equal(initial.effectiveSelection.provider, 'openai');
+    assert.equal(initial.effectiveSelection.model, 'gpt-5');
+
+    // 2. Save custom host LLM selection and verify extraction routes to deepseek/deepseek-chat
+    const saved = await ctrl.saveSettings({
+      version: 1,
+      extractLlmMode: 'custom',
+      extractProvider: 'deepseek',
+      extractModel: 'deepseek-chat',
+      extractReasoningEffort: 'none',
+      maxConceptsPerMessage: 5,
+      strictDomainFilter: true,
+    });
+    assert.equal(saved.effectiveSelection.provider, 'deepseek');
+    assert.equal(saved.effectiveSelection.model, 'deepseek-chat');
+
+    const extracted = await ctrl.extractConceptsForReply({
+      nodeId: 'unassigned',
+      messageId: 'm-route-1',
+      assistantReply: '牧场核心工艺是青贮发酵，注意在正文中原文出现、长度2~32。',
+    });
+    assert.equal(extracted.usedFallback, false);
+    assert.deepEqual(streamCalls[0], {
+      provider: 'deepseek',
+      model: 'deepseek-chat',
+      reasoningEffort: 'none',
+    });
+    // Strict noun gatekeeper strips the noisy clause even if LLM returned it
+    assert.deepEqual(
+      extracted.concepts.map((c) => c.term),
+      ['青贮发酵'],
+    );
+
+    // 3. Test helper works and reports provider/model + latency
+    const testRes = await ctrl.testExtractLlm();
+    assert.equal(testRes.ok, true);
+    assert.equal(testRes.provider, 'deepseek');
+    assert.equal(testRes.model, 'deepseek-chat');
+
+    // 4. Offline mode skips host llm.stream completely
+    await ctrl.saveSettings({
+      version: 1,
+      extractLlmMode: 'offline',
+      maxConceptsPerMessage: 6,
+      strictDomainFilter: true,
+    });
+    const callsBeforeOffline = streamCalls.length;
+    const offlineOut = await ctrl.extractConceptsForReply({
+      nodeId: 'unassigned',
+      messageId: 'm-route-2',
+      assistantReply: '在事件视界附近，霍金辐射揭示了黑洞蒸发机制。',
+    });
+    assert.equal(streamCalls.length, callsBeforeOffline);
+    assert.equal(offlineOut.usedFallback, true);
+    assert.ok(offlineOut.concepts.some((c) => c.term === '事件视界'));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

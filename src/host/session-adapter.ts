@@ -1,4 +1,9 @@
-import type { HostGraphSnapshot } from '../contracts/bridge.schema.js';
+import {
+  assertValidHostModelCatalog,
+  type HostGraphSnapshot,
+  type HostModelCatalog,
+  type HostModelProviderGroup,
+} from '../contracts/bridge.schema.js';
 import type { SessionTranscript, WorkspaceGraph } from '../contracts/graph.schema.js';
 import { createBlankWorkspace, createEmptyWorkspace, createSeedWorkspace } from '../core/seed.js';
 import {
@@ -24,6 +29,12 @@ export interface CreateChildSessionParams {
   readonly anchorUser: string;
 }
 
+export interface LlmRouteOverride {
+  readonly provider?: string;
+  readonly model?: string;
+  readonly reasoningEffort?: string;
+}
+
 export interface DshSessionHostAdapter {
   readonly workspaceRoot: string;
   readonly capabilities: DshSessionHostCapabilities;
@@ -35,7 +46,8 @@ export interface DshSessionHostAdapter {
   createChildSession(params: CreateChildSessionParams): Promise<{ sessionId: string }>;
   switchSession(sessionId: string): Promise<void>;
   archiveSessions(sessionIds: readonly string[]): Promise<string[]>;
-  getLlmInvoker(): LlmInvokeFn | undefined;
+  listAvailableModels(): Promise<HostModelCatalog>;
+  getLlmInvoker(override?: LlmRouteOverride): LlmInvokeFn | undefined;
 }
 
 export interface CordisHostContextLike {
@@ -70,9 +82,44 @@ interface DshSessionsServiceLike {
 interface DshLlmStreamChunkLike {
   readonly type?: string;
   readonly text?: string;
+  readonly reason?: {
+    readonly kind?: string;
+    readonly failure?: { readonly message?: string; readonly code?: string };
+  };
+}
+
+interface DshLlmProviderInfoLike {
+  readonly id?: string;
+  readonly name?: string;
+}
+
+interface DshLlmModelInfoLike {
+  readonly id?: string;
+  readonly name?: string;
+  readonly description?: string;
+  readonly reasoning?: {
+    readonly efforts?: readonly { readonly id?: string; readonly name?: string }[];
+  };
+}
+
+interface DshModelControllerLike {
+  catalog?(): Promise<{
+    readonly default?: {
+      readonly provider?: string;
+      readonly model?: string;
+      readonly reasoningEffort?: string;
+    };
+    readonly groups?: readonly {
+      readonly id?: string;
+      readonly name?: string;
+      readonly models?: readonly DshLlmModelInfoLike[];
+    }[];
+  }>;
 }
 
 interface DshLlmServiceLike {
+  listProviders?(): readonly DshLlmProviderInfoLike[];
+  listModels?(provider: string): Promise<readonly DshLlmModelInfoLike[]>;
   complete?(req: {
     system: string;
     prompt: string;
@@ -82,12 +129,11 @@ interface DshLlmServiceLike {
   stream?(options: {
     provider: string;
     model: string;
+    reasoningEffort?: string;
     system: string;
     messages: readonly {
-      id: string;
-      role: 'user';
-      content: readonly { type: 'text'; text: string }[];
-      source: { kind: 'user' };
+      readonly role: 'user';
+      readonly content: readonly { type: 'text'; text: string }[];
     }[];
     maxTokens: number;
     temperature: number;
@@ -96,7 +142,11 @@ interface DshLlmServiceLike {
 }
 
 interface DshAgentDefaultModelLike {
-  currentSelection?(): { provider?: string; model?: string } | undefined;
+  currentSelection?(): {
+    readonly provider?: string;
+    readonly model?: string;
+    readonly reasoningEffort?: string;
+  } | undefined;
 }
 
 export class LocalFallbackHostAdapter implements DshSessionHostAdapter {
@@ -186,7 +236,11 @@ export class LocalFallbackHostAdapter implements DshSessionHostAdapter {
     return [];
   }
 
-  getLlmInvoker(): LlmInvokeFn | undefined {
+  async listAvailableModels(): Promise<HostModelCatalog> {
+    return assertValidHostModelCatalog({ groups: [] });
+  }
+
+  getLlmInvoker(_override?: LlmRouteOverride): LlmInvokeFn | undefined {
     return undefined;
   }
 }
@@ -355,7 +409,87 @@ export class CordisDshHostAdapter extends LocalFallbackHostAdapter {
     return super.switchSession(sessionId);
   }
 
-  override getLlmInvoker(): LlmInvokeFn | undefined {
+  override async listAvailableModels(): Promise<HostModelCatalog> {
+    const defaultModelSvc = this.ctx.get?.('agentDefaultModel') as
+      | DshAgentDefaultModelLike
+      | undefined;
+    const defaultSel = defaultModelSvc?.currentSelection?.();
+
+    const modelCtrl = this.ctx.get?.('modelController') as DshModelControllerLike | undefined;
+    if (typeof modelCtrl?.catalog === 'function') {
+      try {
+        const cat = await modelCtrl.catalog();
+        const groups: HostModelProviderGroup[] = [];
+        for (const g of cat.groups ?? []) {
+          if (!g.id || !g.name) continue;
+          const models = (g.models ?? [])
+            .filter((m): m is DshLlmModelInfoLike & { id: string } => Boolean(m.id))
+            .map((m) => {
+              const efforts = (m.reasoning?.efforts ?? [])
+                .map((e) => e.id)
+                .filter((id): id is string => typeof id === 'string' && id.length > 0);
+              return {
+                id: m.id,
+                name: m.name && m.name.trim().length > 0 ? m.name.trim() : m.id,
+                ...(typeof m.description === 'string' && m.description.trim().length > 0
+                  ? { description: m.description.trim() }
+                  : {}),
+                ...(efforts.length > 0 ? { reasoningEfforts: efforts } : {}),
+              };
+            });
+          if (models.length > 0) {
+            groups.push({ id: g.id, name: g.name, models });
+          }
+        }
+        const defProvider = cat.default?.provider ?? defaultSel?.provider;
+        const defModel = cat.default?.model ?? defaultSel?.model;
+        return assertValidHostModelCatalog({
+          ...(defProvider ? { defaultProvider: defProvider } : {}),
+          ...(defModel ? { defaultModel: defModel } : {}),
+          groups,
+        });
+      } catch {
+        // Fall through to llm service provider/model listing
+      }
+    }
+
+    const llm = this.getLlmService();
+    const groups: HostModelProviderGroup[] = [];
+    if (llm && typeof llm.listProviders === 'function') {
+      try {
+        const providers = llm.listProviders();
+        for (const p of providers) {
+          if (!p.id) continue;
+          const rawModels =
+            typeof llm.listModels === 'function'
+              ? await llm.listModels(p.id).catch(() => [])
+              : [];
+          const models = rawModels
+            .filter((m): m is DshLlmModelInfoLike & { id: string } => Boolean(m.id))
+            .map((m) => ({
+              id: m.id,
+              name: m.name && m.name.trim().length > 0 ? m.name.trim() : m.id,
+              ...(typeof m.description === 'string' && m.description.trim().length > 0
+                ? { description: m.description.trim() }
+                : {}),
+            }));
+          if (models.length > 0) {
+            groups.push({ id: p.id, name: p.name || p.id, models });
+          }
+        }
+      } catch {
+        // Ignore discovery failure
+      }
+    }
+
+    return assertValidHostModelCatalog({
+      ...(defaultSel?.provider ? { defaultProvider: defaultSel.provider } : {}),
+      ...(defaultSel?.model ? { defaultModel: defaultSel.model } : {}),
+      groups,
+    });
+  }
+
+  override getLlmInvoker(override?: LlmRouteOverride): LlmInvokeFn | undefined {
     const llm = this.getLlmService();
     if (!llm) return undefined;
 
@@ -365,21 +499,26 @@ export class CordisDshHostAdapter extends LocalFallbackHostAdapter {
           | DshAgentDefaultModelLike
           | undefined;
         const sel = defaultModelSvc?.currentSelection?.();
-        if (!sel?.provider || !sel?.model) return '';
+        const provider = override?.provider?.trim() || sel?.provider;
+        const model = override?.model?.trim() || sel?.model;
+        const reasoningEffort = override?.reasoningEffort?.trim() || undefined;
+        if (!provider || !model) {
+          throw new Error('No host LLM provider/model selected');
+        }
         const ac = new AbortController();
-        const timer = setTimeout(() => ac.abort(), 12000);
+        const timer = setTimeout(() => ac.abort(), 20000);
         let output = '';
+        let terminalError: string | null = null;
         try {
           for await (const chunk of llm.stream!({
-            provider: sel.provider,
-            model: sel.model,
+            provider,
+            model,
+            ...(reasoningEffort ? { reasoningEffort } : {}),
             system: rendered.system,
             messages: [
               {
-                id: `cortex-${rendered.id}-${Date.now()}`,
                 role: 'user',
                 content: [{ type: 'text', text: rendered.user }],
-                source: { kind: 'user' },
               },
             ],
             maxTokens: rendered.maxOutputTokens,
@@ -388,10 +527,21 @@ export class CordisDshHostAdapter extends LocalFallbackHostAdapter {
           })) {
             if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
               output += chunk.text;
+            } else if (
+              chunk.type === 'finish' &&
+              (chunk.reason?.kind === 'error' || chunk.reason?.kind === 'aborted')
+            ) {
+              terminalError =
+                chunk.reason.failure?.message ||
+                chunk.reason.failure?.code ||
+                `LLM stream finished with ${chunk.reason.kind}`;
             }
           }
         } finally {
           clearTimeout(timer);
+        }
+        if (terminalError && output.trim().length === 0) {
+          throw new Error(terminalError);
         }
         return output;
       };

@@ -96,12 +96,91 @@ export const BridgeEventSchema = Type.Union([
   ),
 ]);
 
+export const ExtractLlmModeSchema = Type.Union([
+  Type.Literal('follow-default'),
+  Type.Literal('custom'),
+  Type.Literal('offline'),
+]);
+
+export const CortexSettingsSchema = Type.Object(
+  {
+    version: Type.Literal(1),
+    extractLlmMode: ExtractLlmModeSchema,
+    extractProvider: Type.Optional(Type.String({ minLength: 1, maxLength: 120 })),
+    extractModel: Type.Optional(Type.String({ minLength: 1, maxLength: 160 })),
+    extractReasoningEffort: Type.Optional(Type.String({ minLength: 1, maxLength: 40 })),
+    maxConceptsPerMessage: Type.Integer({ minimum: 3, maximum: 8 }),
+    strictDomainFilter: Type.Boolean(),
+  },
+  { additionalProperties: false },
+);
+
+export const HostModelCatalogItemSchema = Type.Object(
+  {
+    id: Type.String({ minLength: 1 }),
+    name: Type.String({ minLength: 1 }),
+    description: Type.Optional(Type.String()),
+    reasoningEfforts: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+  },
+  { additionalProperties: false },
+);
+
+export const HostModelProviderGroupSchema = Type.Object(
+  {
+    id: Type.String({ minLength: 1 }),
+    name: Type.String({ minLength: 1 }),
+    models: Type.Array(HostModelCatalogItemSchema),
+  },
+  { additionalProperties: false },
+);
+
+export const HostModelCatalogSchema = Type.Object(
+  {
+    defaultProvider: Type.Optional(Type.String()),
+    defaultModel: Type.Optional(Type.String()),
+    groups: Type.Array(HostModelProviderGroupSchema),
+  },
+  { additionalProperties: false },
+);
+
 export type ResponsiveTier = Static<typeof ResponsiveTierSchema>;
 export type MacroTopologyMode = Static<typeof MacroTopologyModeSchema>;
 export type ExtractedConcept = Static<typeof ExtractedConceptSchema>;
 export type CrossSectorBridgeSuggestion = Static<typeof CrossSectorBridgeSuggestionSchema>;
 export type HostGraphSnapshot = Static<typeof HostGraphSnapshotSchema>;
 export type BridgeEvent = Static<typeof BridgeEventSchema>;
+export type ExtractLlmMode = Static<typeof ExtractLlmModeSchema>;
+export type CortexSettings = Static<typeof CortexSettingsSchema>;
+export type HostModelCatalogItem = Static<typeof HostModelCatalogItemSchema>;
+export type HostModelProviderGroup = Static<typeof HostModelProviderGroupSchema>;
+export type HostModelCatalog = Static<typeof HostModelCatalogSchema>;
+
+export const DEFAULT_CORTEX_SETTINGS: CortexSettings = {
+  version: 1,
+  extractLlmMode: 'follow-default',
+  maxConceptsPerMessage: 6,
+  strictDomainFilter: true,
+};
+
+export function assertValidCortexSettings(input: unknown): CortexSettings {
+  if (Value.Check(CortexSettingsSchema, input)) {
+    return input;
+  }
+  const issues = [...Value.Errors(CortexSettingsSchema, input)]
+    .map((err) => `${err.path || '/'}: ${err.message}`)
+    .join('; ');
+  throw new Error(`CortexSettings contract violation: ${issues}`);
+}
+
+export function assertValidHostModelCatalog(input: unknown): HostModelCatalog {
+  if (Value.Check(HostModelCatalogSchema, input)) {
+    return input;
+  }
+  const issues = [...Value.Errors(HostModelCatalogSchema, input)]
+    .map((err) => `${err.path || '/'}: ${err.message}`)
+    .join('; ');
+  throw new Error(`HostModelCatalog contract violation: ${issues}`);
+}
 
 export function assertValidExtractedConcepts(input: unknown): ExtractedConcept[] {
   if (Value.Check(ExtractedConceptListSchema, input)) {

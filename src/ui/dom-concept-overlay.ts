@@ -79,11 +79,20 @@ export function collectConceptRangesInElement(
     if (raw.trim().length >= 2 && !shouldSkipTextNode(textNode, rootEl)) {
       const occupied = new Uint8Array(raw.length);
       for (const term of terms) {
+        const isAsciiTerm = /^[A-Za-z0-9._-]+$/.test(term);
         let searchFrom = 0;
         while (searchFrom < raw.length) {
           const idx = raw.indexOf(term, searchFrom);
           if (idx === -1) break;
           const end = idx + term.length;
+          if (isAsciiTerm) {
+            const leftChar = idx > 0 ? raw[idx - 1] ?? '' : '';
+            const rightChar = end < raw.length ? raw[end] ?? '' : '';
+            if (/[A-Za-z0-9_]/.test(leftChar) || /[A-Za-z0-9_]/.test(rightChar)) {
+              searchFrom = end;
+              continue;
+            }
+          }
           let overlaps = false;
           for (let i = idx; i < end; i++) {
             if (occupied[i] === 1) {

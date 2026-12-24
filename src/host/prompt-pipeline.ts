@@ -25,8 +25,11 @@ export interface OriginAnchorOutput {
 
 export interface ConceptExtractInput {
   readonly currentNodeTitle: string;
+  readonly sectorSlogan?: string;
   readonly existingNodeIds: readonly string[];
   readonly assistantReply: string;
+  readonly maxConcepts?: number;
+  readonly strictDomainFilter?: boolean;
 }
 
 export interface ConceptExtractOutput {
@@ -74,88 +77,204 @@ const KNOWN_DOMAIN_TERMS: readonly { term: string; reason: string }[] = [
   { term: '纠缠熵', reason: '子系统约化密度矩阵的冯诺依曼熵' },
 ];
 
+const GENERIC_CN_STOPWORDS = new Set([
+  '系统', '数据', '内容', '方式', '方法', '效果', '问题', '情况', '结果', '过程',
+  '状态', '功能', '模块', '部分', '地方', '方面', '特点', '优势', '缺点', '原因',
+  '作用', '意义', '价值', '策略', '方案', '解决方案', '注意事项', '核心功能', '主要特点',
+  '工作原理', '使用方法', '常见问题', '最佳实践', '基本概念', '相关概念', '关键点',
+  '总结', '示例', '说明', '提示', '建议', '注意', '例如', '比如', '包括', '以下',
+  '以上', '当前', '默认', '本地', '全局', '正文', '原文', '文本', '消息', '回复',
+  '设置', '配置', '参数', '选项', '按钮', '页面', '界面', '面板', '列表', '历史',
+  '记录', '目录', '文件', '路径', '代码', '规则', '逻辑', '流程', '操作', '步骤',
+  '阶段', '环节', '场景', '需求', '目标', '范围', '长度', '数量', '大小', '时间',
+  '速度', '性能', '效率', '质量', '精度', '准确度', '稳定性', '兼容性', '安全性',
+  '可靠性', '核心术语', '核心概念', '专业概念', '领域概念', '关键词', '概念词',
+]);
+
+const GENERIC_ASCII_STOPWORDS = new Set([
+  'the', 'and', 'for', 'with', 'from', 'this', 'that', 'true', 'false', 'null',
+  'undefined', 'return', 'const', 'let', 'var', 'function', 'async', 'await',
+  'import', 'export', 'class', 'interface', 'type', 'string', 'number', 'boolean',
+  'object', 'array', 'void', 'error', 'status', 'data', 'value', 'index', 'item',
+  'list', 'name', 'text', 'node', 'edge', 'json', 'http', 'https', 'html', 'css',
+  'svg', 'dom', 'api', 'url', 'utf', 'nan', 'origin', 'active', 'pending', 'ok',
+  'get', 'post', 'put', 'delete', 'info', 'warn', 'debug', 'test', 'demo',
+]);
+
+const ORDINAL_PHASE_RE =
+  /^(?:第[一二三四五六七八九十百0-9]+(?:步|阶段|层|点|类|种|条|项|部分|章|节|轮|次)|(?:步骤|阶段|层面|方案|规则|选项)[一二三四五六七八九十0-9]+)$/;
+
+const CLAUSE_PREFIX_RE =
+  /^(?:在|对|把|将|被|由|从|向|往|为|给|按|据|经|凭|通过|根据|由于|因为|如果|若|当|只要|只有|虽然|尽管|无论|可以|能够|需要|必须|应该|应当|建议|尽量|不要|不能|无法|不会|没有|不是|已经|正在|即将|刚刚|自动|手动|直接|立即|先|再|然后|接着|同时|并且|而且|或者|以及|用于|用来|进行|实现|支持|提供|完成|执行|触发|调用|返回|激活|切换|打开|关闭|创建|删除|切除|移除|保留|保持|避免|防止|确保|保证|检查|验证|过滤|拦截|提取|识别|匹配|渲染|高亮|显示|展示|隐藏|加载|读取|写入|保存|更新|修改|升级|优化|解决|修复|处理|控制|管理|使用|采用|基于|针对|关于|有关|所有|全部|每个|各个|任何|某些|这种|那种|这个|那个|这些|那些|以下|以上|上述|如下|当前|目前|现在|之前|之后|此时|如何|怎么|什么|为什么|是否)/;
+
+const CLAUSE_SUFFIX_RE =
+  /(?:出现|存在|发生|进行|开始|结束|完成|生效|失效|失败|成功|运行|执行|触发|返回|切换|打开|关闭|保存|落盘|归档|删除|移除|清空|覆盖|污染|阻塞|卡顿|闪屏|崩溃|报错|为止|之后|之前|期间|左右|以上|以下|以内|以外|即可|而已|罢了|的话|时候|的时候|为止|中出现|中使用|中运行)$/;
+
+const CLAUSE_INNER_PARTICLE_RE =
+  /[的了着过吗呢吧啊把被给让使令并且但却而则就都也还很更最太挺]|(?:必须|应该|可以|不能|无法|不会|不是|没有|是否|如何|怎么|什么|为什么|非常|十分|原文|正文)/;
+
+const CODE_NOISE_RE = /(?:=>|::|[(){}[\]<>$\\]|https?:\/\/|\.(?:ts|tsx|js|mjs|cjs|json|md|css|html|yml|yaml|png|jpg|svg)\b)/i;
+
+/**
+ * Lightweight deterministic noun gatekeeper shared by both LLM and offline extractors.
+ * Rejects predicate/prepositional clauses (e.g. "在正文中原文出现"), meta headings ("第一阶段"),
+ * generic fillers, and local code identifiers while preserving genuine domain terminology.
+ */
+export function isValidDomainTerm(term: string, currentNodeTitle?: string): boolean {
+  const clean = term.trim();
+  if (clean.length < 2 || clean.length > 28) return false;
+  if (/[\s，。！？；：、,.!?;:"'""''`~|]/.test(clean)) return false;
+  if (CODE_NOISE_RE.test(clean)) return false;
+  if (/^[0-9.%+-]+$/.test(clean)) return false;
+  if (ORDINAL_PHASE_RE.test(clean)) return false;
+
+  if (currentNodeTitle) {
+    const normTitle = currentNodeTitle.trim().replace(/（.*?）|\(.*?\)/g, '').trim();
+    if (normTitle && (clean === normTitle || clean === currentNodeTitle.trim())) {
+      return false;
+    }
+  }
+
+  const hasChinese = /[\u4e00-\u9fa5]/.test(clean);
+  if (hasChinese) {
+    const pureChinese = /^[\u4e00-\u9fa5]+$/.test(clean);
+    if (pureChinese && clean.length > 8) return false;
+    if (!pureChinese && clean.length > 16) return false;
+    if (GENERIC_CN_STOPWORDS.has(clean)) return false;
+    if (CLAUSE_PREFIX_RE.test(clean)) return false;
+    if (CLAUSE_SUFFIX_RE.test(clean)) return false;
+    if (CLAUSE_INNER_PARTICLE_RE.test(clean)) return false;
+    return true;
+  }
+
+  // Pure Latin / technical identifier path
+  if (!/[A-Za-z]/.test(clean)) return false;
+  if (clean.length < 2 || clean.length > 24) return false;
+  if (GENERIC_ASCII_STOPWORDS.has(clean.toLowerCase())) return false;
+  // Reject JS local camelCase function/variable names (e.g. fallbackExtractConcepts) & snake_case vars
+  if (/^[a-z][a-z0-9]*[A-Z][A-Za-z0-9]*$/.test(clean)) return false;
+  if (/^[a-z0-9]+_[a-z0-9_]+$/.test(clean)) return false;
+  // Require at least one uppercase letter for standalone Latin technical terms (PascalCase / acronyms)
+  if (!/[A-Z]/.test(clean)) return false;
+  return true;
+}
+
+const COMPOUND_SUFFIX_RE =
+  /(?:原理|定理|定律|方程|悖论|辐射|视界|张量|效应|算法|协议|架构|引擎|契约|拓扑|矩阵|牧场|青贮|饲料|奶牛场|畜牧业|发酵|日粮|体系|链条|微积分|光谱|量子|引力|纠缠|曲面|流形|算子|神经网络|编译器|解释器|虚拟机|数据库|中间件|微服务|区块链|密码学)$/;
+
+function segmentChineseWords(text: string): string[] {
+  const SegCtor = (
+    Intl as unknown as {
+      Segmenter?: new (
+        locale: string,
+        opts: { granularity: 'word' },
+      ) => { segment(input: string): Iterable<{ segment: string; isWordLike?: boolean }> };
+    }
+  ).Segmenter;
+  if (typeof SegCtor !== 'function') return [];
+  const seg = new SegCtor('zh-CN', { granularity: 'word' });
+  const words: string[] = [];
+  for (const part of seg.segment(text)) {
+    if (part.isWordLike) words.push(part.segment);
+  }
+  return words;
+}
+
 export function fallbackExtractConcepts(input: ConceptExtractInput): ExtractedConcept[] {
   const text = input.assistantReply;
+  const maxConcepts = Math.max(1, Math.min(8, input.maxConcepts ?? 6));
+  const strict = input.strictDomainFilter !== false;
   const found: ExtractedConcept[] = [];
   const seen = new Set<string>();
 
-  const pushTerm = (term: string, reason: string) => {
+  const pushTerm = (term: string, reason: string, bypassGatekeeper = false) => {
     const clean = term.trim();
-    if (clean.length < 2 || clean.length > 32) return;
+    if (clean.length < 2 || clean.length > 28) return;
     if (seen.has(clean)) return;
     if (!text.includes(clean)) return;
+    if (!bypassGatekeeper && strict && !isValidDomainTerm(clean, input.currentNodeTitle)) return;
     seen.add(clean);
     found.push({ term: clean, reason });
   };
 
-  // 1. Prioritize existing workspace nodes mentioned verbatim in reply (enables instant teleport / cross-sector link)
+  // 1. Existing workspace nodes mentioned verbatim in reply (always allowed for instant teleport)
   for (const nodeId of input.existingNodeIds) {
     if (nodeId === input.currentNodeTitle) continue;
     if (text.includes(nodeId)) {
-      pushTerm(nodeId, '工作区已存在对应独立节点');
+      pushTerm(nodeId, '工作区已存在对应独立节点', true);
     }
-    if (found.length >= 6) return found;
+    if (found.length >= maxConcepts) return found;
   }
 
-  // 2. Known conceptual terms appearing verbatim in text
+  // 2. Known reference domain terms appearing verbatim in text
   for (const item of KNOWN_DOMAIN_TERMS) {
-    if (found.length >= 6) return found;
+    if (found.length >= maxConcepts) return found;
     pushTerm(item.term, item.reason);
   }
 
-  // 3. Extract quoted concepts 「...」 / “...” / 『...』
-  for (const m of text.matchAll(/[「『“]([^「」『』“”\s]{2,14})[」』”]/g)) {
-    if (found.length >= 6) break;
-    const term = m[1];
-    if (term && !term.includes('—') && !term.includes('，')) {
-      pushTerm(term, '正文强调的核心概念');
+  // 3. Bilingual parenthetical definitions: e.g. "事件视界（Event Horizon）" or "反刍动物(Ruminant)"
+  for (const m of text.matchAll(/([\u4e00-\u9fa5]{2,8})\s*[（(][A-Za-z][A-Za-z0-9\s-]{2,32}[）)]/g)) {
+    if (found.length >= maxConcepts) break;
+    if (m[1]) pushTerm(m[1], '中英对照定义术语');
+  }
+
+  // 4. Quoted or book-titled proper nouns passing noun gatekeeper
+  for (const m of text.matchAll(/[「『“《]([^「」『』“”《》\s]{2,10})[」』”》]/g)) {
+    if (found.length >= maxConcepts) break;
+    if (m[1]) pushTerm(m[1], '正文引述专有概念');
+  }
+
+  // 5. Bullet/definition lead nouns before colon (strictly gated so clauses & phase titles are rejected)
+  for (const m of text.matchAll(/(?:^|[\n•·\-]\s*)([\u4e00-\u9fa5A-Za-z0-9]{2,8})[：:]/gm)) {
+    if (found.length >= maxConcepts) break;
+    if (m[1]) pushTerm(m[1], '定义/分项领域名词');
+  }
+
+  // 6. Enumerated short noun items separated by "、" (strictly gated — rejects clauses like "在正文中原文出现")
+  for (const m of text.matchAll(/([\u4e00-\u9fa5]{2,6})、([\u4e00-\u9fa5]{2,6})/g)) {
+    if (found.length >= maxConcepts) break;
+    if (m[1]) pushTerm(m[1], '并列领域名词');
+    if (found.length < maxConcepts && m[2]) pushTerm(m[2], '并列领域名词');
+  }
+
+  // 7. Intl.Segmenter real Chinese word segmentation + adjacent compound noun merging
+  if (found.length < maxConcepts) {
+    const words = segmentChineseWords(text.slice(0, 6000));
+    const freq = new Map<string, number>();
+    for (let i = 0; i < words.length; i++) {
+      const w = words[i] ?? '';
+      if (/^[\u4e00-\u9fa5]{2,6}$/.test(w) && isValidDomainTerm(w, input.currentNodeTitle)) {
+        freq.set(w, (freq.get(w) ?? 0) + 1);
+      }
+      const next = words[i + 1] ?? '';
+      const pair = `${w}${next}`;
+      if (
+        w.length >= 2 &&
+        next.length >= 2 &&
+        /^[\u4e00-\u9fa5]{4,8}$/.test(pair) &&
+        COMPOUND_SUFFIX_RE.test(pair) &&
+        text.includes(pair) &&
+        isValidDomainTerm(pair, input.currentNodeTitle)
+      ) {
+        freq.set(pair, (freq.get(pair) ?? 0) + 3);
+      }
+    }
+    const ranked = [...freq.entries()]
+      .filter(([term, count]) => count >= 2 || COMPOUND_SUFFIX_RE.test(term))
+      .sort((a, b) => b[1] - a[1] || b[0].length - a[0].length);
+    for (const [term] of ranked) {
+      if (found.length >= maxConcepts) break;
+      pushTerm(term, '正文高频领域名词');
     }
   }
 
-  // 4. Extract bullet/definition lead terms before colon (e.g. "规模化奶牛场：...")
-  for (const m of text.matchAll(/(?:^|[\n•·\-]\s*)([\u4e00-\u9fa5A-Za-z0-9]{2,12})[：:]/gm)) {
-    if (found.length >= 6) break;
-    const term = m[1];
-    if (term && !/^(?:例如|比如|常见|包括|具体|注意|说明|总结|原因|方式|步骤)$/.test(term)) {
-      pushTerm(term, '定义/分项核心概念');
-    }
+  // 8. PascalCase / Acronym technical proper nouns (e.g. TypeBox, TreeWalker, TMR)
+  for (const m of text.matchAll(/\b([A-Z][A-Za-z0-9]{1,20})\b/g)) {
+    if (found.length >= maxConcepts) break;
+    if (m[1]) pushTerm(m[1], '专业技术专有名词');
   }
 
-  // 5. Extract enumerated Chinese noun phrases separated by "、" (e.g. "苜蓿青贮、燕麦青贮、高粱青贮")
-  for (const m of text.matchAll(/([\u4e00-\u9fa5]{2,8})、([\u4e00-\u9fa5]{2,8})/g)) {
-    if (found.length >= 6) break;
-    if (m[1]) pushTerm(m[1], '并列专业概念');
-    if (found.length < 6 && m[2]) pushTerm(m[2], '并列专业概念');
-  }
-
-  // 6. Extract Chinese technical/domain noun compounds
-  const cnConceptRe =
-    /([\u4e00-\u9fa5]{2,6}(?:原理|定理|引擎|架构|协议|算法|模型|机制|模式|契约|接口|组件|插件|图谱|矩阵|准星|视口|拓扑|管线|框架|策略|通道|缓存|索引|网关|路由|容器|内核|闭包|渲染|布局|扇区|节点|分支|持久化|分布|网络|系统|结构|效应|定律|方程|张量|空间|变换|函数|量子|视界|辐射|引力|熵|牧场|青贮|饲料|畜牧业|体系|规模化|标准|设施|链条))/g;
-  for (const m of text.matchAll(cnConceptRe)) {
-    if (found.length >= 6) break;
-    const term = m[1];
-    if (term) pushTerm(term, '正文识别的核心术语');
-  }
-
-  // 7. Extract technical Latin identifiers (CamelCase / dotted / acronyms)
-  for (const m of text.matchAll(/\b([A-Z][A-Za-z0-9._/=-]{2,22})\b/g)) {
-    if (found.length >= 6) break;
-    const term = m[1];
-    if (
-      term &&
-      term !== 'ORIGIN' &&
-      term !== 'ACTIVE' &&
-      term !== 'HTTP' &&
-      term !== 'JSON' &&
-      term !== 'HTML' &&
-      term !== 'TRUE' &&
-      term !== 'FALSE'
-    ) {
-      pushTerm(term, '关键技术概念标识');
-    }
-  }
-
-  return assertValidExtractedConcepts(found.slice(0, 6));
+  return assertValidExtractedConcepts(found.slice(0, maxConcepts));
 }
 
 export async function runOriginAnchorPrompt(
@@ -195,8 +314,12 @@ export async function runConceptExtractPrompt(
   invokeLlm?: LlmInvokeFn,
 ): Promise<ConceptExtractOutput> {
   const def = getPromptById('cortex.concept-extract');
+  const maxConcepts = Math.max(1, Math.min(8, input.maxConcepts ?? 6));
+  const strict = input.strictDomainFilter !== false;
   const existingCsv = input.existingNodeIds.join(',').slice(0, 2000);
+  const existingSet = new Set(input.existingNodeIds);
   const vars: Record<string, string | undefined> = {
+    ...(input.sectorSlogan ? { sectorSlogan: input.sectorSlogan.slice(0, 120) } : {}),
     currentNodeTitle: input.currentNodeTitle.slice(0, 160),
     ...(existingCsv.length > 0 ? { existingNodeIds: existingCsv } : {}),
     assistantReply: input.assistantReply.slice(0, 12000),
@@ -206,15 +329,22 @@ export async function runConceptExtractPrompt(
   if (invokeLlm) {
     try {
       const raw = await invokeLlm(rendered);
-      const parsed: unknown = JSON.parse(stripJsonFences(raw));
-      const validated = assertValidExtractedConcepts(parsed).filter((item) =>
-        input.assistantReply.includes(item.term),
-      );
-      if (validated.length > 0) {
+      if (raw.trim().length > 0) {
+        const parsed: unknown = JSON.parse(stripJsonFences(raw));
+        const validated = assertValidExtractedConcepts(parsed)
+          .filter((item) => input.assistantReply.includes(item.term))
+          .filter(
+            (item) =>
+              existingSet.has(item.term) ||
+              !strict ||
+              isValidDomainTerm(item.term, input.currentNodeTitle),
+          )
+          .slice(0, maxConcepts);
+        // Respect intentional empty array [] from the LLM (zero-noise "宁缺毋滥")
         return { rendered, concepts: validated, usedFallback: false };
       }
     } catch {
-      // Fall back to deterministic extraction
+      // Fall back to deterministic extraction when host LLM fails or returns invalid JSON
     }
   }
 

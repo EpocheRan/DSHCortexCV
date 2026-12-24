@@ -23,21 +23,34 @@ export {
 
 export {
   BridgeEventSchema,
+  CortexSettingsSchema,
   CrossSectorBridgeListSchema,
   CrossSectorBridgeSuggestionSchema,
+  DEFAULT_CORTEX_SETTINGS,
+  ExtractLlmModeSchema,
   ExtractedConceptListSchema,
   ExtractedConceptSchema,
   HostGraphSnapshotSchema,
+  HostModelCatalogItemSchema,
+  HostModelCatalogSchema,
+  HostModelProviderGroupSchema,
   MacroTopologyModeSchema,
   ResponsiveTierSchema,
   assertValidBridgeEvent,
   assertValidBridgeSuggestions,
+  assertValidCortexSettings,
   assertValidExtractedConcepts,
   assertValidHostGraphSnapshot,
+  assertValidHostModelCatalog,
   type BridgeEvent,
+  type CortexSettings,
   type CrossSectorBridgeSuggestion,
+  type ExtractLlmMode,
   type ExtractedConcept,
   type HostGraphSnapshot,
+  type HostModelCatalog,
+  type HostModelCatalogItem,
+  type HostModelProviderGroup,
   type MacroTopologyMode,
   type ResponsiveTier,
 } from './contracts/bridge.schema.js';
@@ -111,6 +124,7 @@ export {
 
 export {
   fallbackExtractConcepts,
+  isValidDomainTerm,
   runConceptExtractPrompt,
   runCrossSectorBridgePrompt,
   runOriginAnchorPrompt,
@@ -124,12 +138,19 @@ export {
 } from './host/prompt-pipeline.js';
 
 export {
+  loadCortexSettings,
+  resolveCortexSettingsPath,
+  saveCortexSettings,
+} from './host/settings-store.js';
+
+export {
   CordisDshHostAdapter,
   LocalFallbackHostAdapter,
   type CordisHostContextLike,
   type CreateChildSessionParams,
   type DshSessionHostAdapter,
   type DshSessionHostCapabilities,
+  type LlmRouteOverride,
 } from './host/session-adapter.js';
 
 export {
@@ -141,6 +162,8 @@ export {
   name as HOST_PLUGIN_NAME,
   type CortexHostConfig,
   type CortexHostController,
+  type EffectiveExtractLlm,
+  type ExtractLlmTestResult,
 } from './host/index.js';
 
 export {

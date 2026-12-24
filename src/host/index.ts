@@ -1,4 +1,12 @@
-import { assertValidHostGraphSnapshot, type HostGraphSnapshot } from '../contracts/bridge.schema.js';
+import {
+  assertValidCortexSettings,
+  assertValidHostGraphSnapshot,
+  type CortexSettings,
+  type ExtractedConcept,
+  type ExtractLlmMode,
+  type HostGraphSnapshot,
+  type HostModelCatalog,
+} from '../contracts/bridge.schema.js';
 import {
   assertValidSessionTranscript,
   assertValidWorkspaceGraph,
@@ -19,17 +27,48 @@ import {
   CordisDshHostAdapter,
   type CordisHostContextLike,
   type DshSessionHostAdapter,
+  type LlmRouteOverride,
 } from './session-adapter.js';
+import { loadCortexSettings, saveCortexSettings } from './settings-store.js';
 
 export const CORTEX_API_ROUTE = '/api/cortex-cv';
 
 export interface CortexHostConfig {
   readonly workspaceRoot?: string;
+  readonly settingsPath?: string;
+}
+
+export interface EffectiveExtractLlm {
+  readonly mode: ExtractLlmMode;
+  readonly provider?: string;
+  readonly model?: string;
+  readonly reasoningEffort?: string;
+}
+
+export interface ExtractLlmTestResult {
+  readonly ok: boolean;
+  readonly usedFallback: boolean;
+  readonly mode: ExtractLlmMode;
+  readonly provider?: string;
+  readonly model?: string;
+  readonly latencyMs: number;
+  readonly concepts: ExtractedConcept[];
+  readonly error?: string;
 }
 
 export interface CortexHostController {
   readonly adapter: DshSessionHostAdapter;
   getSnapshot(sessionMeta?: { sessionId?: string; title?: string }): Promise<HostGraphSnapshot>;
+  getSettings(): Promise<{
+    settings: CortexSettings;
+    catalog: HostModelCatalog;
+    effectiveSelection: EffectiveExtractLlm;
+  }>;
+  saveSettings(next: CortexSettings): Promise<{
+    settings: CortexSettings;
+    effectiveSelection: EffectiveExtractLlm;
+  }>;
+  testExtractLlm(draft?: CortexSettings, sampleText?: string): Promise<ExtractLlmTestResult>;
   resetWorkspace(): Promise<HostGraphSnapshot>;
   cortexifySession(params: {
     sessionId: string;
@@ -72,6 +111,7 @@ export interface CortexHostController {
 
 export function createCortexHostController(
   adapter: DshSessionHostAdapter,
+  options: { readonly settingsPath?: string } = {},
 ): CortexHostController {
   let storePromise: Promise<CortexStore> | null = null;
 
@@ -94,8 +134,124 @@ export function createCortexHostController(
     });
   };
 
+  const resolveEffectiveSelection = async (
+    settings: CortexSettings,
+    existingCatalog?: HostModelCatalog,
+  ): Promise<EffectiveExtractLlm> => {
+    if (settings.extractLlmMode === 'offline') {
+      return { mode: 'offline' };
+    }
+    if (
+      settings.extractLlmMode === 'custom' &&
+      settings.extractProvider &&
+      settings.extractModel
+    ) {
+      return {
+        mode: 'custom',
+        provider: settings.extractProvider,
+        model: settings.extractModel,
+        ...(settings.extractReasoningEffort
+          ? { reasoningEffort: settings.extractReasoningEffort }
+          : {}),
+      };
+    }
+    const catalog = existingCatalog ?? (await adapter.listAvailableModels());
+    return {
+      mode: 'follow-default',
+      ...(catalog.defaultProvider ? { provider: catalog.defaultProvider } : {}),
+      ...(catalog.defaultModel ? { model: catalog.defaultModel } : {}),
+      ...(settings.extractReasoningEffort
+        ? { reasoningEffort: settings.extractReasoningEffort }
+        : {}),
+    };
+  };
+
+  const resolveExtractInvoker = (settings: CortexSettings) => {
+    if (settings.extractLlmMode === 'offline') return undefined;
+    const override: LlmRouteOverride = {
+      ...(settings.extractLlmMode === 'custom' && settings.extractProvider
+        ? { provider: settings.extractProvider }
+        : {}),
+      ...(settings.extractLlmMode === 'custom' && settings.extractModel
+        ? { model: settings.extractModel }
+        : {}),
+      ...(settings.extractReasoningEffort
+        ? { reasoningEffort: settings.extractReasoningEffort }
+        : {}),
+    };
+    return adapter.getLlmInvoker(override);
+  };
+
   return {
     adapter,
+
+    async getSettings() {
+      const [settings, catalog] = await Promise.all([
+        loadCortexSettings(options.settingsPath),
+        adapter.listAvailableModels(),
+      ]);
+      const effectiveSelection = await resolveEffectiveSelection(settings, catalog);
+      return { settings, catalog, effectiveSelection };
+    },
+
+    async saveSettings(next) {
+      const saved = await saveCortexSettings(next, options.settingsPath);
+      const effectiveSelection = await resolveEffectiveSelection(saved);
+      return { settings: saved, effectiveSelection };
+    },
+
+    async testExtractLlm(draft, sampleText) {
+      const settings = draft
+        ? assertValidCortexSettings(draft)
+        : await loadCortexSettings(options.settingsPath);
+      const effective = await resolveEffectiveSelection(settings);
+      const text =
+        sampleText && sampleText.trim().length >= 12
+          ? sampleText.trim()
+          : '在大型青贮牧场中，全株玉米青贮经过厌氧发酵后与TMR日粮混合饲喂反刍动物；注意：第一阶段每个词必须在正文中原文出现、长度2~32，避免先落盘再归档。';
+
+      const startedAt = Date.now();
+      let capturedError: string | undefined;
+      const rawInvoker = resolveExtractInvoker(settings);
+      const wrappedInvoker = rawInvoker
+        ? async (rendered: Parameters<typeof rawInvoker>[0]) => {
+            try {
+              return await rawInvoker(rendered);
+            } catch (err) {
+              capturedError = err instanceof Error ? err.message : String(err);
+              throw err;
+            }
+          }
+        : undefined;
+
+      const output = await runConceptExtractPrompt(
+        {
+          currentNodeTitle: '大型青贮牧场',
+          sectorSlogan: 'AGRI // 现代反刍畜牧业',
+          existingNodeIds: [],
+          assistantReply: text,
+          maxConcepts: settings.maxConceptsPerMessage,
+          strictDomainFilter: settings.strictDomainFilter,
+        },
+        wrappedInvoker,
+      );
+      const latencyMs = Date.now() - startedAt;
+      const ok = settings.extractLlmMode === 'offline' ? true : !output.usedFallback && !capturedError;
+      return {
+        ok,
+        usedFallback: output.usedFallback,
+        mode: effective.mode,
+        ...(effective.provider ? { provider: effective.provider } : {}),
+        ...(effective.model ? { model: effective.model } : {}),
+        latencyMs,
+        concepts: output.concepts,
+        ...(capturedError
+          ? { error: capturedError }
+          : !ok
+            ? { error: '宿主模型未返回有效 JSON 或当前未配置默认模型，已自动降级为离线分词' }
+            : {}),
+      };
+    },
 
     async getSnapshot(sessionMeta): Promise<HostGraphSnapshot> {
       const store = await ensureStore();
@@ -251,20 +407,29 @@ export function createCortexHostController(
     },
 
     async extractConceptsForReply({ nodeId, messageId, assistantReply }) {
-      const store = await ensureStore();
-      const node = store.getNode(nodeId) ?? store.getActiveNode();
+      const [store, settings] = await Promise.all([
+        ensureStore(),
+        loadCortexSettings(options.settingsPath),
+      ]);
+      const node = store.getNode(nodeId) ?? store.getActiveNodeOrNull();
+      const cluster = node ? store.getCluster(node.cluster) : undefined;
       const existingNodeIds = store.getGraph().nodes.map((n) => n.id);
       const output = await runConceptExtractPrompt(
         {
-          currentNodeTitle: node.title,
+          currentNodeTitle: node?.title ?? '当前会话',
+          ...(cluster?.slogan ? { sectorSlogan: cluster.slogan } : {}),
           existingNodeIds,
           assistantReply,
+          maxConcepts: settings.maxConceptsPerMessage,
+          strictDomainFilter: settings.strictDomainFilter,
         },
-        adapter.getLlmInvoker(),
+        resolveExtractInvoker(settings),
       );
-      store.attachAssistantConcepts(node.id, messageId, output.concepts);
-      const { graph, transcripts } = store.getSnapshot();
-      await adapter.persistSnapshot(graph, transcripts);
+      if (node) {
+        store.attachAssistantConcepts(node.id, messageId, output.concepts);
+        const { graph, transcripts } = store.getSnapshot();
+        await adapter.persistSnapshot(graph, transcripts);
+      }
       return output;
     },
 
@@ -424,7 +589,9 @@ export function apply(
   const getControllerForRoot = (root: string): CortexHostController => {
     const existing = controllersByRoot.get(root);
     if (existing) return existing;
-    const ctrl = createCortexHostController(new CordisDshHostAdapter(ctx, root));
+    const ctrl = createCortexHostController(new CordisDshHostAdapter(ctx, root), {
+      ...(config?.settingsPath ? { settingsPath: config.settingsPath } : {}),
+    });
     controllersByRoot.set(root, ctrl);
     return ctrl;
   };
@@ -576,6 +743,22 @@ export function apply(
                   ac.signal,
                 );
                 return jsonResponse({ ok: true });
+              }
+              case 'settings-get': {
+                const data = await ctrl.getSettings();
+                return jsonResponse({ ok: true, ...data });
+              }
+              case 'settings-save': {
+                const next = assertValidCortexSettings(body.settings);
+                const data = await ctrl.saveSettings(next);
+                return jsonResponse({ ok: true, ...data });
+              }
+              case 'settings-test': {
+                const draft = body.settings ? assertValidCortexSettings(body.settings) : undefined;
+                const sampleText =
+                  typeof body.sampleText === 'string' ? body.sampleText : undefined;
+                const result = await ctrl.testExtractLlm(draft, sampleText);
+                return jsonResponse({ ok: true, result });
               }
               case 'extract': {
                 const nodeId = typeof body.nodeId === 'string' ? body.nodeId : '';

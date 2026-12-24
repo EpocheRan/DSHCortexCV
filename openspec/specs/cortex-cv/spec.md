@@ -128,3 +128,14 @@
 #### Scenario: 切除分支后自动返回激活上一级分支并归档被切子会话
 - **WHEN** 用户在某衍生子分支节点点击 `× 切除分支`
 - **THEN** 系统移除该节点及其全部下属分支，立即自动返回并激活其上一级父节点（并切换 DSH 主会话至该上一级分支且保持右侧监视腔聚焦），同时在图谱落盘后同步归档被切除的子会话
+
+### Requirement: 高精度领域概念提取与 DSH 设置页宿主 LLM 路由配置
+系统 SHALL 在 DSH 原生设置中挂载独立 `CORTEX.CV` 设置页（`settings.section` 与 `settings.section.icon`），支持选择语义提取宿主 LLM（`follow-default`、`custom` 指定 `provider/model` 或 `offline`）并持久化配置；所有概念提取 MUST 遵循宁缺毋滥原则，经统一名词守门器过滤，离线模式基于 `Intl.Segmenter` 分词。
+
+#### Scenario: 用户在 DSH 设置中指定宿主快模型用于 CORTEX 语义提取
+- **WHEN** 用户打开 DSH 设置 → `CORTEX.CV`，将提取引擎切换为 `custom` 并选中宿主目录中的指定 `provider` 与 `model` 后点击保存
+- **THEN** 宿主持久化该配置，后续正文语义提取请求通过 `ctx.llm.stream` 精确路由至该 `provider` / `model` 执行 `cortex.concept-extract`，且点击测试按钮可直观查看实测耗时与提取结果
+
+#### Scenario: 名词合法性守门器拦截动宾短句与泛化流程词
+- **WHEN** 助手回复包含 `（每个词必须在正文中原文出现、长度 2~32）` 或加粗流程标题 `第一阶段`
+- **THEN** 守门器与语义提取管线均拒绝「在正文中原文出现」「第一阶段」等非领域名词短句，仅高亮真正可下钻的领域专有概念

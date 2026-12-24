@@ -1,8 +1,14 @@
 import {
+  assertValidCortexSettings,
   assertValidExtractedConcepts,
   assertValidHostGraphSnapshot,
+  assertValidHostModelCatalog,
+  DEFAULT_CORTEX_SETTINGS,
+  type CortexSettings,
   type ExtractedConcept,
+  type ExtractLlmMode,
   type HostGraphSnapshot,
+  type HostModelCatalog,
 } from '../contracts/bridge.schema.js';
 import type { SessionTranscript, WorkspaceGraph } from '../contracts/graph.schema.js';
 import { createBlankWorkspace } from '../core/seed.js';
@@ -25,6 +31,9 @@ const CORTEX_API_ROUTE = '/api/cortex-cv';
 interface SlotRenderProps {
   readonly sessionId?: string;
   readonly messageId?: string;
+  readonly size?: number;
+  readonly active?: boolean;
+  readonly close?: () => void;
   readonly readText?: () => string | null;
   readonly clearSelection?: () => void;
   readonly dismiss?: () => void;
@@ -48,6 +57,7 @@ interface DshClientContextLike {
         id?: string;
         key?: string;
         order?: number;
+        label?: string | (() => string);
         locale?: string;
       },
       render: (props: SlotRenderProps) => unknown,
@@ -299,29 +309,124 @@ async function saveHostState(
   }
 }
 
+interface HostSettingsPayload {
+  readonly settings: CortexSettings;
+  readonly catalog: HostModelCatalog;
+  readonly effectiveSelection: {
+    readonly mode: ExtractLlmMode;
+    readonly provider?: string;
+    readonly model?: string;
+    readonly reasoningEffort?: string;
+  };
+}
+
+interface HostExtractTestPayload {
+  readonly ok: boolean;
+  readonly usedFallback: boolean;
+  readonly mode: ExtractLlmMode;
+  readonly provider?: string;
+  readonly model?: string;
+  readonly latencyMs: number;
+  readonly concepts: ExtractedConcept[];
+  readonly error?: string;
+}
+
+async function fetchHostSettings(): Promise<HostSettingsPayload | null> {
+  try {
+    const res = await fetch(CORTEX_API_ROUTE, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'settings-get' }),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      ok?: boolean;
+      settings?: unknown;
+      catalog?: unknown;
+      effectiveSelection?: HostSettingsPayload['effectiveSelection'];
+    };
+    if (!data.ok || !data.settings || !data.catalog) return null;
+    return {
+      settings: assertValidCortexSettings(data.settings),
+      catalog: assertValidHostModelCatalog(data.catalog),
+      effectiveSelection: data.effectiveSelection ?? { mode: 'follow-default' },
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function saveHostSettings(
+  next: CortexSettings,
+): Promise<{ settings: CortexSettings; effectiveSelection: HostSettingsPayload['effectiveSelection'] } | null> {
+  try {
+    const validated = assertValidCortexSettings(next);
+    const res = await fetch(CORTEX_API_ROUTE, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'settings-save', settings: validated }),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      ok?: boolean;
+      settings?: unknown;
+      effectiveSelection?: HostSettingsPayload['effectiveSelection'];
+    };
+    if (!data.ok || !data.settings) return null;
+    return {
+      settings: assertValidCortexSettings(data.settings),
+      effectiveSelection: data.effectiveSelection ?? { mode: validated.extractLlmMode },
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function testHostExtractLlm(
+  draft: CortexSettings,
+  sampleText?: string,
+): Promise<HostExtractTestPayload | null> {
+  try {
+    const validated = assertValidCortexSettings(draft);
+    const res = await fetch(CORTEX_API_ROUTE, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        action: 'settings-test',
+        settings: validated,
+        ...(sampleText ? { sampleText } : {}),
+      }),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { ok?: boolean; result?: HostExtractTestPayload };
+    if (!data.ok || !data.result) return null;
+    return data.result;
+  } catch {
+    return null;
+  }
+}
+
+function hashTextQuick(input: string): string {
+  let h = 5381;
+  const len = Math.min(input.length, 4096);
+  for (let i = 0; i < len; i++) {
+    h = ((h << 5) + h + input.charCodeAt(i)) >>> 0;
+  }
+  return `${input.length.toString(36)}_${h.toString(36)}`;
+}
+
 async function extractConceptsViaHostOrLocal(params: {
   sessionId?: string;
   nodeId: string;
   currentNodeTitle: string;
+  sectorSlogan?: string;
   existingNodeIds: readonly string[];
   messageId: string;
   assistantReply: string;
-  boldCandidates?: readonly string[];
 }): Promise<ExtractedConcept[]> {
-  const mergeBoldCandidates = (base: ExtractedConcept[]): ExtractedConcept[] => {
-    const out = [...base];
-    const seen = new Set(out.map((c) => c.term));
-    for (const raw of params.boldCandidates ?? []) {
-      if (out.length >= 6) break;
-      const clean = raw.trim().replace(/^[0-9.\s]+|[：:·。，,（）()[\]【】“”""]/g, '');
-      if (clean.length >= 2 && clean.length <= 12 && !seen.has(clean)) {
-        seen.add(clean);
-        out.push({ term: clean, reason: '正文核心标题/强调词' });
-      }
-    }
-    return out.slice(0, 6);
-  };
-
   try {
     const res = await fetch(CORTEX_API_ROUTE, {
       method: 'POST',
@@ -340,9 +445,9 @@ async function extractConceptsViaHostOrLocal(params: {
         ok?: boolean;
         result?: { concepts?: unknown };
       };
-      if (data.ok && data.result?.concepts) {
-        const list = assertValidExtractedConcepts(data.result.concepts);
-        if (list.length > 0) return mergeBoldCandidates(list);
+      if (data.ok && Array.isArray(data.result?.concepts)) {
+        // Respect intentional empty array [] from the host LLM (zero-noise "宁缺毋滥")
+        return assertValidExtractedConcepts(data.result.concepts);
       }
     }
   } catch {
@@ -351,10 +456,11 @@ async function extractConceptsViaHostOrLocal(params: {
 
   const local = await runConceptExtractPrompt({
     currentNodeTitle: params.currentNodeTitle,
+    ...(params.sectorSlogan ? { sectorSlogan: params.sectorSlogan } : {}),
     existingNodeIds: params.existingNodeIds,
     assistantReply: params.assistantReply.slice(0, 8000),
   });
-  return mergeBoldCandidates(local.concepts);
+  return local.concepts;
 }
 
 function showFloatingNotice(doc: Document | null, message: string): void {
@@ -403,7 +509,7 @@ export function apply(ctx: DshClientContextLike): void {
   let rootPickBannerEl: HTMLElement | null = null;
   let confirmPopoverEl: HTMLElement | null = null;
 
-  const EXTRACT_CACHE_STORAGE_KEY = 'cortex-cv:extracted-concepts-v1';
+  const EXTRACT_CACHE_STORAGE_KEY = 'cortex-cv:extracted-concepts-v2';
   const extractedCache = new Map<string, ExtractedConcept[]>();
   try {
     const raw = globalThis.sessionStorage?.getItem(EXTRACT_CACHE_STORAGE_KEY);
@@ -420,9 +526,9 @@ export function apply(ctx: DshClientContextLike): void {
   }
 
   let cacheSaveTimer: ReturnType<typeof setTimeout> | null = null;
-  const saveExtractedCache = (msgId: string, list: ExtractedConcept[]) => {
-    extractedCache.set(msgId, list);
-    while (extractedCache.size > 120) {
+  const saveExtractedCache = (cacheKey: string, list: ExtractedConcept[]) => {
+    extractedCache.set(cacheKey, list);
+    while (extractedCache.size > 160) {
       const oldest = extractedCache.keys().next().value;
       if (oldest === undefined) break;
       extractedCache.delete(oldest);
@@ -440,6 +546,25 @@ export function apply(ctx: DshClientContextLike): void {
     }, 500);
   };
 
+  let extractSettingsRevision = 0;
+  const settingsListeners = new Set<() => void>();
+  const bumpExtractSettingsRevision = () => {
+    extractSettingsRevision += 1;
+    extractedCache.clear();
+    try {
+      globalThis.sessionStorage?.removeItem(EXTRACT_CACHE_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    for (const fn of settingsListeners) {
+      try {
+        fn();
+      } catch {
+        // ignore
+      }
+    }
+  };
+
   // Serialize host LLM concept extraction (max 1 in-flight) so switching into long sessions never storms HTTP/disk
   let hostExtractChain: Promise<void> = Promise.resolve();
   const enqueueHostExtract = (task: () => Promise<void>): void => {
@@ -451,7 +576,6 @@ export function apply(ctx: DshClientContextLike): void {
   let hasHydratedOnce = false;
   let lastSyncedWsVersion = '';
   const checkedNonCortexSessions = new Set<string>();
-  const hostExtractCountBySession = new Map<string, number>();
   const inflightStateFetches = new Map<string, Promise<HostStateResponse | null>>();
 
   const notifyUi = () => {
@@ -1589,6 +1713,15 @@ export function apply(ctx: DshClientContextLike): void {
     if (!React) return null;
     const anchorRef = React.useRef<HTMLSpanElement | null>(null);
     const msgId = props.messageId ?? '';
+    const [rev, setRev] = React.useState(extractSettingsRevision);
+
+    React.useEffect(() => {
+      const onRev = () => setRev(extractSettingsRevision);
+      settingsListeners.add(onRev);
+      return () => {
+        settingsListeners.delete(onRev);
+      };
+    }, []);
 
     React.useEffect(() => {
       if (props.sessionId) activeSessionId = props.sessionId;
@@ -1629,69 +1762,47 @@ export function apply(ctx: DshClientContextLike): void {
           void saveHostState(props.sessionId, snap.graph, snap.transcripts);
         }
 
-        const cached = extractedCache.get(msgId);
+        const cacheKey = `${msgId}:${hashTextQuick(replyText)}`;
+        const cached = extractedCache.get(cacheKey);
         if (cached) {
           domHighlightManager.registerMessage(msgId, msgEls, cached, props.sessionId);
           return;
         }
 
-        const boldCandidates: string[] = [];
-        for (const el of msgEls) {
-          el.querySelectorAll('strong, b, h2, h3').forEach((b) => {
-            const txt = (b.textContent ?? '').trim();
-            if (txt.length >= 2 && txt.length <= 16) boldCandidates.push(txt);
-          });
-        }
         const active = store.getActiveNodeOrNull();
+        const cluster = active ? store.getCluster(active.cluster) : undefined;
         const existingNodeIds = store.getGraph().nodes.map((n) => n.id);
         const currentTitle = active?.title ?? activeSessionTitle ?? '当前会话';
 
-        // Step 1: Instant governed local extraction (<10ms)
-        void runConceptExtractPrompt({
-          currentNodeTitle: currentTitle,
-          existingNodeIds,
-          assistantReply: replyText.slice(0, 8000),
-        }).then((instant) => {
-          if (cancelled) return;
-          const initialList = [...instant.concepts];
-          const seen = new Set(initialList.map((c) => c.term));
-          for (const raw of boldCandidates) {
-            if (initialList.length >= 6) break;
-            const clean = raw.trim().replace(/^[0-9.\s]+|[：:·。，,（）()[\]【】“”""]/g, '');
-            if (clean.length >= 2 && clean.length <= 12 && !seen.has(clean)) {
-              seen.add(clean);
-              initialList.push({ term: clean, reason: '正文核心标题/强调词' });
-            }
+        // Step 1 (0ms, zero-noise): immediately highlight ONLY verbatim existing workspace nodes for instant teleport
+        const existingHits: ExtractedConcept[] = [];
+        for (const nodeId of existingNodeIds) {
+          if (nodeId === active?.id) continue;
+          if (replyText.includes(nodeId)) {
+            existingHits.push({ term: nodeId, reason: '工作区已存在对应独立节点' });
           }
-          if (initialList.length > 0) {
-            const trimmed = initialList.slice(0, 6);
-            saveExtractedCache(msgId, trimmed);
-            domHighlightManager.registerMessage(msgId, msgEls, trimmed, props.sessionId);
-          }
-        });
-
-        // Step 2: Serialized background host LLM extraction (capped at 2 per session so old history never storms host)
-        const sessionKey = props.sessionId ?? '__active__';
-        const used = hostExtractCountBySession.get(sessionKey) ?? 0;
-        if (used < 2) {
-          hostExtractCountBySession.set(sessionKey, used + 1);
-          enqueueHostExtract(async () => {
-            if (cancelled) return;
-            if (props.sessionId && activeSessionId && props.sessionId !== activeSessionId) return;
-            const concepts = await extractConceptsViaHostOrLocal({
-              ...(props.sessionId ? { sessionId: props.sessionId } : {}),
-              nodeId: active?.id ?? 'unassigned',
-              currentNodeTitle: currentTitle,
-              existingNodeIds,
-              messageId: msgId,
-              assistantReply: replyText,
-              boldCandidates,
-            });
-            if (cancelled) return;
-            saveExtractedCache(msgId, concepts);
-            domHighlightManager.registerMessage(msgId, msgEls, concepts, props.sessionId);
-          });
         }
+        if (existingHits.length > 0) {
+          domHighlightManager.registerMessage(msgId, msgEls, existingHits, props.sessionId);
+        }
+
+        // Step 2: Serialized semantic extraction via configured host LLM (or offline Intl.Segmenter per Settings)
+        enqueueHostExtract(async () => {
+          if (cancelled) return;
+          if (props.sessionId && activeSessionId && props.sessionId !== activeSessionId) return;
+          const concepts = await extractConceptsViaHostOrLocal({
+            ...(props.sessionId ? { sessionId: props.sessionId } : {}),
+            nodeId: active?.id ?? 'unassigned',
+            currentNodeTitle: currentTitle,
+            ...(cluster?.slogan ? { sectorSlogan: cluster.slogan } : {}),
+            existingNodeIds,
+            messageId: msgId,
+            assistantReply: replyText,
+          });
+          if (cancelled) return;
+          saveExtractedCache(cacheKey, concepts);
+          domHighlightManager.registerMessage(msgId, msgEls, concepts, props.sessionId);
+        });
       };
 
       // Defer initial DOM scan well past the session-switch paint window
@@ -1713,7 +1824,7 @@ export function apply(ctx: DshClientContextLike): void {
         if (retryTimer !== null) clearTimeout(retryTimer);
         domHighlightManager.unregisterMessage(msgId);
       };
-    }, [msgId, props.sessionId]);
+    }, [msgId, props.sessionId, rev]);
 
     return React.createElement('span', {
       ref: anchorRef,
@@ -1967,6 +2078,527 @@ export function apply(ctx: DshClientContextLike): void {
               readText: props?.readText,
               clearSelection: props?.clearSelection,
               dismiss: props?.dismiss,
+            })
+          : null,
+    ),
+  );
+
+  // DSH Native Settings Section: CORTEX.CV (choose host LLM for semantic concept extraction)
+  const CortexSettingsIcon = (props: SlotRenderProps) => {
+    if (!React) return null;
+    const sz = typeof props.size === 'number' && props.size > 0 ? props.size : 16;
+    return React.createElement(
+      'svg',
+      {
+        width: sz,
+        height: sz,
+        viewBox: '0 0 18 18',
+        fill: 'none',
+        'aria-hidden': 'true',
+      },
+      React.createElement('circle', {
+        cx: 9,
+        cy: 4.5,
+        r: 2.2,
+        stroke: 'currentColor',
+        strokeWidth: 1.5,
+      }),
+      React.createElement('circle', {
+        cx: 4.2,
+        cy: 13.2,
+        r: 2.1,
+        stroke: 'currentColor',
+        strokeWidth: 1.5,
+      }),
+      React.createElement('circle', {
+        cx: 13.8,
+        cy: 13.2,
+        r: 2.1,
+        stroke: 'currentColor',
+        strokeWidth: 1.5,
+      }),
+      React.createElement('path', {
+        d: 'M7.8 6.4L5.2 11.3M10.2 6.4L12.8 11.3M6.4 13.2H11.6',
+        stroke: 'currentColor',
+        strokeWidth: 1.35,
+        strokeLinecap: 'round',
+      }),
+    );
+  };
+
+  const CortexSettingsSection = () => {
+    if (!React) return null;
+    const rootRef = React.useRef<HTMLDivElement | null>(null);
+    const [loading, setLoading] = React.useState(true);
+    const [saving, setSaving] = React.useState(false);
+    const [testing, setTesting] = React.useState(false);
+    const [settings, setSettings] = React.useState<CortexSettings>({ ...DEFAULT_CORTEX_SETTINGS });
+    const [catalog, setCatalog] = React.useState<HostModelCatalog>({ groups: [] });
+    const [effective, setEffective] = React.useState<HostSettingsPayload['effectiveSelection']>({
+      mode: 'follow-default',
+    });
+    const [notice, setNotice] = React.useState<{ kind: 'ok' | 'warn' | 'err'; text: string } | null>(
+      null,
+    );
+    const [testResult, setTestResult] = React.useState<HostExtractTestPayload | null>(null);
+
+    const loadAll = async () => {
+      setLoading(true);
+      setNotice(null);
+      const data = await fetchHostSettings();
+      if (data) {
+        setSettings(data.settings);
+        setCatalog(data.catalog);
+        setEffective(data.effectiveSelection);
+      } else {
+        setNotice({ kind: 'err', text: '无法从 DSH 宿主加载 CORTEX 配置与模型目录' });
+      }
+      setLoading(false);
+    };
+
+    React.useEffect(() => {
+      if (rootRef.current) {
+        ensureCortexStylesInjected(rootRef.current.ownerDocument);
+      }
+      void loadAll();
+    }, []);
+
+    const selectedModelValue =
+      settings.extractProvider && settings.extractModel
+        ? `${settings.extractProvider}::${settings.extractModel}`
+        : '';
+
+    const selectedModelMeta = (() => {
+      if (!settings.extractProvider || !settings.extractModel) return undefined;
+      const g = catalog.groups.find((gr) => gr.id === settings.extractProvider);
+      return g?.models.find((m) => m.id === settings.extractModel);
+    })();
+
+    const handleModeChange = (mode: ExtractLlmMode) => {
+      setNotice(null);
+      setSettings((prev) => {
+        if (mode !== 'custom') {
+          return { ...prev, extractLlmMode: mode };
+        }
+        if (prev.extractProvider && prev.extractModel) {
+          return { ...prev, extractLlmMode: 'custom' };
+        }
+        const firstGroup = catalog.groups[0];
+        const firstModel = firstGroup?.models[0];
+        const defProvider = catalog.defaultProvider ?? firstGroup?.id;
+        const defModel = catalog.defaultModel ?? firstModel?.id;
+        return {
+          ...prev,
+          extractLlmMode: 'custom',
+          ...(defProvider ? { extractProvider: defProvider } : {}),
+          ...(defModel ? { extractModel: defModel } : {}),
+        };
+      });
+    };
+
+    const handleModelSelect = (encoded: string) => {
+      setNotice(null);
+      const sep = encoded.indexOf('::');
+      if (sep <= 0) return;
+      const provider = encoded.slice(0, sep);
+      const model = encoded.slice(sep + 2);
+      setSettings((prev) => {
+        const next: CortexSettings = {
+          version: 1,
+          extractLlmMode: 'custom',
+          extractProvider: provider,
+          extractModel: model,
+          maxConceptsPerMessage: prev.maxConceptsPerMessage,
+          strictDomainFilter: prev.strictDomainFilter,
+        };
+        return next;
+      });
+    };
+
+    const buildNormalizedDraft = (): CortexSettings => {
+      const base: CortexSettings = {
+        version: 1,
+        extractLlmMode: settings.extractLlmMode,
+        maxConceptsPerMessage: settings.maxConceptsPerMessage,
+        strictDomainFilter: settings.strictDomainFilter,
+        ...(settings.extractLlmMode === 'custom' && settings.extractProvider
+          ? { extractProvider: settings.extractProvider }
+          : {}),
+        ...(settings.extractLlmMode === 'custom' && settings.extractModel
+          ? { extractModel: settings.extractModel }
+          : {}),
+        ...(settings.extractLlmMode !== 'offline' && settings.extractReasoningEffort
+          ? { extractReasoningEffort: settings.extractReasoningEffort }
+          : {}),
+      };
+      return base;
+    };
+
+    const handleSave = async () => {
+      if (
+        settings.extractLlmMode === 'custom' &&
+        (!settings.extractProvider || !settings.extractModel)
+      ) {
+        setNotice({ kind: 'warn', text: '请先在下方选择一个宿主模型，或切换为跟随默认模型' });
+        return;
+      }
+      setSaving(true);
+      setNotice(null);
+      const draft = buildNormalizedDraft();
+      const saved = await saveHostSettings(draft);
+      setSaving(false);
+      if (saved) {
+        setSettings(saved.settings);
+        setEffective(saved.effectiveSelection);
+        bumpExtractSettingsRevision();
+        setNotice({
+          kind: 'ok',
+          text: '配置已保存并生效，已清空旧识词缓存，当前会话正文将按新引擎重新识别。',
+        });
+      } else {
+        setNotice({ kind: 'err', text: '保存失败，请检查宿主连接后重试。' });
+      }
+    };
+
+    const handleTest = async () => {
+      setTesting(true);
+      setNotice(null);
+      setTestResult(null);
+      const draft = buildNormalizedDraft();
+      const res = await testHostExtractLlm(draft);
+      setTesting(false);
+      if (res) {
+        setTestResult(res);
+      } else {
+        setNotice({ kind: 'err', text: '测试请求失败，宿主接口未响应。' });
+      }
+    };
+
+    const effectiveLabel =
+      effective.mode === 'offline'
+        ? 'OFFLINE // 本地 Intl.Segmenter'
+        : effective.provider && effective.model
+          ? `${effective.mode === 'custom' ? 'CUSTOM' : 'DEFAULT'} // ${effective.provider} / ${effective.model}`
+          : 'UNCONFIGURED // 未检测到默认宿主模型';
+
+    return React.createElement(
+      'div',
+      { ref: rootRef, className: 'cv-set-root' },
+      React.createElement(
+        'div',
+        { className: 'cv-set-header' },
+        React.createElement(
+          'div',
+          null,
+          React.createElement('h2', { className: 'cv-set-title' }, 'CORTEX.CV 语义概念提取'),
+          React.createElement(
+            'p',
+            { className: 'cv-set-sub' },
+            '配置对话正文自动识词（红/青下划线高亮）所使用的 DSH 宿主 LLM 与过滤策略，推荐选用低延迟快模型。',
+          ),
+        ),
+        React.createElement('span', { className: 'cv-set-badge' }, effectiveLabel),
+      ),
+
+      React.createElement(
+        'div',
+        { className: 'cv-set-card' },
+        React.createElement(
+          'div',
+          { className: 'cv-set-card-head' },
+          React.createElement('span', { className: 'cv-set-card-title' }, '语义提取引擎'),
+          React.createElement(
+            'button',
+            {
+              type: 'button',
+              className: 'cv-set-btn',
+              disabled: loading,
+              onClick: () => void loadAll(),
+            },
+            loading ? '加载中…' : '刷新宿主模型列表',
+          ),
+        ),
+        React.createElement(
+          'div',
+          { className: 'cv-set-modes' },
+          React.createElement(
+            'button',
+            {
+              type: 'button',
+              className: `cv-set-mode-btn ${settings.extractLlmMode === 'follow-default' ? 'is-active' : ''}`,
+              onClick: () => handleModeChange('follow-default'),
+            },
+            React.createElement('span', { className: 'cv-set-mode-name' }, '跟随 DSH 默认模型'),
+            React.createElement(
+              'span',
+              { className: 'cv-set-mode-desc' },
+              catalog.defaultProvider && catalog.defaultModel
+                ? `当前：${catalog.defaultProvider} / ${catalog.defaultModel}`
+                : '自动使用 DSH 全局默认模型',
+            ),
+          ),
+          React.createElement(
+            'button',
+            {
+              type: 'button',
+              className: `cv-set-mode-btn ${settings.extractLlmMode === 'custom' ? 'is-active' : ''}`,
+              onClick: () => handleModeChange('custom'),
+            },
+            React.createElement('span', { className: 'cv-set-mode-name' }, '指定宿主 LLM'),
+            React.createElement(
+              'span',
+              { className: 'cv-set-mode-desc' },
+              '从已配置的宿主模型目录单独指定一个快模型用于识词',
+            ),
+          ),
+          React.createElement(
+            'button',
+            {
+              type: 'button',
+              className: `cv-set-mode-btn ${settings.extractLlmMode === 'offline' ? 'is-active' : ''}`,
+              onClick: () => handleModeChange('offline'),
+            },
+            React.createElement('span', { className: 'cv-set-mode-name' }, '仅本地离线分词'),
+            React.createElement(
+              'span',
+              { className: 'cv-set-mode-desc' },
+              '使用 Intl.Segmenter + 名词守门器，零 Token 消耗',
+            ),
+          ),
+        ),
+
+        settings.extractLlmMode === 'custom'
+          ? React.createElement(
+              'div',
+              { className: 'cv-set-row' },
+              React.createElement(
+                'div',
+                { className: 'cv-set-field' },
+                React.createElement('label', { className: 'cv-set-label' }, '宿主 LLM 模型'),
+                React.createElement(
+                  'select',
+                  {
+                    className: 'cv-set-select',
+                    value: selectedModelValue,
+                    disabled: loading || catalog.groups.length === 0,
+                    onChange: (ev: Event) => {
+                      const v = (ev.target as HTMLSelectElement | null)?.value ?? '';
+                      handleModelSelect(v);
+                    },
+                  },
+                  catalog.groups.length === 0
+                    ? React.createElement(
+                        'option',
+                        { value: '' },
+                        '未检测到可用宿主模型（请先在「模型」设置中配置）',
+                      )
+                    : [
+                        React.createElement(
+                          'option',
+                          { key: '__empty__', value: '' },
+                          '请选择宿主 Provider / 模型…',
+                        ),
+                        ...catalog.groups.map((g) =>
+                          React.createElement(
+                            'optgroup',
+                            { key: g.id, label: `${g.name} (${g.id})` },
+                            g.models.map((m) =>
+                              React.createElement(
+                                'option',
+                                { key: `${g.id}::${m.id}`, value: `${g.id}::${m.id}` },
+                                `${m.name} (${m.id})`,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                ),
+              ),
+              selectedModelMeta?.reasoningEfforts && selectedModelMeta.reasoningEfforts.length > 0
+                ? React.createElement(
+                    'div',
+                    { className: 'cv-set-field', style: { maxWidth: '180px' } },
+                    React.createElement(
+                      'label',
+                      { className: 'cv-set-label' },
+                      '思考档位（可选）',
+                    ),
+                    React.createElement(
+                      'select',
+                      {
+                        className: 'cv-set-select',
+                        value: settings.extractReasoningEffort ?? '',
+                        onChange: (ev: Event) => {
+                          const v = (ev.target as HTMLSelectElement | null)?.value ?? '';
+                          setSettings((prev) => {
+                            const next: CortexSettings = {
+                              version: 1,
+                              extractLlmMode: prev.extractLlmMode,
+                              ...(prev.extractProvider ? { extractProvider: prev.extractProvider } : {}),
+                              ...(prev.extractModel ? { extractModel: prev.extractModel } : {}),
+                              ...(v ? { extractReasoningEffort: v } : {}),
+                              maxConceptsPerMessage: prev.maxConceptsPerMessage,
+                              strictDomainFilter: prev.strictDomainFilter,
+                            };
+                            return next;
+                          });
+                        },
+                      },
+                      React.createElement('option', { value: '' }, '模型默认'),
+                      ...selectedModelMeta.reasoningEfforts.map((eff) =>
+                        React.createElement('option', { key: eff, value: eff }, eff),
+                      ),
+                    ),
+                  )
+                : null,
+            )
+          : null,
+      ),
+
+      React.createElement(
+        'div',
+        { className: 'cv-set-card' },
+        React.createElement(
+          'div',
+          { className: 'cv-set-card-head' },
+          React.createElement('span', { className: 'cv-set-card-title' }, '精准度与过滤策略'),
+        ),
+        React.createElement(
+          'div',
+          { className: 'cv-set-row' },
+          React.createElement(
+            'label',
+            { className: 'cv-set-toggle' },
+            React.createElement('input', {
+              type: 'checkbox',
+              checked: settings.strictDomainFilter,
+              onChange: (ev: Event) => {
+                const checked = Boolean((ev.target as HTMLInputElement | null)?.checked);
+                setSettings((prev) => ({ ...prev, strictDomainFilter: checked }));
+              },
+            }),
+            React.createElement(
+              'span',
+              null,
+              '启用严格名词守门器（拦截动宾短句、流程标题、泛化虚词与代码变量）',
+            ),
+          ),
+          React.createElement(
+            'div',
+            { className: 'cv-set-field', style: { maxWidth: '170px', minWidth: '150px' } },
+            React.createElement('label', { className: 'cv-set-label' }, '单条回复最大提取词数'),
+            React.createElement(
+              'select',
+              {
+                className: 'cv-set-select',
+                value: String(settings.maxConceptsPerMessage),
+                onChange: (ev: Event) => {
+                  const n = Number((ev.target as HTMLSelectElement | null)?.value ?? 6);
+                  setSettings((prev) => ({
+                    ...prev,
+                    maxConceptsPerMessage: Math.max(3, Math.min(8, Number.isFinite(n) ? n : 6)),
+                  }));
+                },
+              },
+              ...[3, 4, 5, 6, 7, 8].map((n) =>
+                React.createElement('option', { key: String(n), value: String(n) }, `${n} 个`),
+              ),
+            ),
+          ),
+        ),
+      ),
+
+      React.createElement(
+        'div',
+        { className: 'cv-set-actions' },
+        React.createElement(
+          'button',
+          {
+            type: 'button',
+            className: 'cv-set-btn primary',
+            disabled: saving || loading,
+            onClick: () => void handleSave(),
+          },
+          saving ? '保存中…' : '保存并重新识词',
+        ),
+        React.createElement(
+          'button',
+          {
+            type: 'button',
+            className: 'cv-set-btn',
+            disabled: testing || loading,
+            onClick: () => void handleTest(),
+          },
+          testing ? '正在实测…' : '测试当前模型识词',
+        ),
+      ),
+
+      notice
+        ? React.createElement(
+            'div',
+            { className: `cv-set-status ${notice.kind}` },
+            React.createElement('span', null, notice.text),
+          )
+        : null,
+
+      testResult
+        ? React.createElement(
+            'div',
+            { className: `cv-set-status ${testResult.ok ? 'ok' : 'warn'}` },
+            React.createElement(
+              'span',
+              null,
+              testResult.mode === 'offline'
+                ? `离线分词测试通过 · 耗时 ${testResult.latencyMs}ms · 命中 ${testResult.concepts.length} 个领域概念`
+                : testResult.ok
+                  ? `宿主 LLM 语义提取成功 (${testResult.provider}/${testResult.model}) · 耗时 ${testResult.latencyMs}ms · 命中 ${testResult.concepts.length} 个领域概念`
+                  : `宿主 LLM 未命中（${testResult.error ?? '已降级离线分词'}）· 耗时 ${testResult.latencyMs}ms`,
+            ),
+            React.createElement(
+              'div',
+              { className: 'cv-set-chips' },
+              testResult.concepts.length > 0
+                ? testResult.concepts.map((c) =>
+                    React.createElement(
+                      'span',
+                      { key: c.term, className: 'cv-set-chip', title: c.reason },
+                      `${c.term} · ${c.reason}`,
+                    ),
+                  )
+                : React.createElement('span', { className: 'cv-set-label' }, '（返回空数组：无高价值领域概念）'),
+            ),
+          )
+        : null,
+    );
+  };
+
+  // Register native DSH Settings page & navigation icon for CORTEX.CV
+  safeInjectSlot('settings.section', () =>
+    ctx.slots?.register?.(
+      {
+        name: 'settings.section',
+        id: 'cortex-cv',
+        order: 28,
+        label: () => 'CORTEX.CV',
+        locale: 'dsh-cortex-cv',
+      },
+      () => (React ? React.createElement(CortexSettingsSection, null) : null),
+    ),
+  );
+
+  safeInjectSlot('settings.section.icon', () =>
+    ctx.slots?.register?.(
+      {
+        name: 'settings.section.icon',
+        id: 'cortex-cv',
+        order: 28,
+        locale: 'dsh-cortex-cv',
+      },
+      (props) =>
+        React
+          ? React.createElement(CortexSettingsIcon, {
+              size: props?.size,
+              active: props?.active,
             })
           : null,
     ),
