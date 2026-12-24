@@ -236,6 +236,22 @@ test('Stage 1: explicit cortexify, child badge count, root archive signal-lost, 
     assert.equal(forkedCalls[0].origin, 'side');
     assert.equal(forkedCalls[0].sessionId, 'dsh-root-99');
 
+    // 3b. Re-spawning an existing term must reuse its exact sessionId without duplicating forks
+    const c1Dup = await controller.spawnChildNode({
+      term: '青贮',
+      spawnKind: '点词分化',
+      parentNodeId: '大型青贮牧场',
+    });
+    assert.equal(c1Dup.sessionId, 'dsh-child-sess-1');
+    assert.equal(forkedCalls.length, 2);
+
+    // 3c. markSessionTurnActive transitions 0T_PENDING child node to active 1T once a reply lands
+    const turnStore = new CortexStore(c2.snapshot.graph, c2.snapshot.transcripts);
+    assert.equal(turnStore.getNode('青贮')?.userTurns, 0);
+    assert.equal(turnStore.markSessionTurnActive('dsh-child-sess-1'), true);
+    assert.equal(turnStore.getNode('青贮')?.userTurns, 1);
+    assert.equal(turnStore.markSessionTurnActive('dsh-child-sess-1'), false);
+
     // Verify root session badge info reports 2 child sessions
     const verifyStore = new CortexStore(c2.snapshot.graph, c2.snapshot.transcripts);
     assert.equal(verifyStore.isSessionCortexified('dsh-root-99'), true);

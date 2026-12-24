@@ -707,6 +707,20 @@ export class CortexStore {
     return { stabilized: wasEphemeral && !isEphemeralNode(node, this.graph.nodes), assistantMessageId: assistantMsgId };
   }
 
+  markSessionTurnActive(sessionId: string): boolean {
+    const node = this.getNodeBySessionId(sessionId);
+    if (!node || node.userTurns > 0) return false;
+    node.userTurns = 1;
+    node.updatedAt = Date.now();
+    node.title = node.title.replace(/（0轮[^）]*）/, '（独立节点会话）');
+    const parentEdge = this.graph.edges.find((e) => e.to === node.id && !e.cross);
+    if (parentEdge && (parentEdge.label.includes('0轮') || parentEdge.label.includes('速查'))) {
+      parentEdge.label = '点词固化';
+    }
+    this.emit({ kind: 'turn', activeNodeId: this.graph.activeNodeId, affectedIds: [node.id] });
+    return true;
+  }
+
   attachAssistantConcepts(
     nodeId: string,
     messageId: string,

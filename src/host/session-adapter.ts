@@ -49,7 +49,7 @@ interface DshSessionControllerLike {
     atSeq?: number;
     origin?: 'side';
   }): Promise<{ sessionId?: string }>;
-  create?(request: { cwd?: string }): Promise<{ sessionId?: string }>;
+  create?(request: { workspaceId?: string; cwd?: string }): Promise<{ sessionId?: string }>;
   rename?(request: { sessionId: string; title: string }): Promise<unknown>;
 }
 
@@ -58,6 +58,7 @@ interface DshWorkspaceRegistryLike {
     sessionId: string,
     options?: { stopActivity?: boolean },
   ): Promise<void>;
+  resolveByPath?(path: string): Promise<{ id?: string } | undefined>;
 }
 
 interface DshSessionsServiceLike {
@@ -278,7 +279,12 @@ export class CordisDshHostAdapter extends LocalFallbackHostAdapter {
       }
       if (!createdId && typeof ctrl.create === 'function') {
         try {
-          const created = await ctrl.create({ cwd: this.workspaceRoot });
+          const registry = this.getWorkspaceRegistry();
+          const ws = await registry?.resolveByPath?.(this.workspaceRoot).catch(() => undefined);
+          const created = await ctrl.create({
+            cwd: this.workspaceRoot,
+            ...(ws?.id ? { workspaceId: ws.id } : {}),
+          });
           if (typeof created?.sessionId === 'string' && created.sessionId.length > 0) {
             createdId = created.sessionId;
           }

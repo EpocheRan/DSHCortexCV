@@ -55,6 +55,7 @@ export interface CortexHostController {
     spawnKind: string;
     parentNodeId?: string;
     sourceExcerpt?: string;
+    childSessionId?: string;
   }): Promise<{
     nodeId: string;
     sessionId: string;
@@ -178,37 +179,64 @@ export function createCortexHostController(
       await adapter.persistSnapshot(graph, transcripts);
     },
 
-    async spawnChildNode({ term, spawnKind, parentNodeId, sourceExcerpt }) {
+    async spawnChildNode({ term, spawnKind, parentNodeId, sourceExcerpt, childSessionId }) {
       const store = await ensureStore();
+      const cleanTerm = term.trim();
+      const existing = store.getNode(cleanTerm);
       const parent =
         (parentNodeId ? store.getNode(parentNodeId) : undefined) ?? store.getActiveNode();
       const cluster = store.getCluster(parent.cluster);
+
+      // Never create a duplicate child session if the node already exists
+      if (existing) {
+        store.teleportTo(existing.id);
+        const anchor = await runOriginAnchorPrompt(
+          {
+            parentNodeTitle: parent.title,
+            sectorSlogan: cluster?.slogan ?? parent.cluster,
+            conceptTerm: cleanTerm,
+            ...(sourceExcerpt ? { sourceExcerpt } : {}),
+          },
+          adapter.getLlmInvoker(),
+        );
+        return {
+          nodeId: existing.id,
+          sessionId: existing.sessionId,
+          anchor,
+          snapshot: buildSnapshot(store),
+        };
+      }
+
       const rootNode = cluster ? store.getNode(cluster.rootId) : undefined;
       const anchor = await runOriginAnchorPrompt(
         {
           parentNodeTitle: parent.title,
           sectorSlogan: cluster?.slogan ?? parent.cluster,
-          conceptTerm: term,
+          conceptTerm: cleanTerm,
           ...(sourceExcerpt ? { sourceExcerpt } : {}),
         },
         adapter.getLlmInvoker(),
       );
 
-      // Attach derived child session directly beneath the root session (DSH sidechat requires non-side parent)
-      const forkSourceSessionId =
-        rootNode && !rootNode.sessionId.startsWith('sess-')
-          ? rootNode.sessionId
-          : parent.sessionId;
+      let sessionId = childSessionId?.trim() || '';
+      if (!sessionId) {
+        // Attach derived child session directly beneath the root session (DSH sidechat requires non-side parent)
+        const forkSourceSessionId =
+          rootNode && !rootNode.sessionId.startsWith('sess-')
+            ? rootNode.sessionId
+            : parent.sessionId;
 
-      const { sessionId } = await adapter.createChildSession({
-        parentSessionId: forkSourceSessionId,
-        title: term,
-        anchorSystem: anchor.rendered.system,
-        anchorUser: anchor.rendered.user,
-      });
+        const created = await adapter.createChildSession({
+          parentSessionId: forkSourceSessionId,
+          title: cleanTerm,
+          anchorSystem: anchor.rendered.system,
+          anchorUser: anchor.rendered.user,
+        });
+        sessionId = created.sessionId;
+      }
 
       const result = store.spawnOrTeleport({
-        term,
+        term: cleanTerm,
         spawnKind,
         parentNodeId: parent.id,
         sessionId,
@@ -300,22 +328,35 @@ async function resolveSessionMeta(
   sessionId: string | undefined,
   fallbackRoot: string,
   clientTitle?: string,
-): Promise<{ root: string; title?: string }> {
+): Promise<{ root: string; title?: string; isChildSession: boolean }> {
   if (!sessionId) {
-    return { root: fallbackRoot, ...(clientTitle ? { title: clientTitle } : {}) };
+    return {
+      root: fallbackRoot,
+      ...(clientTitle ? { title: clientTitle } : {}),
+      isChildSession: false,
+    };
   }
 
   let resolvedTitle = clientTitle?.trim() || undefined;
   let resolvedRoot = fallbackRoot;
+  let isChildSession = false;
 
   const sessions = ctx.get?.('sessions') as
-    | { get?(id: string): { header?: { cwd?: string; title?: string } } | undefined }
+    | {
+        get?(id: string): {
+          header?: { cwd?: string; title?: string; origin?: string; parentSession?: string };
+        } | undefined;
+      }
     | undefined;
   const liveSession = sessions?.get?.(sessionId);
 
   if (liveSession) {
     const liveCwd = liveSession.header?.cwd;
     if (typeof liveCwd === 'string' && liveCwd.length > 0) resolvedRoot = liveCwd;
+    const origin = liveSession.header?.origin;
+    if (origin === 'side' || origin === 'subagent' || Boolean(liveSession.header?.parentSession)) {
+      isChildSession = true;
+    }
 
     const sessionTitleSvc = ctx.get?.('sessionTitle') as
       | { get?(session: unknown): { title?: string } | undefined }
@@ -328,9 +369,21 @@ async function resolveSessionMeta(
     }
   }
 
-  if (resolvedRoot === fallbackRoot || !resolvedTitle) {
+  if (resolvedRoot === fallbackRoot || !resolvedTitle || !isChildSession) {
     const persistence = ctx.get?.('sessionPersistence') as
-      | { stat?(id: string): Promise<{ header?: { cwd?: string; title?: string } } | undefined> }
+      | {
+          stat?(id: string): Promise<
+            | {
+                header?: {
+                  cwd?: string;
+                  title?: string;
+                  origin?: string;
+                  parentSession?: string;
+                };
+              }
+            | undefined
+          >;
+        }
       | undefined;
     if (typeof persistence?.stat === 'function') {
       try {
@@ -343,13 +396,25 @@ async function resolveSessionMeta(
         if (!resolvedTitle && typeof persistedTitle === 'string' && persistedTitle.trim()) {
           resolvedTitle = persistedTitle.trim();
         }
+        const persistedOrigin = snap?.header?.origin;
+        if (
+          persistedOrigin === 'side' ||
+          persistedOrigin === 'subagent' ||
+          Boolean(snap?.header?.parentSession)
+        ) {
+          isChildSession = true;
+        }
       } catch {
         // Fall back cleanly
       }
     }
   }
 
-  return { root: resolvedRoot, ...(resolvedTitle ? { title: resolvedTitle } : {}) };
+  return {
+    root: resolvedRoot,
+    ...(resolvedTitle ? { title: resolvedTitle } : {}),
+    isChildSession,
+  };
 }
 
 export const name = 'dsh-cortex-cv';
@@ -404,7 +469,12 @@ export function apply(
                   ...(sessionId ? { sessionId } : {}),
                   ...(meta.title ? { title: meta.title } : {}),
                 });
-                return jsonResponse({ ok: true, workspaceRoot: meta.root, snapshot });
+                return jsonResponse({
+                  ok: true,
+                  workspaceRoot: meta.root,
+                  isChildSession: meta.isChildSession,
+                  snapshot,
+                });
               }
               case 'reset': {
                 const snapshot = await ctrl.resetWorkspace();
@@ -456,11 +526,22 @@ export function apply(
                   typeof body.parentNodeId === 'string' ? body.parentNodeId : undefined;
                 const sourceExcerpt =
                   typeof body.sourceExcerpt === 'string' ? body.sourceExcerpt : undefined;
+                const childSessionId =
+                  typeof body.childSessionId === 'string' ? body.childSessionId : undefined;
+                if (childSessionId && term.trim()) {
+                  const sessionCtrl = ctx.get?.('sessionController') as
+                    | { rename?(req: { sessionId: string; title: string }): Promise<unknown> }
+                    | undefined;
+                  await sessionCtrl
+                    ?.rename?.({ sessionId: childSessionId, title: term.trim() })
+                    .catch(() => undefined);
+                }
                 const result = await ctrl.spawnChildNode({
                   term,
                   spawnKind,
                   ...(parentNodeId ? { parentNodeId } : {}),
                   ...(sourceExcerpt ? { sourceExcerpt } : {}),
+                  ...(childSessionId ? { childSessionId } : {}),
                 });
                 return jsonResponse({ ok: true, result });
               }

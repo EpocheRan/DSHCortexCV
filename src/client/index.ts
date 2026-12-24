@@ -112,10 +112,15 @@ function tryLoadReact(): ReactLike | null {
   return null;
 }
 
+interface HostStateResponse {
+  readonly snapshot: HostGraphSnapshot;
+  readonly isChildSession: boolean;
+}
+
 async function fetchHostState(
   sessionId: string | undefined,
   title?: string,
-): Promise<HostGraphSnapshot | null> {
+): Promise<HostStateResponse | null> {
   try {
     const res = await fetch(CORTEX_API_ROUTE, {
       method: 'POST',
@@ -124,9 +129,16 @@ async function fetchHostState(
       body: JSON.stringify({ action: 'state', sessionId, ...(title ? { title } : {}) }),
     });
     if (!res.ok) return null;
-    const data = (await res.json()) as { ok?: boolean; snapshot?: unknown };
+    const data = (await res.json()) as {
+      ok?: boolean;
+      isChildSession?: boolean;
+      snapshot?: unknown;
+    };
     if (!data.ok || !data.snapshot) return null;
-    return assertValidHostGraphSnapshot(data.snapshot);
+    return {
+      snapshot: assertValidHostGraphSnapshot(data.snapshot),
+      isChildSession: data.isChildSession === true,
+    };
   } catch {
     return null;
   }
@@ -164,6 +176,7 @@ async function spawnHostChildNode(params: {
   spawnKind: string;
   parentNodeId?: string;
   sourceExcerpt?: string;
+  childSessionId?: string;
 }): Promise<HostGraphSnapshot | null> {
   try {
     const res = await fetch(CORTEX_API_ROUTE, {
@@ -177,6 +190,7 @@ async function spawnHostChildNode(params: {
         spawnKind: params.spawnKind,
         ...(params.parentNodeId ? { parentNodeId: params.parentNodeId } : {}),
         ...(params.sourceExcerpt ? { sourceExcerpt: params.sourceExcerpt } : {}),
+        ...(params.childSessionId ? { childSessionId: params.childSessionId } : {}),
       }),
     });
     if (!res.ok) return null;
@@ -398,16 +412,57 @@ export function apply(ctx: DshClientContextLike): void {
     }
   };
 
+  const knownChildSessionIds = new Set<string>();
+  const spawningTerms = new Set<string>();
+
   const switchHostSession = (sessionId: string) => {
     if (!sessionId || sessionId.startsWith('sess-')) return;
+    // DSH uiWorkspace.openSession accepts SessionTarget = SessionId (string) | SubagentAddress
     const uiWorkspace = ctx.get?.('uiWorkspace') as
-      | { openSession?: (target: { sessionId: string }) => void }
+      | { openSession?: (target: string) => void }
       | undefined;
     try {
-      uiWorkspace?.openSession?.({ sessionId });
+      uiWorkspace?.openSession?.(sessionId);
     } catch {
       // Ignore if session id is local-only
     }
+  };
+
+  const forkChildSessionViaClient = async (rootSessionId: string): Promise<string | undefined> => {
+    if (!rootSessionId || rootSessionId.startsWith('sess-')) return undefined;
+    const sessionsSvc = ctx.get?.('sessions') as
+      | {
+          fork?(opts: {
+            sessionId: string;
+            atSeq?: number;
+            origin?: 'side';
+            increaseTitle?: boolean;
+          }): Promise<string>;
+          refresh?(): Promise<void>;
+        }
+      | undefined;
+    if (typeof sessionsSvc?.fork !== 'function') return undefined;
+    try {
+      const childId = await sessionsSvc.fork({
+        sessionId: rootSessionId,
+        origin: 'side',
+        atSeq: 0,
+        increaseTitle: false,
+      });
+      if (typeof childId === 'string' && childId.length > 0) return childId;
+    } catch {
+      try {
+        const childId = await sessionsSvc.fork({
+          sessionId: rootSessionId,
+          origin: 'side',
+          increaseTitle: false,
+        });
+        if (typeof childId === 'string' && childId.length > 0) return childId;
+      } catch {
+        // Fall through to host-side fork/create
+      }
+    }
+    return undefined;
   };
 
   let closePopoverCleanup: (() => void) | null = null;
@@ -657,8 +712,9 @@ export function apply(ctx: DshClientContextLike): void {
       return;
     }
 
-    // Existing node -> focus in CORTEX & switch DSH session
-    const existing = store.getNode(term.trim());
+    // Existing node -> focus in CORTEX & switch DSH session (NEVER spawn duplicate!)
+    const cleanTerm = term.trim();
+    const existing = store.getNode(cleanTerm);
     if (existing) {
       const existingCl = store.getCluster(existing.cluster);
       openCortexSidebar();
@@ -671,23 +727,46 @@ export function apply(ctx: DshClientContextLike): void {
       return;
     }
 
-    // Spawn real DSH child session via host route (falls back to local branchController if offline)
-    openCortexSidebar();
-    const hostSnap = await spawnHostChildNode({
-      sessionId: sid,
-      term: term.trim(),
-      spawnKind,
-      parentNodeId: sourceParent.id,
-      sourceExcerpt: excerpt,
-    });
-    if (hostSnap) {
-      store.hydrate(hostSnap.graph, hostSnap.transcripts);
-      const spawned = store.getNode(term.trim());
-      if (spawned) store.teleportTo(spawned.id);
-    } else {
-      await branchController.branchOrTeleport(term, spawnKind, excerpt, sourceParent.id);
-      const snap = store.getSnapshot();
-      void saveHostState(sid, snap.graph, snap.transcripts);
+    if (spawningTerms.has(cleanTerm)) return;
+    spawningTerms.add(cleanTerm);
+    try {
+      openCortexSidebar();
+      // Prefer client-side sessions.fork so the child session is immediately catalogued in DSH
+      // and inherits the root session's Workspace automatically (zero "select workspace" prompt!)
+      const rootNode = parentCluster ? store.getNode(parentCluster.rootId) : undefined;
+      const forkRootId =
+        rootNode && !rootNode.sessionId.startsWith('sess-')
+          ? rootNode.sessionId
+          : sourceParent.sessionId;
+      const clientChildId = await forkChildSessionViaClient(forkRootId);
+
+      const hostSnap = await spawnHostChildNode({
+        sessionId: sid,
+        term: cleanTerm,
+        spawnKind,
+        parentNodeId: sourceParent.id,
+        sourceExcerpt: excerpt,
+        ...(clientChildId ? { childSessionId: clientChildId } : {}),
+      });
+      if (hostSnap) {
+        store.hydrate(hostSnap.graph, hostSnap.transcripts);
+        const spawned = store.getNode(cleanTerm);
+        if (spawned) {
+          knownChildSessionIds.add(spawned.sessionId);
+          store.teleportTo(spawned.id);
+          switchHostSession(spawned.sessionId);
+        }
+        if (!clientChildId) {
+          const sessionsSvc = ctx.get?.('sessions') as { refresh?(): Promise<void> } | undefined;
+          void sessionsSvc?.refresh?.().catch(() => undefined);
+        }
+      } else {
+        await branchController.branchOrTeleport(cleanTerm, spawnKind, excerpt, sourceParent.id);
+        const snap = store.getSnapshot();
+        void saveHostState(sid, snap.graph, snap.transcripts);
+      }
+    } finally {
+      spawningTerms.delete(cleanTerm);
     }
   };
 
@@ -729,44 +808,6 @@ export function apply(ctx: DshClientContextLike): void {
           React.createElement('rect', { x: 5.5, y: 5.5, width: 4, height: 4, fill: stroke }),
           React.createElement('rect', { x: 5.5, y: 14.5, width: 3.5, height: 3.5, fill: '#2ce6a8' }),
           React.createElement('rect', { x: 14, y: 14, width: 4.5, height: 4.5, fill: accent }),
-        );
-      }
-    : undefined;
-
-  const ScanReticleIcon = React
-    ? (props?: { active?: boolean }) => {
-        const col = props?.active ? '#2ce6a8' : '#7c92a4';
-        return React.createElement(
-          'svg',
-          {
-            width: 13,
-            height: 13,
-            viewBox: '0 0 20 20',
-            fill: 'none',
-            'aria-hidden': 'true',
-          },
-          React.createElement('path', {
-            d: 'M2 6V2H6M14 2H18V6M18 14V18H14M6 18H2V14',
-            stroke: col,
-            strokeWidth: 1.6,
-          }),
-          React.createElement('line', {
-            x1: 4.5,
-            y1: 10,
-            x2: 15.5,
-            y2: 10,
-            stroke: props?.active ? '#c8ff00' : col,
-            strokeWidth: 1.6,
-          }),
-          React.createElement('line', {
-            x1: 6,
-            y1: 14,
-            x2: 14,
-            y2: 14,
-            stroke: col,
-            strokeWidth: 1.4,
-            strokeDasharray: '2.5 1.5',
-          }),
         );
       }
     : undefined;
@@ -876,9 +917,12 @@ export function apply(ctx: DshClientContextLike): void {
         },
       });
 
-      void fetchHostState(props.sessionId, liveTitle).then((snap) => {
-        if (snap) {
-          store.hydrate(snap.graph, snap.transcripts);
+      void fetchHostState(props.sessionId, liveTitle).then((res) => {
+        if (res) {
+          if (props.sessionId && res.isChildSession) {
+            knownChildSessionIds.add(props.sessionId);
+          }
+          store.hydrate(res.snapshot.graph, res.snapshot.transcripts);
         }
         hydrating = false;
       });
@@ -899,12 +943,18 @@ export function apply(ctx: DshClientContextLike): void {
   const ComposerCortexButton = (props: SlotRenderProps) => {
     if (!React) return null;
     const [, setTick] = React.useState(0);
+    const [compact, setCompact] = React.useState(false);
+    const [checkedSid, setCheckedSid] = React.useState<string | null>(null);
     const btnRef = React.useRef<HTMLButtonElement | null>(null);
     const sid = props.sessionId;
 
     let liveTitle: string | undefined;
+    let isSubagentSession = false;
     try {
       liveTitle = props.useSession?.((s) => (typeof s?.title === 'string' ? s.title : undefined));
+      isSubagentSession = Boolean(
+        props.useSession?.((s) => (s as { subagent?: unknown } | undefined)?.subagent),
+      );
     } catch {
       liveTitle = undefined;
     }
@@ -930,17 +980,51 @@ export function apply(ctx: DshClientContextLike): void {
     }, []);
 
     React.useEffect(() => {
+      const btn = btnRef.current;
+      if (!btn) return;
+      hostDoc = btn.ownerDocument;
+      ensureCortexStylesInjected(hostDoc);
+
+      const measureTarget =
+        (btn.closest('form') as HTMLElement | null) ??
+        btn.parentElement?.parentElement ??
+        btn.parentElement;
+      if (!measureTarget) return;
+      const updateCompact = () => {
+        const w = measureTarget.getBoundingClientRect().width;
+        setCompact(w > 0 && w < 740);
+      };
+      updateCompact();
+      const RO = hostDoc.defaultView?.ResizeObserver ?? globalThis.ResizeObserver;
+      if (typeof RO === 'function') {
+        const ro = new RO(updateCompact);
+        ro.observe(measureTarget);
+        return () => ro.disconnect();
+      }
+      return undefined;
+    }, [checkedSid, sid]);
+
+    React.useEffect(() => {
       if (btnRef.current) {
         hostDoc = btnRef.current.ownerDocument;
         ensureCortexStylesInjected(hostDoc);
       }
       if (!sid) return;
       closeConfirmPopover();
-      void fetchHostState(sid, liveTitle).then((snap) => {
-        if (snap) {
-          store.hydrate(snap.graph, snap.transcripts);
+      let cancelled = false;
+      void fetchHostState(sid, liveTitle).then((res) => {
+        if (cancelled) return;
+        if (res) {
+          if (res.isChildSession) {
+            knownChildSessionIds.add(sid);
+          }
+          store.hydrate(res.snapshot.graph, res.snapshot.transcripts);
         }
+        setCheckedSid(sid);
       });
+      return () => {
+        cancelled = true;
+      };
     }, [sid, wsVersion]);
 
     const node = sid ? store.getNodeBySessionId(sid) : undefined;
@@ -948,20 +1032,23 @@ export function apply(ctx: DshClientContextLike): void {
     const isCortexified = Boolean(node && cluster);
     const isSignalLost = cluster?.signalLost === true;
     const isPickingRoot = Boolean(sid && pendingRootPickSessionId === sid);
+    const isExternalChild =
+      !isCortexified && Boolean(isSubagentSession || (sid && knownChildSessionIds.has(sid)));
+
+    // Item 1: Child sessions never create a new sector; wait for session role check before showing create
+    if (isExternalChild || (!isCortexified && sid && checkedSid !== sid)) {
+      return null;
+    }
+
     const sectorNodeCount = cluster ? store.getClusterNodes(cluster.id).length : 0;
 
     const btnClass = [
       'cv-composer-btn',
+      compact ? 'is-compact' : '',
       isSignalLost ? 'is-lost' : isPickingRoot ? 'is-picking' : isCortexified ? 'is-active' : '',
     ]
       .filter(Boolean)
       .join(' ');
-    const iconColor = isSignalLost
-      ? '#ff6b7d'
-      : isPickingRoot || isCortexified
-        ? '#c8ff00'
-        : '#dce4ea';
-    const iconAccent = isSignalLost ? '#ff334b' : '#c8ff00';
 
     return React.createElement(
       'button',
@@ -971,7 +1058,7 @@ export function apply(ctx: DshClientContextLike): void {
         className: btnClass,
         title:
           isCortexified && cluster
-            ? `打开 CORTEX.CV 光学监视腔 [${cluster.code} ${cluster.shortName}]`
+            ? `打开 CORTEX.CV 光学监视腔 [${cluster.code} ${cluster.shortName} · ${node?.id ?? ''}]`
             : '将当前会话纳入 CORTEX.CV 知识图谱（创建新知识区）',
         onClick: () => {
           if (!sid) return;
@@ -993,17 +1080,16 @@ export function apply(ctx: DshClientContextLike): void {
           }
         },
       },
-      CortexIcon
-        ? React.createElement(CortexIcon, { color: iconColor, accent: iconAccent, size: 14 })
-        : null,
       isCortexified && cluster
         ? React.createElement('span', { className: 'cv-composer-code-pill' }, cluster.code)
         : null,
       React.createElement(
         'span',
-        null,
+        { className: isCortexified ? 'cv-composer-full-txt' : undefined },
         isPickingRoot
-          ? 'LOCK // 点词定根'
+          ? compact
+            ? '点词定根'
+            : 'LOCK // 点词定根'
           : isCortexified
             ? isSignalLost
               ? 'SIGNAL LOST'
@@ -1024,13 +1110,38 @@ export function apply(ctx: DshClientContextLike): void {
   const ComposerHighlightToggle = () => {
     if (!React) return null;
     const [, setTick] = React.useState(0);
+    const [compact, setCompact] = React.useState(false);
     const btnRef = React.useRef<HTMLButtonElement | null>(null);
 
     React.useEffect(() => {
-      if (btnRef.current) {
-        ensureCortexStylesInjected(btnRef.current.ownerDocument);
+      const btn = btnRef.current;
+      let disconnectRo: (() => void) | undefined;
+      if (btn) {
+        const doc = btn.ownerDocument;
+        ensureCortexStylesInjected(doc);
+        const measureTarget =
+          (btn.closest('form') as HTMLElement | null) ??
+          btn.parentElement?.parentElement ??
+          btn.parentElement;
+        if (measureTarget) {
+          const updateCompact = () => {
+            const w = measureTarget.getBoundingClientRect().width;
+            setCompact(w > 0 && w < 740);
+          };
+          updateCompact();
+          const RO = doc.defaultView?.ResizeObserver ?? globalThis.ResizeObserver;
+          if (typeof RO === 'function') {
+            const ro = new RO(updateCompact);
+            ro.observe(measureTarget);
+            disconnectRo = () => ro.disconnect();
+          }
+        }
       }
-      return subscribeUi(() => setTick((v) => v + 1));
+      const unsub = subscribeUi(() => setTick((v) => v + 1));
+      return () => {
+        unsub();
+        disconnectRo?.();
+      };
     }, []);
 
     const on = highlightEnabled;
@@ -1039,7 +1150,7 @@ export function apply(ctx: DshClientContextLike): void {
       {
         ref: btnRef,
         type: 'button',
-        className: `cv-scan-btn ${on ? 'is-on' : ''}`,
+        className: `cv-scan-btn ${on ? 'is-on' : ''} ${compact ? 'is-compact' : ''}`,
         title: on
           ? 'OPTIC_SCAN // 正文识词高亮与划词分化已开启（点击关闭）'
           : 'OPTIC_SCAN // 正文识词高亮与划词分化已关闭（点击开启）',
@@ -1049,7 +1160,6 @@ export function apply(ctx: DshClientContextLike): void {
           notifyUi();
         },
       },
-      ScanReticleIcon ? React.createElement(ScanReticleIcon, { active: on }) : null,
       React.createElement('span', null, t('action.highlight')),
       React.createElement('i', { className: 'cv-scan-led' }),
       React.createElement('span', { className: 'cv-scan-state' }, on ? 'ON' : 'OFF'),
@@ -1116,6 +1226,12 @@ export function apply(ctx: DshClientContextLike): void {
             retryTimer = setTimeout(() => scanAndHighlight(attempt + 1), 200);
           }
           return;
+        }
+
+        // Stabilize 0T_PENDING child node automatically once a real assistant reply lands in its session
+        if (props.sessionId && store.markSessionTurnActive(props.sessionId)) {
+          const snap = store.getSnapshot();
+          void saveHostState(props.sessionId, snap.graph, snap.transcripts);
         }
 
         const cached = extractedCache.get(msgId);

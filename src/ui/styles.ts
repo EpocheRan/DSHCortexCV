@@ -872,9 +872,9 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
   position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 26px;
-  padding: 0 10px 0 8px;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px 0 8px;
   border: 1px solid #2a3c4a;
   background:
     repeating-linear-gradient(
@@ -887,14 +887,25 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
     linear-gradient(135deg, #091017 0%, #0d161f 100%);
   color: #dce4ea;
   font-family: 'JetBrains Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace;
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 700;
   letter-spacing: 0.03em;
   cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
   overflow: hidden;
-  clip-path: polygon(6px 0, 100% 0, 100% calc(100% - 6px), calc(100% - 6px) 100%, 0 100%, 0 6px);
+  clip-path: polygon(5px 0, 100% 0, 100% calc(100% - 5px), calc(100% - 5px) 100%, 0 100%, 0 5px);
   transition: border-color 0.14s ease, box-shadow 0.14s ease, transform 0.12s ease, background 0.14s ease;
+}
+.cv-composer-btn.is-compact {
+  gap: 4px;
+  height: 23px;
+  padding: 0 6px 0 6px;
+  font-size: 10px;
+}
+.cv-composer-btn.is-compact .cv-composer-sub,
+.cv-composer-btn.is-compact .cv-composer-full-txt {
+  display: none;
 }
 .cv-composer-btn::before {
   content: '';
@@ -997,8 +1008,8 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 26px;
-  padding: 0 8px;
+  height: 24px;
+  padding: 0 7px;
   border: 1px solid #263644;
   background:
     repeating-linear-gradient(
@@ -1011,13 +1022,23 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
     #090e14;
   color: #7c92a4;
   font-family: 'JetBrains Mono', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace;
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 700;
   cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
   overflow: hidden;
   clip-path: polygon(5px 0, 100% 0, 100% calc(100% - 5px), calc(100% - 5px) 100%, 0 100%, 0 5px);
   transition: border-color 0.14s ease, box-shadow 0.14s ease, color 0.14s ease, transform 0.12s ease;
+}
+.cv-scan-btn.is-compact {
+  gap: 4px;
+  height: 23px;
+  padding: 0 6px;
+  font-size: 10px;
+}
+.cv-scan-btn.is-compact .cv-scan-state {
+  display: none;
 }
 .cv-scan-btn:hover {
   border-color: #2ce6a8;
