@@ -150,24 +150,26 @@ export class ConceptBranchController {
     rawTerm: string,
     spawnKind: string,
     sourceExcerpt?: string,
+    parentNodeId?: string,
   ): Promise<ConceptBranchResult> {
     const clean = rawTerm.trim();
-    const prev = this.store.getActiveNode();
+    const parent =
+      (parentNodeId ? this.store.getNode(parentNodeId) : undefined) ?? this.store.getActiveNode();
     if (!clean) {
-      return { created: false, nodeId: prev.id, prevNodeId: prev.id };
+      return { created: false, nodeId: parent.id, prevNodeId: parent.id };
     }
 
     const existing = this.store.getNode(clean);
     if (existing) {
       this.store.teleportTo(existing.id);
-      return { created: false, nodeId: existing.id, prevNodeId: prev.id };
+      return { created: false, nodeId: existing.id, prevNodeId: parent.id };
     }
 
-    const cluster = this.store.getCluster(prev.cluster);
+    const cluster = this.store.getCluster(parent.cluster);
     const anchor = await runOriginAnchorPrompt(
       {
-        parentNodeTitle: prev.title,
-        sectorSlogan: cluster?.slogan ?? prev.cluster,
+        parentNodeTitle: parent.title,
+        sectorSlogan: cluster?.slogan ?? parent.cluster,
         conceptTerm: clean,
         ...(sourceExcerpt ? { sourceExcerpt } : {}),
       },
@@ -177,8 +179,9 @@ export class ConceptBranchController {
     const spawned = this.store.spawnOrTeleport({
       term: clean,
       spawnKind,
+      parentNodeId: parent.id,
       initialAssistantText: anchor.responseText,
-      concepts: [{ term: prev.id, reason: '返回来源父节点' }],
+      concepts: [{ term: parent.id, reason: '返回来源父节点' }],
     });
 
     return {

@@ -4,6 +4,10 @@ import test from 'node:test';
 import {
   ConceptBranchController,
   CortexStore,
+  TREE_LEVEL_H,
+  TREE_SLOT_W,
+  computeTidyClusterLayout,
+  createEmptyWorkspace,
   createSeedWorkspace,
   renderHighlightedTextHtml,
   segmentHighlightedText,
@@ -45,15 +49,12 @@ test('Stage 3: selection branching avoids collisions and routes strictly through
 
   // Branch 3 new concepts from 黑洞 without colliding
   const terms = ['事件视界', '史瓦西半径', '克尔旋转黑洞'];
-  const coords = [];
   for (const term of terms) {
     store.teleportTo('黑洞');
     const res = await controller.branchOrTeleport(term, '划词分化', `摘录自正文：${term}`);
     assert.equal(res.created, true);
     assert.equal(res.promptId, 'cortex.origin-anchor');
-    const node = store.getNode(term);
-    assert.ok(node);
-    coords.push([node.lx, node.ly]);
+    assert.ok(store.getNode(term));
   }
   assert.deepEqual(renderedPromptIds, [
     'cortex.origin-anchor',
@@ -61,7 +62,12 @@ test('Stage 3: selection branching avoids collisions and routes strictly through
     'cortex.origin-anchor',
   ]);
 
-  // Verify no two newly spawned nodes overlap tightly
+  // Verify no two newly spawned nodes overlap after tidy symmetric tree relayout
+  const coords = terms.map((term) => {
+    const node = store.getNode(term);
+    assert.ok(node);
+    return [node.lx, node.ly];
+  });
   for (let i = 0; i < coords.length; i++) {
     for (let j = i + 1; j < coords.length; j++) {
       const dx = Math.abs(coords[i][0] - coords[j][0]);
@@ -148,4 +154,49 @@ test('Stage 3: async post-reply concept extraction & cross-sector bridge discove
   assert.ok(agriRes.concepts.length >= 3, `Expected >=3 concepts, got ${JSON.stringify(agriRes.concepts)}`);
   assert.ok(agriRes.concepts.some((c) => c.term === '大型青贮牧场'));
   assert.ok(agriRes.concepts.some((c) => c.term === '规模化奶牛场' || c.term === '苜蓿青贮'));
+});
+
+test('Stage 3: message-scoped parent attribution spawns L1 siblings symmetrically with zero overlap', async () => {
+  const empty = createEmptyWorkspace('tidy-tree-ws', {
+    sessionId: 'dsh-sess-agri',
+    title: '大型青贮牧场的定义和含义',
+  });
+  const store = new CortexStore(empty.graph, empty.transcripts);
+  assert.equal(store.getActiveNode().id, '大型青贮牧场');
+
+  const controller = new ConceptBranchController(store);
+  const terms = ['青贮', '牧场', '以地定畜', '万头牧场', '全株玉米青贮'];
+
+  // Simulate clicking 5 concepts inside the SAME ORIGIN message
+  const originNode = store.getNodeBySessionId('dsh-sess-agri');
+  assert.ok(originNode);
+  for (const term of terms) {
+    const res = await controller.branchOrTeleport(term, '点词分化', term, originNode.id);
+    assert.equal(res.created, true);
+  }
+
+  // Clicking the ORIGIN term itself must teleport instead of duplicating
+  const dupRes = await controller.branchOrTeleport('大型青贮牧场', '点词分化', '', originNode.id);
+  assert.equal(dupRes.created, false);
+  assert.equal(dupRes.nodeId, '大型青贮牧场');
+
+  // All 5 children must sit at depth L1 under ORIGIN (not chained L1->L2->L3->L4->L5)
+  const children = terms.map((t) => store.getNode(t));
+  for (const child of children) {
+    assert.ok(child);
+    assert.equal(child.parent, '大型青贮牧场');
+    assert.equal(store.getNodeMetrics(child.id).depth, 1);
+  }
+
+  // Tidy tree layout guarantees >= TREE_SLOT_W horizontal clearance and exact tier height
+  const layout = computeTidyClusterLayout(store.getClusterNodes('c1'), '大型青贮牧场');
+  const rootPos = layout.get('大型青贮牧场');
+  assert.ok(rootPos);
+  const childXs = terms.map((t) => layout.get(t).lx);
+  for (let i = 1; i < childXs.length; i++) {
+    assert.equal(childXs[i] - childXs[i - 1], TREE_SLOT_W);
+  }
+  for (const t of terms) {
+    assert.equal(layout.get(t).ly - rootPos.ly, TREE_LEVEL_H);
+  }
 });

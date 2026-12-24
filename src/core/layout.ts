@@ -49,6 +49,27 @@ export function buildCVPolyline(
   by: number,
   bh: number,
 ): CVPolyline {
+  const verticalSpan = Math.abs(by - ay);
+  const minVerticalClear = (ah + bh) * 0.55;
+
+  // Side-port routing for near-horizontal edges (e.g., manual sibling links)
+  if (verticalSpan < minVerticalClear && Math.abs(bx - ax) > 40) {
+    const right = bx >= ax;
+    const hwA = ah >= 50 ? 69 : 63;
+    const hwB = bh >= 50 ? 69 : 63;
+    const x0 = right ? ax + hwA : ax - hwA;
+    const y0 = ay;
+    const x3 = right ? bx - hwB : bx + hwB;
+    const y3 = by;
+    const lead = right ? 12 : -12;
+    const p0: Point2D = [x0, y0];
+    const p1: Point2D = [x0 + lead, y0];
+    const p3: Point2D = [x3, y3];
+    const p2: Point2D = [x3 - lead, y3];
+    const pk: Point2D = [(p1[0] + p2[0]) * 0.5, (p1[1] + p2[1]) * 0.5];
+    return { pts: [p0, p1, pk, p2, p3], p0, p1, pk, p2, p3 };
+  }
+
   const down = by >= ay;
   const x0 = ax;
   const y0 = down ? ay + ah / 2 : ay - ah / 2;
@@ -117,31 +138,132 @@ export function computeFractalLOD(k: number): FractalLOD {
   return { majorStep, subStep, frac, band };
 }
 
+export const TREE_SLOT_W = 158;
+export const TREE_LEVEL_H = 122;
+
 export function findCleanLocalPosition(
   parent: Pick<GraphNode, 'lx' | 'ly' | 'cluster'>,
   clusterPeers: readonly Pick<GraphNode, 'lx' | 'ly'>[],
 ): readonly [number, number] {
   const candidates: readonly (readonly [number, number])[] = [
-    [136, 132],
-    [-128, 136],
-    [146, 56],
-    [-136, 62],
-    [0, 152],
-    [150, -76],
-    [-142, -72],
-    [164, 184],
-    [-164, 184],
+    [0, TREE_LEVEL_H],
+    [TREE_SLOT_W, TREE_LEVEL_H],
+    [-TREE_SLOT_W, TREE_LEVEL_H],
+    [TREE_SLOT_W * 2, TREE_LEVEL_H],
+    [-TREE_SLOT_W * 2, TREE_LEVEL_H],
+    [Math.round(TREE_SLOT_W * 0.5), TREE_LEVEL_H * 2],
+    [-Math.round(TREE_SLOT_W * 0.5), TREE_LEVEL_H * 2],
   ];
   for (const [ox, oy] of candidates) {
-    const cx = Math.max(76, Math.min(440, Math.round(parent.lx + ox)));
-    const cy = Math.max(86, Math.min(540, Math.round(parent.ly + oy)));
+    const cx = Math.round(parent.lx + ox);
+    const cy = Math.max(86, Math.round(parent.ly + oy));
     const collides = clusterPeers.some(
-      (p) => Math.abs(p.lx - cx) < 122 && Math.abs(p.ly - cy) < 56,
+      (p) => Math.abs(p.lx - cx) < 146 && Math.abs(p.ly - cy) < 84,
     );
     if (!collides) return [cx, cy];
   }
-  const ringOffset = clusterPeers.length * 24;
-  return [Math.round(parent.lx + 96 + (ringOffset % 96)), Math.round(parent.ly + 118 + ringOffset * 0.5)];
+  const idx = clusterPeers.length;
+  const side = idx % 2 === 0 ? 1 : -1;
+  const step = Math.ceil((idx + 1) / 2);
+  return [Math.round(parent.lx + side * step * TREE_SLOT_W), Math.round(parent.ly + TREE_LEVEL_H)];
+}
+
+/**
+ * Computes a collision-free symmetric tidy tree layout for a single sector cluster.
+ * Every depth level sits on a crisp vertical tier (TREE_LEVEL_H) with generous sibling
+ * separation (TREE_SLOT_W), unbounded in both X and Y so nodes never pile up or collide.
+ */
+export function computeTidyClusterLayout(
+  clusterNodes: readonly Pick<GraphNode, 'id' | 'parent' | 'isRoot' | 'folded' | 'lx' | 'ly'>[],
+  rootId: string,
+): Map<string, { lx: number; ly: number }> {
+  const result = new Map<string, { lx: number; ly: number }>();
+  if (clusterNodes.length === 0) return result;
+
+  const nodeMap = new Map(clusterNodes.map((n) => [n.id, n]));
+  const root = nodeMap.get(rootId) ?? clusterNodes.find((n) => n.isRoot) ?? clusterNodes[0];
+  if (!root) return result;
+
+  const childrenByParent = new Map<string, string[]>();
+  for (const n of clusterNodes) {
+    if (n.id === root.id || !n.parent || !nodeMap.has(n.parent)) continue;
+    const list = childrenByParent.get(n.parent) ?? [];
+    list.push(n.id);
+    childrenByParent.set(n.parent, list);
+  }
+
+  const widthCache = new Map<string, number>();
+  const visiting = new Set<string>();
+
+  const measureWidth = (id: string): number => {
+    const cached = widthCache.get(id);
+    if (cached !== undefined) return cached;
+    if (visiting.has(id)) return TREE_SLOT_W;
+    visiting.add(id);
+
+    const node = nodeMap.get(id);
+    const kids = node && !node.folded ? (childrenByParent.get(id) ?? []) : [];
+    let w = TREE_SLOT_W;
+    if (kids.length > 0) {
+      w = kids.reduce((sum, cid) => sum + measureWidth(cid), 0);
+    }
+    widthCache.set(id, w);
+    visiting.delete(id);
+    return w;
+  };
+
+  const rootAnchorX = 204;
+  const rootAnchorY = 112;
+  measureWidth(root.id);
+
+  const place = (id: string, centerX: number, depth: number, inheritedFolded: boolean): void => {
+    if (result.has(id)) return;
+    result.set(id, {
+      lx: Math.round(centerX),
+      ly: Math.round(rootAnchorY + depth * TREE_LEVEL_H),
+    });
+    const node = nodeMap.get(id);
+    const kids = childrenByParent.get(id) ?? [];
+    if (kids.length === 0) return;
+
+    const isFolded = inheritedFolded || Boolean(node?.folded);
+    if (isFolded) {
+      // Keep folded descendants tucked neatly beneath their collapsed ancestor
+      kids.forEach((cid, idx) => {
+        const offset = (idx - (kids.length - 1) * 0.5) * TREE_SLOT_W;
+        place(cid, centerX + offset, depth + 1, true);
+      });
+      return;
+    }
+
+    const totalW = widthCache.get(id) ?? kids.length * TREE_SLOT_W;
+    let cursorX = centerX - totalW * 0.5;
+    for (const cid of kids) {
+      const cw = widthCache.get(cid) ?? TREE_SLOT_W;
+      place(cid, cursorX + cw * 0.5, depth + 1, false);
+      cursorX += cw;
+    }
+  };
+
+  place(root.id, rootAnchorX, 0, false);
+
+  // Place any detached nodes cleanly on an extra row below
+  let detachedIdx = 0;
+  let maxY = rootAnchorY;
+  for (const pos of result.values()) {
+    if (pos.ly > maxY) maxY = pos.ly;
+  }
+  for (const n of clusterNodes) {
+    if (!result.has(n.id)) {
+      result.set(n.id, {
+        lx: Math.round(rootAnchorX + detachedIdx * TREE_SLOT_W),
+        ly: Math.round(maxY + TREE_LEVEL_H),
+      });
+      detachedIdx += 1;
+    }
+  }
+
+  return result;
 }
 
 export interface ClusterPositionTarget {

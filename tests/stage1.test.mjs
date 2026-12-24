@@ -156,6 +156,9 @@ test('Stage 1: 8x8 wafer bank mapping highlights current sector and cross-sector
 
 test('Stage 1: knowledge node naming strips question fillers & upgrades generic placeholder ORIGIN', () => {
   assert.equal(extractKnowledgeNodeName('什么是大型青贮牧场？'), '大型青贮牧场');
+  assert.equal(extractKnowledgeNodeName('大型青贮牧场的定义和含义'), '大型青贮牧场');
+  assert.equal(extractKnowledgeNodeName('大型青贮牧场的含义与特点'), '大型青贮牧场');
+  assert.equal(extractKnowledgeNodeName('大型青贮牧场简介'), '大型青贮牧场');
   assert.equal(extractKnowledgeNodeName('解释一下量子纠缠的原理'), '量子纠缠');
   assert.equal(extractKnowledgeNodeName('请问“全息原理”是什么？'), '全息原理');
 
@@ -163,7 +166,7 @@ test('Stage 1: knowledge node naming strips question fillers & upgrades generic 
   const store = new CortexStore(empty.graph, empty.transcripts);
   assert.equal(store.getActiveNode().id, '待探索主题');
 
-  store.bindOrCreateSessionOrigin('dsh-sess-1', '什么是大型青贮牧场？');
+  store.bindOrCreateSessionOrigin('dsh-sess-1', '大型青贮牧场的定义和含义');
   assert.equal(store.getActiveNode().id, '大型青贮牧场');
   assert.equal(store.getCluster('c1')?.rootId, '大型青贮牧场');
 });

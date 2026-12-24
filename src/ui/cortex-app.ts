@@ -226,6 +226,9 @@ export class CortexApp {
         const prev = ev.prevNodeId ? (this.store.getNode(ev.prevNodeId) ?? null) : null;
         this.localVisor.launchReticleTo(prev, next);
       }
+      if (ev.kind === 'spawn' || ev.kind === 'fold' || ev.kind === 'prune' || ev.kind === 'gc') {
+        this.localVisor.frameClusterSmooth();
+      }
       if (this.macroArray.isOpen()) {
         this.macroArray.render();
       }

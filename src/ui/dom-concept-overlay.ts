@@ -9,6 +9,7 @@ export interface HighlightHitEntry {
   readonly exists: boolean;
   readonly range: Range;
   readonly containerEl: HTMLElement;
+  readonly sessionId?: string;
 }
 
 const SKIP_TAGS = new Set([
@@ -154,13 +155,13 @@ function getCssHighlightsRegistryForDoc(doc: Document | null): {
 
 export class DomConceptHighlightManager {
   private readonly store: CortexStore;
-  private readonly onTermClick: (term: string, excerpt: string) => void;
+  private readonly onTermClick: (term: string, excerpt: string, sourceSessionId?: string) => void;
 
   private enabled = true;
   private targetDoc: Document | null = null;
   private readonly messageConcepts = new Map<
     string,
-    { els: HTMLElement[]; concepts: ExtractedConcept[] }
+    { els: HTMLElement[]; concepts: ExtractedConcept[]; sessionId?: string }
   >();
   private entries: HighlightHitEntry[] = [];
   private tooltipEl: HTMLElement | null = null;
@@ -172,7 +173,7 @@ export class DomConceptHighlightManager {
 
   constructor(
     store: CortexStore,
-    onTermClick: (term: string, excerpt: string) => void,
+    onTermClick: (term: string, excerpt: string, sourceSessionId?: string) => void,
   ) {
     this.store = store;
     this.onTermClick = onTermClick;
@@ -219,13 +220,18 @@ export class DomConceptHighlightManager {
     messageId: string,
     containerEl: HTMLElement | readonly HTMLElement[],
     concepts: readonly ExtractedConcept[],
+    sessionId?: string,
   ): void {
     const els = Array.isArray(containerEl) ? [...containerEl] : [containerEl];
     const firstEl = els[0];
     if (firstEl) {
       this.bindDocumentIfNeeded(firstEl.ownerDocument);
     }
-    this.messageConcepts.set(messageId, { els, concepts: [...concepts] });
+    this.messageConcepts.set(messageId, {
+      els,
+      concepts: [...concepts],
+      ...(sessionId ? { sessionId } : {}),
+    });
     this.rebuildHighlights();
   }
 
@@ -266,7 +272,13 @@ export class DomConceptHighlightManager {
           existingNodeIds,
           activeNodeId,
         );
-        allEntries.push(...found);
+        if (item.sessionId) {
+          for (const entry of found) {
+            allEntries.push({ ...entry, sessionId: item.sessionId });
+          }
+        } else {
+          allEntries.push(...found);
+        }
       }
     }
 
@@ -353,7 +365,7 @@ export class DomConceptHighlightManager {
     ev.stopPropagation();
     const excerpt = (hit.range.startContainer.nodeValue ?? hit.term).trim().slice(0, 140);
     this.hideTooltip();
-    this.onTermClick(hit.term, excerpt);
+    this.onTermClick(hit.term, excerpt, hit.sessionId);
   }
 
   private ensureTooltip(): HTMLElement | null {

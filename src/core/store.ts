@@ -14,7 +14,7 @@ import {
   type WorkspaceGraph,
 } from '../contracts/graph.schema.js';
 import type { ExtractedConcept } from '../contracts/bridge.schema.js';
-import { findCleanLocalPosition } from './layout.js';
+import { computeTidyClusterLayout, findCleanLocalPosition } from './layout.js';
 
 export type CortexStoreListener = (event: CortexStoreChangeEvent) => void;
 
@@ -40,6 +40,7 @@ export interface CortexStoreChangeEvent {
 export interface SpawnNodeOptions {
   readonly term: string;
   readonly spawnKind: string;
+  readonly parentNodeId?: string;
   readonly initialAssistantText?: string;
   readonly quickAsk?: string;
   readonly sessionId?: string;
@@ -74,9 +75,12 @@ export function extractKnowledgeNodeName(rawText: string | undefined): string {
     )
     .trim();
 
-  // Strip trailing punctuation and question tails
+  // Strip trailing punctuation, question tails, and auto-title descriptor suffixes
   text = text
-    .replace(/(?:是什么|是怎么回事|的原理|的意思|的作用|吗|呢|呀|吧|[？?!！。，,：:]+)+$/g, '')
+    .replace(
+      /(?:的定义(?:和|与|及)?(?:含义|特点|特征|分类|作用|概念|构成)?|的含义(?:与|和)?(?:特点|解释|定义)?|的概念(?:与|和)?(?:特点|解析)?|的特点|的特征|的解释|的介绍|的原理|的意思|的作用|的意义|的分类|的概述|的解析|的构成|简介|概述|解析|定义|含义|是什么|是怎么回事|吗|呢|呀|吧|[？?!！。，,：:]+)+$/g,
+      '',
+    )
     .trim();
 
   // Re-strip quotes exposed after prefix/suffix removal
@@ -385,9 +389,34 @@ export class CortexStore {
     return true;
   }
 
+  relayoutCluster(clusterId: string): void {
+    const cl = this.graph.clusters[clusterId];
+    if (!cl) return;
+    const peers = this.getClusterNodes(clusterId);
+    if (peers.length === 0) return;
+
+    const layout = computeTidyClusterLayout(peers, cl.rootId);
+    let maxRelX = 60;
+    let maxRelY = 48;
+    for (const node of peers) {
+      const pos = layout.get(node.id);
+      if (!pos) continue;
+      node.lx = pos.lx;
+      node.ly = pos.ly;
+      node.relGX = Math.max(-160, Math.min(160, Math.round((pos.lx - 204) * 0.56)));
+      node.relGY = Math.max(-72, Math.min(130, Math.round((pos.ly - 180) * 0.46)));
+      if (Math.abs(node.relGX) > maxRelX) maxRelX = Math.abs(node.relGX);
+      if (Math.abs(node.relGY) > maxRelY) maxRelY = Math.abs(node.relGY);
+    }
+    cl.w = Math.max(280, maxRelX * 2 + 168);
+    cl.h = Math.max(186, maxRelY * 2 + 120);
+  }
+
   spawnOrTeleport(options: SpawnNodeOptions): SpawnNodeResult {
     const cleanTerm = options.term.trim();
-    const prev = this.getActiveNode();
+    const prev =
+      (options.parentNodeId ? this.getNode(options.parentNodeId) : undefined) ??
+      this.getActiveNode();
     if (!cleanTerm) {
       return { created: false, node: prev, prevNodeId: prev.id };
     }
@@ -398,6 +427,11 @@ export class CortexStore {
       return { created: false, node: existing, prevNodeId: prev.id };
     }
 
+    // Unfold parent if it was collapsed so the new child is immediately visible
+    if (prev.folded) {
+      prev.folded = false;
+    }
+
     const clusterPeers = this.getClusterNodes(prev.cluster);
     const [lx, ly] = findCleanLocalPosition(prev, clusterPeers);
     const now = Date.now();
@@ -405,8 +439,8 @@ export class CortexStore {
     const code = `N-${String(nextCodeNum).padStart(2, '0')}`;
     const sessionId = options.sessionId ?? `sess-${prev.cluster}-${this.nodeSeq++}-${now}`;
 
-    const relGX = Math.max(-120, Math.min(120, Math.round((lx - 194) * 0.65)));
-    const relGY = Math.max(-60, Math.min(115, Math.round((ly - 210) * 0.52)));
+    const relGX = Math.max(-160, Math.min(160, Math.round((lx - 204) * 0.56)));
+    const relGY = Math.max(-72, Math.min(130, Math.round((ly - 180) * 0.46)));
 
     const newNode: GraphNode = {
       id: cleanTerm,
@@ -436,15 +470,9 @@ export class CortexStore {
       cross: false,
     };
 
-    // Expand cluster envelope if needed
-    const cl = this.graph.clusters[prev.cluster];
-    if (cl) {
-      cl.w = Math.max(cl.w, Math.abs(relGX) * 2 + 168);
-      cl.h = Math.max(cl.h, Math.abs(relGY) * 2 + 120);
-    }
-
     this.graph.nodes.push(newNode);
     this.graph.edges.push(newEdge);
+    this.relayoutCluster(prev.cluster);
 
     const initialText =
       options.initialAssistantText ??
@@ -553,6 +581,7 @@ export class CortexStore {
     if (!node || getNodeChildrenCount(node.id, this.graph.nodes) === 0) return false;
     node.folded = !node.folded;
     node.updatedAt = Date.now();
+    this.relayoutCluster(node.cluster);
     this.emit({ kind: 'fold', activeNodeId: this.graph.activeNodeId, affectedIds: [node.id] });
     return node.folded;
   }
@@ -602,6 +631,7 @@ export class CortexStore {
       if (cl) this.graph.activeNodeId = cl.rootId;
     }
 
+    this.relayoutCluster(targetCluster);
     this.emit({ kind: 'gc', activeNodeId: this.graph.activeNodeId, affectedIds: victims });
     return victims;
   }
@@ -628,6 +658,7 @@ export class CortexStore {
       (e) => !toDelete.has(e.from) && !toDelete.has(e.to),
     );
     this.graph.activeNodeId = fallback;
+    this.relayoutCluster(target.cluster);
 
     const deleted = [...toDelete];
     this.emit({ kind: 'prune', activeNodeId: this.graph.activeNodeId, affectedIds: deleted });

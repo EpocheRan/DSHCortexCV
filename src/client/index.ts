@@ -256,13 +256,20 @@ export function apply(ctx: DshClientContextLike): void {
   };
 
   // Non-destructive CSS Custom Highlight manager for direct clicking of concepts inside DSH chat messages
-  const domHighlightManager = new DomConceptHighlightManager(store, (term, excerpt) => {
-    openCortexSidebar();
-    void branchController.branchOrTeleport(term, '点词分化', excerpt).then(() => {
-      const snap = store.getSnapshot();
-      void saveHostState(activeSessionId, snap.graph, snap.transcripts);
-    });
-  });
+  const domHighlightManager = new DomConceptHighlightManager(
+    store,
+    (term, excerpt, sourceSessionId) => {
+      openCortexSidebar();
+      const sid = sourceSessionId ?? activeSessionId;
+      const sourceParent = sid ? store.getNodeBySessionId(sid) : undefined;
+      void branchController
+        .branchOrTeleport(term, '点词分化', excerpt, sourceParent?.id)
+        .then(() => {
+          const snap = store.getSnapshot();
+          void saveHostState(activeSessionId, snap.graph, snap.transcripts);
+        });
+    },
+  );
 
   const CortexIcon = React
     ? () =>
@@ -406,7 +413,7 @@ export function apply(ctx: DshClientContextLike): void {
 
         const cached = extractedCache.get(msgId);
         if (cached) {
-          domHighlightManager.registerMessage(msgId, msgEls, cached);
+          domHighlightManager.registerMessage(msgId, msgEls, cached, props.sessionId);
           btn.setAttribute('data-cortex-terms', String(cached.length));
           return;
         }
@@ -455,7 +462,7 @@ export function apply(ctx: DshClientContextLike): void {
           if (initialList.length > 0) {
             const finalInit = initialList.slice(0, 6);
             promoteOriginIfGeneric(finalInit);
-            domHighlightManager.registerMessage(msgId, msgEls, finalInit);
+            domHighlightManager.registerMessage(msgId, msgEls, finalInit, props.sessionId);
             btn.setAttribute('data-cortex-terms', String(finalInit.length));
           }
         });
@@ -473,7 +480,7 @@ export function apply(ctx: DshClientContextLike): void {
           if (cancelled) return;
           extractedCache.set(msgId, concepts);
           promoteOriginIfGeneric(concepts);
-          domHighlightManager.registerMessage(msgId, msgEls, concepts);
+          domHighlightManager.registerMessage(msgId, msgEls, concepts, props.sessionId);
           btn.setAttribute('data-cortex-terms', String(concepts.length));
         });
       };
@@ -628,10 +635,14 @@ export function apply(ctx: DshClientContextLike): void {
               if (raw.length < 2) return;
               const term = raw.length > 10 ? raw.slice(0, 10) : raw;
               openCortexSidebar();
-              void branchController.branchOrTeleport(term, '划词分化', raw.slice(0, 120)).then(() => {
-                const snap = store.getSnapshot();
-                void saveHostState(props.sessionId, snap.graph, snap.transcripts);
-              });
+              const sid = props.sessionId ?? activeSessionId;
+              const sourceParent = sid ? store.getNodeBySessionId(sid) : undefined;
+              void branchController
+                .branchOrTeleport(term, '划词分化', raw.slice(0, 120), sourceParent?.id)
+                .then(() => {
+                  const snap = store.getSnapshot();
+                  void saveHostState(props.sessionId, snap.graph, snap.transcripts);
+                });
             },
             style: {
               border: 'none',

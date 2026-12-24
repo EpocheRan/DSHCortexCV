@@ -208,7 +208,7 @@ export function renderPhysicalCVNodeSvg(
 
   const badTopX = x0 + 36 + (hSeed % 44);
   const badBotX = x0 + 24 + ((hSeed >>> 4) % 56);
-  const displayName = node.id.length > 7 ? `${node.id.slice(0, 7)}…` : node.id;
+  const displayName = node.id.length > 8 ? `${node.id.slice(0, 8)}…` : node.id;
   const statusLine = node.isRoot
     ? '◆ ORIGIN'
     : node.pinned && node.userTurns === 0

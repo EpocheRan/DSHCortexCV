@@ -47,6 +47,13 @@ export interface LocalVisorCallbacks {
   readonly onNodeActivated?: (nodeId: string, prevNodeId: string | null) => void;
 }
 
+interface AnimatedNodeVisual {
+  x: number;
+  y: number;
+  scale: number;
+  opacity: number;
+}
+
 export class LocalVisorView {
   private readonly hostEl: HTMLElement;
   private readonly store: CortexStore;
@@ -60,6 +67,9 @@ export class LocalVisorView {
   private monitorOn = true;
 
   readonly vp: LocalViewportState = { tx: 0, ty: 0, k: 1 };
+  private camTarget: LocalViewportState | null = null;
+  private readonly animNodes = new Map<string, AnimatedNodeVisual>();
+  private lastRenderedClusterId: string | null = null;
   readonly pointer: LocalPointerState = {
     insideLocal: false,
     wx: 194,
@@ -170,11 +180,65 @@ export class LocalVisorView {
   }
 
   resetView(notify = false): void {
+    this.camTarget = null;
     this.vp.tx = 0;
     this.vp.ty = 0;
     this.vp.k = 1;
     this.applyTransform();
     if (notify) this.callbacks.onToast('CV_AXIS // 视界已归位 1:1');
+  }
+
+  frameClusterSmooth(): void {
+    if (!this.monitorOn || this.currentTier === 'spine') return;
+    const stageEl = this.getStageElement();
+    if (!stageEl) return;
+    const rect = stageEl.getBoundingClientRect();
+    const cssW = Math.max(200, rect.width || 480);
+    const cssH = Math.max(240, rect.height || 500);
+
+    const cur = this.store.getActiveNode();
+    const visibleNodes = this.store
+      .getClusterNodes(cur.cluster)
+      .filter((n) => !this.store.getNodeMetrics(n.id).hiddenByFold);
+    if (visibleNodes.length === 0) return;
+
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const n of visibleNodes) {
+      const hw = n.isRoot ? 76 : 70;
+      const hh = n.isRoot ? 34 : 30;
+      if (n.lx - hw < minX) minX = n.lx - hw;
+      if (n.lx + hw > maxX) maxX = n.lx + hw;
+      if (n.ly - hh < minY) minY = n.ly - hh;
+      if (n.ly + hh > maxY) maxY = n.ly + hh;
+    }
+
+    const boxW = Math.max(220, maxX - minX + 48);
+    const boxH = Math.max(180, maxY - minY + 64);
+    const availW = Math.max(180, cssW - 40);
+    const availH = Math.max(180, cssH - 68);
+    const targetK = Math.max(0.54, Math.min(1.0, Math.min(availW / boxW, availH / boxH)));
+
+    const centerX = (minX + maxX) * 0.5;
+    const centerY = (minY + maxY) * 0.5;
+    const anchorWX = this.currentTier === 'xs' ? cur.lx : 204;
+    const anchorWY = this.currentTier === 'xs' ? cur.ly : 228;
+
+    this.camTarget = {
+      k: targetK,
+      tx: (anchorWX - centerX) * targetK,
+      ty: (anchorWY - centerY) * targetK,
+    };
+    this.ensureAnimationLoop();
+  }
+
+  private ensureAnimationLoop(): void {
+    if (this.reticleRafId !== null) return;
+    const raf =
+      this.hostEl.ownerDocument.defaultView?.requestAnimationFrame ?? requestAnimationFrame;
+    this.reticleRafId = raf(() => this.stepAnimations());
   }
 
   launchReticleTo(fromNode: GraphNode | null, toNode: GraphNode): void {
@@ -186,9 +250,12 @@ export class LocalVisorView {
     this.reticle.spread = 15;
 
     if (fromNode && fromNode.cluster === toNode.cluster && fromNode.id !== toNode.id) {
+      const fromAnim = this.animNodes.get(fromNode.id);
+      const fx = fromAnim?.x ?? fromNode.lx;
+      const fy = fromAnim?.y ?? fromNode.ly;
       this.reticle.polyPts = buildCVPolyline(
-        fromNode.lx,
-        fromNode.ly,
+        fx,
+        fy,
         fromNode.isRoot ? 52 : 46,
         toNode.lx,
         toNode.ly,
@@ -205,14 +272,14 @@ export class LocalVisorView {
     this.updateReticleDom(
       Math.hypot(this.reticle.tx - this.reticle.x, this.reticle.ty - this.reticle.y),
     );
-    if (this.reticleRafId === null) {
-      this.reticleRafId = requestAnimationFrame(() => this.stepReticle());
-    }
+    this.ensureAnimationLoop();
   }
 
-  private stepReticle(): void {
+  private stepAnimations(): void {
     this.reticleRafId = null;
     let active = false;
+
+    // 1. Reticle slew + packet pulse
     const dx = this.reticle.tx - this.reticle.x;
     const dy = this.reticle.ty - this.reticle.y;
     const dw = this.reticle.tw - this.reticle.w;
@@ -239,10 +306,125 @@ export class LocalVisorView {
       active = true;
     }
 
+    // 2. Smooth node spawn & sibling layout spring interpolation
+    let nodesMoved = false;
+    const cur = this.store.getActiveNode();
+    const visibleNodes = this.store
+      .getClusterNodes(cur.cluster)
+      .filter((n) => !this.store.getNodeMetrics(n.id).hiddenByFold);
+
+    for (const n of visibleNodes) {
+      const anim = this.animNodes.get(n.id);
+      if (!anim) continue;
+      const ndx = n.lx - anim.x;
+      const ndy = n.ly - anim.y;
+      const dScale = 1 - anim.scale;
+      const dOp = 1 - anim.opacity;
+      if (
+        Math.abs(ndx) > 0.35 ||
+        Math.abs(ndy) > 0.35 ||
+        Math.abs(dScale) > 0.008 ||
+        Math.abs(dOp) > 0.015
+      ) {
+        anim.x += ndx * 0.22;
+        anim.y += ndy * 0.22;
+        anim.scale += dScale * 0.24;
+        anim.opacity = Math.min(1, anim.opacity + dOp * 0.26);
+        nodesMoved = true;
+        active = true;
+      } else if (anim.x !== n.lx || anim.y !== n.ly || anim.scale !== 1 || anim.opacity !== 1) {
+        anim.x = n.lx;
+        anim.y = n.ly;
+        anim.scale = 1;
+        anim.opacity = 1;
+        nodesMoved = true;
+      }
+    }
+
+    if (nodesMoved) {
+      this.applyAnimatedNodePositions(visibleNodes);
+    }
+
+    // 3. Smooth auto-framing camera interpolation
+    if (this.camTarget) {
+      const dtx = this.camTarget.tx - this.vp.tx;
+      const dty = this.camTarget.ty - this.vp.ty;
+      const dk = this.camTarget.k - this.vp.k;
+      if (Math.abs(dtx) > 0.4 || Math.abs(dty) > 0.4 || Math.abs(dk) > 0.003) {
+        this.vp.tx += dtx * 0.18;
+        this.vp.ty += dty * 0.18;
+        this.vp.k += dk * 0.18;
+        this.applyTransform();
+        active = true;
+      } else {
+        this.vp.tx = this.camTarget.tx;
+        this.vp.ty = this.camTarget.ty;
+        this.vp.k = this.camTarget.k;
+        this.camTarget = null;
+        this.applyTransform();
+      }
+    }
+
     this.updateReticleDom(dist);
     this.syncVernierAndReadout();
     if (active) {
-      this.reticleRafId = requestAnimationFrame(() => this.stepReticle());
+      this.ensureAnimationLoop();
+    }
+  }
+
+  private applyAnimatedNodePositions(visibleNodes: readonly GraphNode[]): void {
+    const svg = this.hostEl.querySelector<SVGSVGElement>('.local-graph-svg');
+    if (!svg) return;
+
+    const nodeById = new Map(visibleNodes.map((n) => [n.id, n]));
+
+    svg.querySelectorAll<SVGGElement>('.node-group[data-node-id]').forEach((el) => {
+      const nid = el.getAttribute('data-node-id');
+      if (!nid) return;
+      const node = nodeById.get(nid);
+      const anim = this.animNodes.get(nid);
+      if (!node || !anim) return;
+      const isIdentity =
+        Math.abs(anim.x - node.lx) < 0.05 &&
+        Math.abs(anim.y - node.ly) < 0.05 &&
+        Math.abs(anim.scale - 1) < 0.002;
+      if (isIdentity) {
+        el.removeAttribute('transform');
+      } else {
+        el.setAttribute(
+          'transform',
+          `translate(${anim.x.toFixed(1)}, ${anim.y.toFixed(1)}) scale(${anim.scale.toFixed(3)}) translate(${(-node.lx).toFixed(1)}, ${(-node.ly).toFixed(1)})`,
+        );
+      }
+      el.setAttribute('opacity', anim.opacity.toFixed(3));
+    });
+
+    const edgesLayer = svg.querySelector<SVGGElement>('.local-edges-layer');
+    if (edgesLayer) {
+      const graph = this.store.getGraph();
+      const cur = this.store.getActiveNode();
+      const visIds = new Set(visibleNodes.map((n) => n.id));
+      const edgesMarkup: string[] = [];
+      for (const e of graph.edges) {
+        if (e.cross || !visIds.has(e.from) || !visIds.has(e.to)) continue;
+        const fromNode = nodeById.get(e.from);
+        const toNode = nodeById.get(e.to);
+        if (!fromNode || !toNode) continue;
+        const fa = this.animNodes.get(fromNode.id);
+        const ta = this.animNodes.get(toNode.id);
+        const virtualFrom = fa ? { ...fromNode, lx: fa.x, ly: fa.y } : fromNode;
+        const virtualTo = ta ? { ...toNode, lx: ta.x, ly: ta.y } : toNode;
+        edgesMarkup.push(
+          renderPhysicalCVEdgeSvg(
+            e,
+            virtualFrom,
+            virtualTo,
+            cur.id,
+            this.store.getNodeMetrics(toNode.id).ephemeral,
+          ),
+        );
+      }
+      edgesLayer.innerHTML = edgesMarkup.join('');
     }
   }
 
@@ -494,6 +676,7 @@ export class LocalVisorView {
         'wheel',
         (ev) => {
           ev.preventDefault();
+          this.camTarget = null;
           this.callbacks.onInteract?.();
           const rect = stageEl.getBoundingClientRect();
           if (!rect.width || !rect.height) return;
@@ -520,6 +703,7 @@ export class LocalVisorView {
         const el = ev.target as Element | null;
         if (el?.closest('[data-interactive]') || el?.closest('button')) return;
         if (this.drawerOpen) this.toggleDrawer(false);
+        this.camTarget = null;
         this.callbacks.onInteract?.();
         this.dragging = true;
         this.dragLastX = ev.clientX;
@@ -1098,17 +1282,53 @@ export class LocalVisorView {
     svg.classList.remove('has-hover');
     const { txEff, tyEff } = this.getCameraOffsets(cssW, cssH);
 
+    const clusterChanged = this.lastRenderedClusterId !== cl.id;
+    if (clusterChanged) {
+      this.animNodes.clear();
+      this.camTarget = null;
+      for (const n of visibleNodes) {
+        this.animNodes.set(n.id, { x: n.lx, y: n.ly, scale: 1, opacity: 1 });
+      }
+      this.lastRenderedClusterId = cl.id;
+    } else {
+      for (const existingId of [...this.animNodes.keys()]) {
+        if (!visIds.has(existingId)) this.animNodes.delete(existingId);
+      }
+      for (const n of visibleNodes) {
+        if (!this.animNodes.has(n.id)) {
+          const parentAnim = n.parent ? this.animNodes.get(n.parent) : undefined;
+          const parentNode = n.parent ? this.store.getNode(n.parent) : undefined;
+          if (parentAnim || parentNode) {
+            const px = parentAnim?.x ?? parentNode!.lx;
+            const py = parentAnim?.y ?? parentNode!.ly;
+            this.animNodes.set(n.id, {
+              x: px + (n.lx - px) * 0.22,
+              y: py + (n.ly - py) * 0.22,
+              scale: 0.68,
+              opacity: 0.08,
+            });
+          } else {
+            this.animNodes.set(n.id, { x: n.lx, y: n.ly, scale: 1, opacity: 1 });
+          }
+        }
+      }
+    }
+
     const edgesMarkup: string[] = [];
     for (const e of graph.edges) {
       if (e.cross || !visIds.has(e.from) || !visIds.has(e.to)) continue;
       const fromNode = this.store.getNode(e.from);
       const toNode = this.store.getNode(e.to);
       if (!fromNode || !toNode) continue;
+      const fa = this.animNodes.get(fromNode.id);
+      const ta = this.animNodes.get(toNode.id);
+      const virtualFrom = fa ? { ...fromNode, lx: fa.x, ly: fa.y } : fromNode;
+      const virtualTo = ta ? { ...toNode, lx: ta.x, ly: ta.y } : toNode;
       edgesMarkup.push(
         renderPhysicalCVEdgeSvg(
           e,
-          fromNode,
-          toNode,
+          virtualFrom,
+          virtualTo,
           cur.id,
           this.store.getNodeMetrics(toNode.id).ephemeral,
         ),
@@ -1146,12 +1366,27 @@ export class LocalVisorView {
         <pattern id="decaySurfaceFill" width="8" height="6" patternUnits="userSpaceOnUse"><rect width="8" height="6" fill="rgba(18, 7, 10, 0.86)"/><rect x="0" y="2" width="5" height="0.8" fill="rgba(255,51,75,0.16)"/></pattern>
       </defs>
       <g class="local-viewport-g" transform="translate(${txEff.toFixed(1)}, ${tyEff.toFixed(1)}) scale(${this.vp.k.toFixed(3)})">
-        ${edgesMarkup.join('')}
+        <g class="local-edges-layer">${edgesMarkup.join('')}</g>
         ${stubsMarkup.join('')}
         ${nodesMarkup.join('')}
         <g class="reticle-group">${renderReticleSvgMarkup(this.reticle, Math.hypot(this.reticle.tx - this.reticle.x, this.reticle.ty - this.reticle.y))}</g>
       </g>
     `;
+
+    const needsNodeAnim = visibleNodes.some((n) => {
+      const a = this.animNodes.get(n.id);
+      return (
+        a !== undefined &&
+        (Math.abs(a.x - n.lx) > 0.35 ||
+          Math.abs(a.y - n.ly) > 0.35 ||
+          Math.abs(a.scale - 1) > 0.008 ||
+          Math.abs(a.opacity - 1) > 0.015)
+      );
+    });
+    if (needsNodeAnim) {
+      this.applyAnimatedNodePositions(visibleNodes);
+      this.ensureAnimationLoop();
+    }
 
     this.renderRulers(cssW, cssH, txEff, tyEff);
     this.syncVernierAndReadout();
@@ -1159,7 +1394,9 @@ export class LocalVisorView {
 
   destroy(): void {
     if (this.reticleRafId !== null) {
-      cancelAnimationFrame(this.reticleRafId);
+      const caf =
+        this.hostEl.ownerDocument.defaultView?.cancelAnimationFrame ?? cancelAnimationFrame;
+      caf(this.reticleRafId);
       this.reticleRafId = null;
     }
     this.resizeObserver?.disconnect();
