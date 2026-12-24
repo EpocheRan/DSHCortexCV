@@ -793,14 +793,20 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
 
 /* Non-destructive CSS Custom Highlight API styles for live DSH chat messages */
 ::highlight(cortex-term-exists) {
-  background-color: rgba(44, 230, 168, 0.14);
+  background-color: rgba(44, 230, 168, 0.16);
   color: #9ef2d4;
-  text-decoration: underline solid rgba(44, 230, 168, 0.85);
+  text-decoration-line: underline;
+  text-decoration-style: solid;
+  text-decoration-color: rgba(44, 230, 168, 0.92);
+  text-decoration-thickness: 1.5px;
 }
 ::highlight(cortex-term-spawn) {
-  background-color: rgba(255, 51, 75, 0.12);
-  color: #f3c1c8;
-  text-decoration: underline dashed rgba(255, 51, 75, 0.85);
+  background-color: rgba(255, 51, 75, 0.14);
+  color: #ffb8c2;
+  text-decoration-line: underline;
+  text-decoration-style: dashed;
+  text-decoration-color: rgba(255, 51, 75, 0.92);
+  text-decoration-thickness: 1.5px;
 }
 .cortex-term-tip {
   position: fixed; z-index: 165; pointer-events: none;

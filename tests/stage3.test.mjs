@@ -138,4 +138,14 @@ test('Stage 3: async post-reply concept extraction & cross-sector bridge discove
   );
   assert.ok(generalRes.concepts.length >= 2);
   assert.ok(generalRes.concepts.some((c) => c.term.includes('协议') || c.term.includes('架构') || c.term === 'TypeBox'));
+
+  // 4. Non-CS domain (e.g. agriculture/livestock) extracts quoted, bullet-lead, and enumerated nouns
+  const agriRes = await fallbackController.extractConceptsAsync(
+    '黑洞',
+    turn.assistantMessageId,
+    '“大型青贮牧场”是指牧场把青贮饲料作为基础粗饲料。\n- 规模化奶牛场：存栏数百至数千头；\n最常见的是全株玉米青贮，也包括苜蓿青贮、燕麦青贮、高粱青贮。',
+  );
+  assert.ok(agriRes.concepts.length >= 3, `Expected >=3 concepts, got ${JSON.stringify(agriRes.concepts)}`);
+  assert.ok(agriRes.concepts.some((c) => c.term === '大型青贮牧场'));
+  assert.ok(agriRes.concepts.some((c) => c.term === '规模化奶牛场' || c.term === '苜蓿青贮'));
 });

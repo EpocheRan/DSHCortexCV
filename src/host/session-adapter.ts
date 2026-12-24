@@ -47,6 +47,11 @@ interface DshSessionsServiceLike {
   get?(sessionId: string): { header?: { cwd?: string } } | undefined;
 }
 
+interface DshLlmStreamChunkLike {
+  readonly type?: string;
+  readonly text?: string;
+}
+
 interface DshLlmServiceLike {
   complete?(req: {
     system: string;
@@ -54,6 +59,24 @@ interface DshLlmServiceLike {
     maxTokens?: number;
     temperature?: number;
   }): Promise<{ text?: string } | string>;
+  stream?(options: {
+    provider: string;
+    model: string;
+    system: string;
+    messages: readonly {
+      id: string;
+      role: 'user';
+      content: readonly { type: 'text'; text: string }[];
+      source: { kind: 'user' };
+    }[];
+    maxTokens: number;
+    temperature: number;
+    signal?: AbortSignal;
+  }): AsyncIterable<DshLlmStreamChunkLike>;
+}
+
+interface DshAgentDefaultModelLike {
+  currentSelection?(): { provider?: string; model?: string } | undefined;
 }
 
 export class LocalFallbackHostAdapter implements DshSessionHostAdapter {
@@ -144,10 +167,10 @@ export class CordisDshHostAdapter extends LocalFallbackHostAdapter {
     const llm = this.getLlmService();
     this.capabilities = {
       nativeSessionApi: typeof sessions?.create === 'function' || typeof sessions?.select === 'function',
-      nativeLlmApi: typeof llm?.complete === 'function',
+      nativeLlmApi: typeof llm?.stream === 'function' || typeof llm?.complete === 'function',
       nativeMenubarSlot: false,
       nativeLeftSidebarFilter: false,
-      nativeSelectionSlot: false,
+      nativeSelectionSlot: true,
     };
   }
 
@@ -203,17 +226,60 @@ export class CordisDshHostAdapter extends LocalFallbackHostAdapter {
 
   override getLlmInvoker(): LlmInvokeFn | undefined {
     const llm = this.getLlmService();
-    if (typeof llm?.complete !== 'function') return undefined;
-    return async (rendered) => {
-      const out = await llm.complete!({
-        system: rendered.system,
-        prompt: rendered.user,
-        maxTokens: rendered.maxOutputTokens,
-        temperature: rendered.temperature,
-      });
-      if (typeof out === 'string') return out;
-      return out.text ?? '';
-    };
+    if (!llm) return undefined;
+
+    if (typeof llm.stream === 'function') {
+      return async (rendered) => {
+        const defaultModelSvc = this.ctx.get?.('agentDefaultModel') as
+          | DshAgentDefaultModelLike
+          | undefined;
+        const sel = defaultModelSvc?.currentSelection?.();
+        if (!sel?.provider || !sel?.model) return '';
+        const ac = new AbortController();
+        const timer = setTimeout(() => ac.abort(), 12000);
+        let output = '';
+        try {
+          for await (const chunk of llm.stream!({
+            provider: sel.provider,
+            model: sel.model,
+            system: rendered.system,
+            messages: [
+              {
+                id: `cortex-${rendered.id}-${Date.now()}`,
+                role: 'user',
+                content: [{ type: 'text', text: rendered.user }],
+                source: { kind: 'user' },
+              },
+            ],
+            maxTokens: rendered.maxOutputTokens,
+            temperature: rendered.temperature,
+            signal: ac.signal,
+          })) {
+            if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
+              output += chunk.text;
+            }
+          }
+        } finally {
+          clearTimeout(timer);
+        }
+        return output;
+      };
+    }
+
+    if (typeof llm.complete === 'function') {
+      return async (rendered) => {
+        const out = await llm.complete!({
+          system: rendered.system,
+          prompt: rendered.user,
+          maxTokens: rendered.maxOutputTokens,
+          temperature: rendered.temperature,
+        });
+        if (typeof out === 'string') return out;
+        return out.text ?? '';
+      };
+    }
+
+    return undefined;
   }
 }
 

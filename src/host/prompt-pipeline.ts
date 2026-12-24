@@ -107,19 +107,37 @@ export function fallbackExtractConcepts(input: ConceptExtractInput): ExtractedCo
   for (const m of text.matchAll(/[「『“]([^「」『』“”\s]{2,14})[」』”]/g)) {
     if (found.length >= 6) break;
     const term = m[1];
-    if (term) pushTerm(term, '正文强调的核心概念');
+    if (term && !term.includes('—') && !term.includes('，')) {
+      pushTerm(term, '正文强调的核心概念');
+    }
   }
 
-  // 4. Extract Chinese technical/conceptual noun compounds
+  // 4. Extract bullet/definition lead terms before colon (e.g. "规模化奶牛场：...")
+  for (const m of text.matchAll(/(?:^|[\n•·\-]\s*)([\u4e00-\u9fa5A-Za-z0-9]{2,12})[：:]/gm)) {
+    if (found.length >= 6) break;
+    const term = m[1];
+    if (term && !/^(?:例如|比如|常见|包括|具体|注意|说明|总结|原因|方式|步骤)$/.test(term)) {
+      pushTerm(term, '定义/分项核心概念');
+    }
+  }
+
+  // 5. Extract enumerated Chinese noun phrases separated by "、" (e.g. "苜蓿青贮、燕麦青贮、高粱青贮")
+  for (const m of text.matchAll(/([\u4e00-\u9fa5]{2,8})、([\u4e00-\u9fa5]{2,8})/g)) {
+    if (found.length >= 6) break;
+    if (m[1]) pushTerm(m[1], '并列专业概念');
+    if (found.length < 6 && m[2]) pushTerm(m[2], '并列专业概念');
+  }
+
+  // 6. Extract Chinese technical/domain noun compounds
   const cnConceptRe =
-    /([\u4e00-\u9fa5]{2,6}(?:原理|定理|引擎|架构|协议|算法|模型|机制|模式|契约|接口|组件|插件|图谱|矩阵|准星|视口|拓扑|管线|框架|策略|通道|缓存|索引|网关|路由|容器|内核|闭包|渲染|布局|扇区|节点|分支|持久化|分布|网络|系统|结构|效应|定律|方程|张量|空间|变换|函数|量子|视界|辐射|引力|熵))/g;
+    /([\u4e00-\u9fa5]{2,6}(?:原理|定理|引擎|架构|协议|算法|模型|机制|模式|契约|接口|组件|插件|图谱|矩阵|准星|视口|拓扑|管线|框架|策略|通道|缓存|索引|网关|路由|容器|内核|闭包|渲染|布局|扇区|节点|分支|持久化|分布|网络|系统|结构|效应|定律|方程|张量|空间|变换|函数|量子|视界|辐射|引力|熵|牧场|青贮|饲料|畜牧业|体系|规模化|标准|设施|链条))/g;
   for (const m of text.matchAll(cnConceptRe)) {
     if (found.length >= 6) break;
     const term = m[1];
     if (term) pushTerm(term, '正文识别的核心术语');
   }
 
-  // 5. Extract technical Latin identifiers (CamelCase / dotted / acronyms)
+  // 7. Extract technical Latin identifiers (CamelCase / dotted / acronyms)
   for (const m of text.matchAll(/\b([A-Z][A-Za-z0-9._/=-]{2,22})\b/g)) {
     if (found.length >= 6) break;
     const term = m[1];

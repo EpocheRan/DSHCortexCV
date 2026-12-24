@@ -184,6 +184,7 @@ export {
   DomConceptHighlightManager,
   collectConceptRangesInElement,
   findAssistantMessageContainer,
+  findAssistantMessageContainers,
   type HighlightHitEntry,
 } from './ui/dom-concept-overlay.js';
 

@@ -156,7 +156,7 @@ export class DomConceptHighlightManager {
   private enabled = true;
   private readonly messageConcepts = new Map<
     string,
-    { el: HTMLElement; concepts: ExtractedConcept[] }
+    { els: HTMLElement[]; concepts: ExtractedConcept[] }
   >();
   private entries: HighlightHitEntry[] = [];
   private tooltipEl: HTMLElement | null = null;
@@ -197,10 +197,11 @@ export class DomConceptHighlightManager {
 
   registerMessage(
     messageId: string,
-    containerEl: HTMLElement,
+    containerEl: HTMLElement | readonly HTMLElement[],
     concepts: readonly ExtractedConcept[],
   ): void {
-    this.messageConcepts.set(messageId, { el: containerEl, concepts: [...concepts] });
+    const els = Array.isArray(containerEl) ? [...containerEl] : [containerEl];
+    this.messageConcepts.set(messageId, { els, concepts: [...concepts] });
     this.rebuildHighlights();
   }
 
@@ -222,8 +223,11 @@ export class DomConceptHighlightManager {
 
     // Prune detached containers
     for (const [mid, item] of this.messageConcepts.entries()) {
-      if (!item.el.isConnected) {
+      const liveEls = item.els.filter((el) => el.isConnected);
+      if (liveEls.length === 0) {
         this.messageConcepts.delete(mid);
+      } else {
+        item.els = liveEls;
       }
     }
 
@@ -232,13 +236,15 @@ export class DomConceptHighlightManager {
     const allEntries: HighlightHitEntry[] = [];
 
     for (const item of this.messageConcepts.values()) {
-      const found = collectConceptRangesInElement(
-        item.el,
-        item.concepts,
-        existingNodeIds,
-        activeNodeId,
-      );
-      allEntries.push(...found);
+      for (const el of item.els) {
+        const found = collectConceptRangesInElement(
+          el,
+          item.concepts,
+          existingNodeIds,
+          activeNodeId,
+        );
+        allEntries.push(...found);
+      }
     }
 
     this.entries = allEntries;
@@ -377,24 +383,80 @@ export class DomConceptHighlightManager {
   }
 }
 
+function hasProseContent(el: HTMLElement): boolean {
+  if (el.querySelector('p, li, h1, h2, h3, h4, blockquote') !== null) return true;
+  return (el.textContent ?? '').trim().length >= 40;
+}
+
 export function findAssistantMessageContainer(anchorEl: HTMLElement): HTMLElement | null {
-  // Walk up from our action button in conversation.chat.assistant-actions to the enclosing finalized assistant message body
+  const list = findAssistantMessageContainers(anchorEl);
+  return list[0] ?? null;
+}
+
+export function findAssistantMessageContainers(anchorEl: HTMLElement): HTMLElement[] {
+  // Strategy 1: Walk up from the action button looking for the turn container that encloses prose
+  // without spanning multiple finalized assistant turns (which contain >1 action anchors) or composer inputs.
   let cur: HTMLElement | null = anchorEl.parentElement;
-  let best: HTMLElement | null = null;
-  for (let depth = 0; cur && depth < 8; depth++) {
-    const textLen = (cur.textContent ?? '').trim().length;
-    if (textLen >= 20 && cur.tagName !== 'BODY' && cur.tagName !== 'MAIN') {
-      best = cur;
-      if (
-        cur.hasAttribute('data-message-id') ||
-        cur.hasAttribute('data-node-id') ||
-        cur.getAttribute('role') === 'article' ||
-        cur.querySelector('p, li') !== null
-      ) {
-        return cur;
+  let lastValidRow: HTMLElement | null = null;
+
+  for (let depth = 0; cur && depth < 12; depth++) {
+    if (cur.tagName === 'BODY' || cur.tagName === 'HTML') break;
+    if (cur.querySelector('textarea') !== null) break;
+
+    const anchorCount = cur.querySelectorAll('[data-cortex-action-anchor="1"]').length;
+    if (anchorCount > 1) {
+      // We reached the shared chat list container!
+      // Collect the row containing our action bar PLUS preceding sibling assistant-step rows
+      // belonging to this same turn (stopping at previous turn anchor or user bubble).
+      if (lastValidRow) {
+        const blocks: HTMLElement[] = [];
+        if (hasProseContent(lastValidRow)) blocks.push(lastValidRow);
+        let prev = lastValidRow.previousElementSibling as HTMLElement | null;
+        let steps = 0;
+        while (prev && steps < 6) {
+          if (prev.querySelector('[data-cortex-action-anchor="1"]') !== null) break;
+          // Heuristic stop at user turn bubble (short right-aligned message without headings/lists)
+          const roleAttr = prev.getAttribute('data-role') ?? prev.getAttribute('data-kind') ?? '';
+          if (roleAttr.toLowerCase().includes('user')) break;
+          if (hasProseContent(prev)) {
+            blocks.unshift(prev);
+          }
+          prev = prev.previousElementSibling as HTMLElement | null;
+          steps += 1;
+        }
+        if (blocks.length > 0) return blocks;
       }
+      break;
     }
+
+    lastValidRow = cur;
+
+    // If this single-turn container already directly holds Markdown prose (p/li/h2/h3),
+    // check if its immediate preceding sibling is also part of the same assistant turn (e.g. turn-tail after assistant-step).
+    if (cur.querySelector('p, li, h1, h2, h3') !== null) {
+      return [cur];
+    }
+
+    // Check preceding siblings at this level (handles sibling [assistant-step] + [turn-tail] layout!)
+    const sibBlocks: HTMLElement[] = [];
+    let sib = cur.previousElementSibling as HTMLElement | null;
+    let sibSteps = 0;
+    while (sib && sibSteps < 4) {
+      if (sib.querySelector('[data-cortex-action-anchor="1"]') !== null) break;
+      const roleAttr = sib.getAttribute('data-role') ?? sib.getAttribute('data-kind') ?? '';
+      if (roleAttr.toLowerCase().includes('user')) break;
+      if (sib.querySelector('p, li, h1, h2, h3') !== null) {
+        sibBlocks.unshift(sib);
+      }
+      sib = sib.previousElementSibling as HTMLElement | null;
+      sibSteps += 1;
+    }
+    if (sibBlocks.length > 0) {
+      return sibBlocks;
+    }
+
     cur = cur.parentElement;
   }
-  return best;
+
+  return lastValidRow ? [lastValidRow] : [];
 }

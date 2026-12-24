@@ -12,7 +12,7 @@ import { ConceptBranchController } from '../ui/concept-engine.js';
 import { CortexApp } from '../ui/cortex-app.js';
 import {
   DomConceptHighlightManager,
-  findAssistantMessageContainer,
+  findAssistantMessageContainers,
 } from '../ui/dom-concept-overlay.js';
 import { ensureCortexStylesInjected } from '../ui/styles.js';
 
@@ -333,41 +333,86 @@ export function apply(ctx: DshClientContextLike): void {
       if (props.sessionId) activeSessionId = props.sessionId;
       const btn = btnRef.current;
       if (!btn || !msgId) return;
-      const msgEl = findAssistantMessageContainer(btn);
-      if (!msgEl) return;
-
       let cancelled = false;
-      const cached = extractedCache.get(msgId);
-      if (cached) {
-        domHighlightManager.registerMessage(msgId, msgEl, cached);
-      } else {
-        const replyText = (msgEl.textContent ?? '').trim();
-        if (replyText.length >= 16) {
-          const boldCandidates: string[] = [];
-          msgEl.querySelectorAll('strong, b').forEach((b) => {
+      let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const scanAndHighlight = (attempt: number) => {
+        if (cancelled) return;
+        const msgEls = findAssistantMessageContainers(btn);
+        const replyText = msgEls
+          .map((el) => (el.textContent ?? '').trim())
+          .join('\n')
+          .trim();
+
+        if (replyText.length < 16) {
+          if (attempt < 5) {
+            retryTimer = setTimeout(() => scanAndHighlight(attempt + 1), 200);
+          }
+          return;
+        }
+
+        const cached = extractedCache.get(msgId);
+        if (cached) {
+          domHighlightManager.registerMessage(msgId, msgEls, cached);
+          btn.setAttribute('data-cortex-terms', String(cached.length));
+          return;
+        }
+
+        const boldCandidates: string[] = [];
+        for (const el of msgEls) {
+          el.querySelectorAll('strong, b, h2, h3').forEach((b) => {
             const txt = (b.textContent ?? '').trim();
             if (txt.length >= 2 && txt.length <= 16) boldCandidates.push(txt);
           });
-          const active = store.getActiveNode();
-          const existingNodeIds = store.getGraph().nodes.map((n) => n.id);
-          void extractConceptsViaHostOrLocal({
-            ...(props.sessionId ? { sessionId: props.sessionId } : {}),
-            nodeId: active.id,
-            currentNodeTitle: active.title,
-            existingNodeIds,
-            messageId: msgId,
-            assistantReply: replyText,
-            boldCandidates,
-          }).then((concepts) => {
-            if (cancelled) return;
-            extractedCache.set(msgId, concepts);
-            domHighlightManager.registerMessage(msgId, msgEl, concepts);
-          });
         }
-      }
+        const active = store.getActiveNode();
+        const existingNodeIds = store.getGraph().nodes.map((n) => n.id);
+
+        // Step 1: Instant governed local extraction (<10ms) so underlined nouns appear immediately
+        void runConceptExtractPrompt({
+          currentNodeTitle: active.title,
+          existingNodeIds,
+          assistantReply: replyText.slice(0, 8000),
+        }).then((instant) => {
+          if (cancelled) return;
+          const initialList = [...instant.concepts];
+          const seen = new Set(initialList.map((c) => c.term));
+          for (const raw of boldCandidates) {
+            if (initialList.length >= 6) break;
+            const clean = raw.trim().replace(/^[0-9.\s]+|[：:·。，,（）()[\]【】“”""]/g, '');
+            if (clean.length >= 2 && clean.length <= 12 && !seen.has(clean)) {
+              seen.add(clean);
+              initialList.push({ term: clean, reason: '正文核心标题/强调词' });
+            }
+          }
+          if (initialList.length > 0) {
+            domHighlightManager.registerMessage(msgId, msgEls, initialList.slice(0, 6));
+            btn.setAttribute('data-cortex-terms', String(initialList.length));
+          }
+        });
+
+        // Step 2: Async host LLM extraction (llm.stream via cortex.concept-extract) upgrades highlights when ready
+        void extractConceptsViaHostOrLocal({
+          ...(props.sessionId ? { sessionId: props.sessionId } : {}),
+          nodeId: active.id,
+          currentNodeTitle: active.title,
+          existingNodeIds,
+          messageId: msgId,
+          assistantReply: replyText,
+          boldCandidates,
+        }).then((concepts) => {
+          if (cancelled) return;
+          extractedCache.set(msgId, concepts);
+          domHighlightManager.registerMessage(msgId, msgEls, concepts);
+          btn.setAttribute('data-cortex-terms', String(concepts.length));
+        });
+      };
+
+      scanAndHighlight(0);
 
       return () => {
         cancelled = true;
+        if (retryTimer !== null) clearTimeout(retryTimer);
         domHighlightManager.unregisterMessage(msgId);
       };
     }, [msgId, props.sessionId]);
@@ -377,6 +422,7 @@ export function apply(ctx: DshClientContextLike): void {
       {
         ref: btnRef,
         type: 'button',
+        'data-cortex-action-anchor': '1',
         title: t('action.branch'),
         onClick: openCortexSidebar,
         style: {
