@@ -1249,6 +1249,11 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
 .cv-set-select:focus {
   border-color: var(--dsw-alias-brand-primary, #3b82f6);
 }
+.cv-set-select option,
+.cv-set-select optgroup {
+  background: var(--dsw-alias-bg-base, #11161d);
+  color: var(--dsw-alias-label-primary, #e6edf3);
+}
 .cv-set-actions {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
 }
@@ -1261,11 +1266,18 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
   color: var(--dsw-alias-label-primary, #e6edf3);
   transition: opacity 0.14s, border-color 0.14s;
 }
+.cv-set-btn:hover:not(:disabled) {
+  border-color: var(--dsw-alias-label-secondary, rgba(255,255,255,0.32));
+}
 .cv-set-btn:disabled { opacity: 0.55; cursor: not-allowed; }
 .cv-set-btn.primary {
-  background: var(--dsw-alias-brand-primary, #2563eb);
-  border-color: var(--dsw-alias-brand-primary, #2563eb);
-  color: #ffffff;
+  background: var(--dsw-alias-brand-primary, #c8ff00);
+  border-color: var(--dsw-alias-brand-primary, #c8ff00);
+  color: var(--dsw-alias-bg-base, #0b0f14);
+  font-weight: 700;
+}
+.cv-set-btn.primary:hover:not(:disabled) {
+  opacity: 0.88;
 }
 .cv-set-toggle {
   display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-size: 12.5px;
