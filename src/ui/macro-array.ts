@@ -323,8 +323,10 @@ export class MacroArrayView implements GlobalOpticSource {
       });
     }
 
-    window.addEventListener('mouseup', this.onWindowMouseUpBound);
-    document.addEventListener('keydown', this.onKeyDownBound);
+    const doc = this.overlayEl.ownerDocument;
+    const win = doc.defaultView ?? window;
+    win.addEventListener('mouseup', this.onWindowMouseUpBound);
+    doc.addEventListener('keydown', this.onKeyDownBound);
   }
 
   private applySectorHoverResonance(cid: string | null): void {
@@ -817,7 +819,9 @@ export class MacroArrayView implements GlobalOpticSource {
 
   destroy(): void {
     this.clearWaveTimers();
-    window.removeEventListener('mouseup', this.onWindowMouseUpBound);
-    document.removeEventListener('keydown', this.onKeyDownBound);
+    const doc = this.overlayEl.ownerDocument;
+    const win = doc.defaultView ?? window;
+    win.removeEventListener('mouseup', this.onWindowMouseUpBound);
+    doc.removeEventListener('keydown', this.onKeyDownBound);
   }
 }

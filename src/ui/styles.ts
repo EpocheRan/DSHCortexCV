@@ -829,7 +829,13 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
 `;
 
 export function ensureCortexStylesInjected(doc: Document = document): void {
-  if (doc.getElementById(STYLE_ELEMENT_ID)) return;
+  const existing = doc.getElementById(STYLE_ELEMENT_ID);
+  if (existing) {
+    if (existing.textContent !== CORTEX_STYLES) {
+      existing.textContent = CORTEX_STYLES;
+    }
+    return;
+  }
   const styleEl = doc.createElement('style');
   styleEl.id = STYLE_ELEMENT_ID;
   styleEl.textContent = CORTEX_STYLES;

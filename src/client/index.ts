@@ -14,7 +14,6 @@ import {
   DomConceptHighlightManager,
   findAssistantMessageContainers,
 } from '../ui/dom-concept-overlay.js';
-import { ensureCortexStylesInjected } from '../ui/styles.js';
 
 const CORTEX_API_ROUTE = '/api/cortex-cv';
 
@@ -199,10 +198,6 @@ export const name = 'dsh-cortex-cv';
 export const inject = ['slots', 'locale', 'connection'] as const;
 
 export function apply(ctx: DshClientContextLike): void {
-  if (typeof document !== 'undefined') {
-    ensureCortexStylesInjected(document);
-  }
-
   const disposeLocale = ctx.locale?.register?.('dsh-cortex-cv', LOCALES);
   const t = ctx.locale?.bind?.('dsh-cortex-cv') ?? ((k: string) => LOCALES.zh?.[k] ?? k);
   const seed = createSeedWorkspace('dsh-live');

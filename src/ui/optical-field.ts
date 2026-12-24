@@ -96,10 +96,11 @@ export class OpticalFieldEngine {
       now - this.lastInteractionTs < HOT_WINDOW_MS ||
       this.localVisor.isReticleAnimating();
 
+    const hostDoc = this.localVisor.getOpticCanvas()?.ownerDocument ?? this.globalSource.getCanvas()?.ownerDocument;
     const interval = computeOpticFrameIntervalMs({
       isHot,
       monitorOn: this.monitorOn,
-      documentHidden: typeof document !== 'undefined' && document.hidden,
+      documentHidden: hostDoc ? hostDoc.hidden : (typeof document !== 'undefined' && document.hidden),
       isSpineAndGlobalClosed,
     });
     if (interval === null) return;
@@ -114,9 +115,9 @@ export class OpticalFieldEngine {
     }
   }
 
-  private ensureGrainTile(): HTMLCanvasElement {
-    if (this.grainTile) return this.grainTile;
-    const tile = document.createElement('canvas');
+  private ensureGrainTile(ownerDoc: Document): HTMLCanvasElement {
+    if (this.grainTile && this.grainTile.ownerDocument === ownerDoc) return this.grainTile;
+    const tile = ownerDoc.createElement('canvas');
     tile.width = 128;
     tile.height = 128;
     const ctx = tile.getContext('2d');
@@ -142,7 +143,8 @@ export class OpticalFieldEngine {
   private syncHiDPI(canvas: HTMLCanvasElement): { cssW: number; cssH: number; dpr: number } | null {
     const rect = canvas.getBoundingClientRect();
     if (!rect.width || !rect.height) return null;
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const win = canvas.ownerDocument.defaultView;
+    const dpr = Math.min(2, win?.devicePixelRatio || 1);
     const targetW = Math.round(rect.width * dpr);
     const targetH = Math.round(rect.height * dpr);
     if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -165,7 +167,7 @@ export class OpticalFieldEngine {
     const tSec = nowMs * 0.001;
 
     // 1. Pre-baked 128x128 micro-noise background
-    const pattern = ctx.createPattern(this.ensureGrainTile(), 'repeat');
+    const pattern = ctx.createPattern(this.ensureGrainTile(cvs.ownerDocument), 'repeat');
     if (pattern) {
       ctx.fillStyle = pattern;
       ctx.fillRect(0, 0, cssW, cssH);
@@ -425,7 +427,7 @@ export class OpticalFieldEngine {
 
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     const tSec = nowMs * 0.001;
-    const pattern = ctx.createPattern(this.ensureGrainTile(), 'repeat');
+    const pattern = ctx.createPattern(this.ensureGrainTile(cvs.ownerDocument), 'repeat');
     ctx.fillStyle = pattern ?? '#060a0e';
     ctx.fillRect(0, 0, cssW, cssH);
 

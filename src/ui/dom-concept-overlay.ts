@@ -1,5 +1,7 @@
 import type { ExtractedConcept } from '../contracts/bridge.schema.js';
 import type { CortexStore } from '../core/store.js';
+import { ensureCortexStylesInjected } from './styles.js';
+import { escapeHtml } from './svg-icons.js';
 
 export interface HighlightHitEntry {
   readonly term: string;
@@ -41,6 +43,7 @@ export function collectConceptRangesInElement(
   existingNodeIds: ReadonlySet<string>,
   activeNodeId?: string,
 ): HighlightHitEntry[] {
+  const ownerDoc = rootEl.ownerDocument;
   const reasonMap = new Map<string, string>();
   const terms: string[] = [];
 
@@ -64,7 +67,7 @@ export function collectConceptRangesInElement(
   if (terms.length === 0) return [];
   terms.sort((a, b) => b.length - a.length);
 
-  const walker = document.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT);
+  const walker = ownerDoc.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT);
   const entries: HighlightHitEntry[] = [];
   let current: Node | null = walker.nextNode();
 
@@ -88,7 +91,7 @@ export function collectConceptRangesInElement(
           }
           if (!overlaps) {
             for (let i = idx; i < end; i++) occupied[i] = 1;
-            const range = document.createRange();
+            const range = ownerDoc.createRange();
             range.setStart(textNode, idx);
             range.setEnd(textNode, end);
             entries.push({
@@ -135,16 +138,16 @@ interface CssHighlightsRegistryLike {
   delete(name: string): boolean;
 }
 
-function getCssHighlightsRegistry(): {
+function getCssHighlightsRegistryForDoc(doc: Document | null): {
   registry: CssHighlightsRegistryLike;
   HighlightCtor: HighlightConstructorLike;
 } | null {
-  const g = globalThis as unknown as {
+  const win = (doc?.defaultView ?? globalThis) as unknown as {
     CSS?: { highlights?: CssHighlightsRegistryLike };
     Highlight?: HighlightConstructorLike;
   };
-  if (g.CSS?.highlights && typeof g.Highlight === 'function') {
-    return { registry: g.CSS.highlights, HighlightCtor: g.Highlight };
+  if (win.CSS?.highlights && typeof win.Highlight === 'function') {
+    return { registry: win.CSS.highlights, HighlightCtor: win.Highlight };
   }
   return null;
 }
@@ -154,6 +157,7 @@ export class DomConceptHighlightManager {
   private readonly onTermClick: (term: string, excerpt: string) => void;
 
   private enabled = true;
+  private targetDoc: Document | null = null;
   private readonly messageConcepts = new Map<
     string,
     { els: HTMLElement[]; concepts: ExtractedConcept[] }
@@ -176,13 +180,29 @@ export class DomConceptHighlightManager {
     this.onDocClickBound = (ev) => this.handleDocumentClick(ev);
     this.onDocMouseMoveBound = (ev) => this.handleDocumentMouseMove(ev);
 
-    if (typeof document !== 'undefined') {
-      document.addEventListener('click', this.onDocClickBound, true);
-      document.addEventListener('mousemove', this.onDocMouseMoveBound, { passive: true });
-    }
     this.unsubscribeStore = this.store.subscribe(() => {
       this.rebuildHighlights();
     });
+  }
+
+  private bindDocumentIfNeeded(doc: Document): void {
+    if (this.targetDoc === doc) return;
+    this.detachDocument();
+    this.targetDoc = doc;
+    ensureCortexStylesInjected(doc);
+    doc.addEventListener('click', this.onDocClickBound, true);
+    doc.addEventListener('mousemove', this.onDocMouseMoveBound, { passive: true });
+  }
+
+  private detachDocument(): void {
+    if (!this.targetDoc) return;
+    this.clearHighlights();
+    this.hideTooltip();
+    this.tooltipEl?.remove();
+    this.tooltipEl = null;
+    this.targetDoc.removeEventListener('click', this.onDocClickBound, true);
+    this.targetDoc.removeEventListener('mousemove', this.onDocMouseMoveBound);
+    this.targetDoc = null;
   }
 
   setEnabled(enabled: boolean): void {
@@ -201,6 +221,10 @@ export class DomConceptHighlightManager {
     concepts: readonly ExtractedConcept[],
   ): void {
     const els = Array.isArray(containerEl) ? [...containerEl] : [containerEl];
+    const firstEl = els[0];
+    if (firstEl) {
+      this.bindDocumentIfNeeded(firstEl.ownerDocument);
+    }
     this.messageConcepts.set(messageId, { els, concepts: [...concepts] });
     this.rebuildHighlights();
   }
@@ -221,7 +245,6 @@ export class DomConceptHighlightManager {
       return;
     }
 
-    // Prune detached containers
     for (const [mid, item] of this.messageConcepts.entries()) {
       const liveEls = item.els.filter((el) => el.isConnected);
       if (liveEls.length === 0) {
@@ -249,7 +272,7 @@ export class DomConceptHighlightManager {
 
     this.entries = allEntries;
 
-    const api = getCssHighlightsRegistry();
+    const api = getCssHighlightsRegistryForDoc(this.targetDoc);
     if (!api) return;
 
     const existsRanges: Range[] = [];
@@ -274,7 +297,7 @@ export class DomConceptHighlightManager {
 
   private clearHighlights(): void {
     this.entries = [];
-    const api = getCssHighlightsRegistry();
+    const api = getCssHighlightsRegistryForDoc(this.targetDoc);
     if (!api) return;
     api.registry.delete('cortex-term-exists');
     api.registry.delete('cortex-term-spawn');
@@ -319,8 +342,8 @@ export class DomConceptHighlightManager {
     const target = ev.target as HTMLElement | null;
     if (target?.closest('button, a, input, textarea, .cortex-root, .global-overlay')) return;
 
-    // Do not hijack drag text selection
-    const sel = window.getSelection();
+    const targetWin = this.targetDoc?.defaultView ?? window;
+    const sel = targetWin.getSelection();
     if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return;
 
     const hit = this.findHitAt(ev.clientX, ev.clientY);
@@ -333,29 +356,51 @@ export class DomConceptHighlightManager {
     this.onTermClick(hit.term, excerpt);
   }
 
-  private ensureTooltip(): HTMLElement {
+  private ensureTooltip(): HTMLElement | null {
+    const doc = this.targetDoc;
+    if (!doc || !doc.body) return null;
     if (this.tooltipEl && this.tooltipEl.isConnected) return this.tooltipEl;
-    const tip = document.createElement('div');
+    const tip = doc.createElement('div');
     tip.className = 'cortex-term-tip mono';
-    document.body.appendChild(tip);
+    // Defensive inline fixed positioning so tooltip can NEVER enter document flow
+    tip.style.position = 'fixed';
+    tip.style.zIndex = '99999';
+    tip.style.pointerEvents = 'none';
+    tip.style.display = 'none';
+    tip.style.background = 'rgba(6, 10, 14, 0.96)';
+    tip.style.border = '1px solid #263644';
+    tip.style.borderLeft = '2px solid #c8ff00';
+    tip.style.color = '#e8ece6';
+    tip.style.padding = '4px 8px';
+    tip.style.fontSize = '11px';
+    tip.style.maxWidth = '320px';
+    tip.style.whiteSpace = 'nowrap';
+    tip.style.overflow = 'hidden';
+    tip.style.textOverflow = 'ellipsis';
+    doc.body.appendChild(tip);
     this.tooltipEl = tip;
     return tip;
   }
 
   private showTooltip(entry: HighlightHitEntry, clientX: number, clientY: number): void {
     const tip = this.ensureTooltip();
+    if (!tip) return;
     const badge = entry.exists ? '已存在节点 · 点击瞬移' : '未衍生概念 · 点击分化新节点';
     const col = entry.exists ? '#2ce6a8' : '#ff334b';
-    tip.innerHTML = `<span style="color:${col}; font-weight:900;">[${badge}]</span> ${entry.term}${entry.reason ? ` · ${entry.reason}` : ''}`;
+    tip.innerHTML = `<span style="color:${col}; font-weight:900;">[${badge}]</span> ${escapeHtml(entry.term)}${entry.reason ? ` · ${escapeHtml(entry.reason)}` : ''}`;
+    tip.style.display = 'block';
     tip.classList.add('show');
-    document.body.style.cursor = 'pointer';
+    if (this.targetDoc?.body) {
+      this.targetDoc.body.style.cursor = 'pointer';
+    }
     this.positionTooltip(clientX, clientY);
   }
 
   private positionTooltip(clientX: number, clientY: number): void {
     if (!this.tooltipEl) return;
-    const left = Math.max(10, Math.min(window.innerWidth - 280, clientX + 12));
-    const top = Math.max(10, clientY - 32);
+    const winW = this.targetDoc?.defaultView?.innerWidth ?? 1280;
+    const left = Math.max(10, Math.min(winW - 330, clientX + 12));
+    const top = Math.max(10, clientY - 34);
     this.tooltipEl.style.left = `${left.toFixed(0)}px`;
     this.tooltipEl.style.top = `${top.toFixed(0)}px`;
   }
@@ -363,23 +408,17 @@ export class DomConceptHighlightManager {
   private hideTooltip(): void {
     this.hoveredEntry = null;
     if (this.tooltipEl) {
+      this.tooltipEl.style.display = 'none';
       this.tooltipEl.classList.remove('show');
     }
-    if (typeof document !== 'undefined' && document.body.style.cursor === 'pointer') {
-      document.body.style.cursor = '';
+    if (this.targetDoc?.body && this.targetDoc.body.style.cursor === 'pointer') {
+      this.targetDoc.body.style.cursor = '';
     }
   }
 
   destroy(): void {
     this.unsubscribeStore?.();
-    this.clearHighlights();
-    this.hideTooltip();
-    this.tooltipEl?.remove();
-    this.tooltipEl = null;
-    if (typeof document !== 'undefined') {
-      document.removeEventListener('click', this.onDocClickBound, true);
-      document.removeEventListener('mousemove', this.onDocMouseMoveBound);
-    }
+    this.detachDocument();
   }
 }
 
@@ -394,8 +433,6 @@ export function findAssistantMessageContainer(anchorEl: HTMLElement): HTMLElemen
 }
 
 export function findAssistantMessageContainers(anchorEl: HTMLElement): HTMLElement[] {
-  // Strategy 1: Walk up from the action button looking for the turn container that encloses prose
-  // without spanning multiple finalized assistant turns (which contain >1 action anchors) or composer inputs.
   let cur: HTMLElement | null = anchorEl.parentElement;
   let lastValidRow: HTMLElement | null = null;
 
@@ -405,9 +442,6 @@ export function findAssistantMessageContainers(anchorEl: HTMLElement): HTMLEleme
 
     const anchorCount = cur.querySelectorAll('[data-cortex-action-anchor="1"]').length;
     if (anchorCount > 1) {
-      // We reached the shared chat list container!
-      // Collect the row containing our action bar PLUS preceding sibling assistant-step rows
-      // belonging to this same turn (stopping at previous turn anchor or user bubble).
       if (lastValidRow) {
         const blocks: HTMLElement[] = [];
         if (hasProseContent(lastValidRow)) blocks.push(lastValidRow);
@@ -415,7 +449,6 @@ export function findAssistantMessageContainers(anchorEl: HTMLElement): HTMLEleme
         let steps = 0;
         while (prev && steps < 6) {
           if (prev.querySelector('[data-cortex-action-anchor="1"]') !== null) break;
-          // Heuristic stop at user turn bubble (short right-aligned message without headings/lists)
           const roleAttr = prev.getAttribute('data-role') ?? prev.getAttribute('data-kind') ?? '';
           if (roleAttr.toLowerCase().includes('user')) break;
           if (hasProseContent(prev)) {
@@ -431,13 +464,10 @@ export function findAssistantMessageContainers(anchorEl: HTMLElement): HTMLEleme
 
     lastValidRow = cur;
 
-    // If this single-turn container already directly holds Markdown prose (p/li/h2/h3),
-    // check if its immediate preceding sibling is also part of the same assistant turn (e.g. turn-tail after assistant-step).
     if (cur.querySelector('p, li, h1, h2, h3') !== null) {
       return [cur];
     }
 
-    // Check preceding siblings at this level (handles sibling [assistant-step] + [turn-tail] layout!)
     const sibBlocks: HTMLElement[] = [];
     let sib = cur.previousElementSibling as HTMLElement | null;
     let sibSteps = 0;

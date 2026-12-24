@@ -53,18 +53,20 @@ export class CortexApp {
     this.options = options;
     this.branchController = new ConceptBranchController(options.store, options.invokeLlm);
 
-    ensureCortexStylesInjected();
+    const doc = options.container.ownerDocument;
+    ensureCortexStylesInjected(doc);
     this.mount();
   }
 
   private mount(): void {
-    this.toastEl = document.createElement('div');
+    const doc = this.container.ownerDocument;
+    this.toastEl = doc.createElement('div');
     this.toastEl.className = 'crt-toast mono';
-    document.body.appendChild(this.toastEl);
+    doc.body.appendChild(this.toastEl);
 
-    this.overlayEl = document.createElement('div');
+    this.overlayEl = doc.createElement('div');
     this.overlayEl.className = 'global-overlay';
-    document.body.appendChild(this.overlayEl);
+    doc.body.appendChild(this.overlayEl);
 
     let rightPanelEl: HTMLElement;
 

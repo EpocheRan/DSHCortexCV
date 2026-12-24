@@ -561,9 +561,11 @@ export class LocalVisorView {
       });
     }
 
-    window.addEventListener('mousemove', this.onWindowMouseMoveBound);
-    window.addEventListener('mouseup', this.onWindowMouseUpBound);
-    document.addEventListener('keydown', this.onKeyDownBound);
+    const doc = this.hostEl.ownerDocument;
+    const win = doc.defaultView ?? window;
+    win.addEventListener('mousemove', this.onWindowMouseMoveBound);
+    win.addEventListener('mouseup', this.onWindowMouseUpBound);
+    doc.addEventListener('keydown', this.onKeyDownBound);
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver((entries) => {
@@ -1161,8 +1163,10 @@ export class LocalVisorView {
       this.reticleRafId = null;
     }
     this.resizeObserver?.disconnect();
-    window.removeEventListener('mousemove', this.onWindowMouseMoveBound);
-    window.removeEventListener('mouseup', this.onWindowMouseUpBound);
-    document.removeEventListener('keydown', this.onKeyDownBound);
+    const doc = this.hostEl.ownerDocument;
+    const win = doc.defaultView ?? window;
+    win.removeEventListener('mousemove', this.onWindowMouseMoveBound);
+    win.removeEventListener('mouseup', this.onWindowMouseUpBound);
+    doc.removeEventListener('keydown', this.onKeyDownBound);
   }
 }
