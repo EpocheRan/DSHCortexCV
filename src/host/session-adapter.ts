@@ -46,6 +46,10 @@ export interface DshSessionHostAdapter {
   createChildSession(params: CreateChildSessionParams): Promise<{ sessionId: string }>;
   switchSession(sessionId: string): Promise<void>;
   archiveSessions(sessionIds: readonly string[]): Promise<string[]>;
+  sweepOrphanedChildSessions(
+    cortexRootSessionIds: ReadonlySet<string>,
+    liveGraphSessionIds: ReadonlySet<string>,
+  ): Promise<string[]>;
   listAvailableModels(): Promise<HostModelCatalog>;
   getLlmInvoker(override?: LlmRouteOverride): LlmInvokeFn | undefined;
 }
@@ -65,12 +69,26 @@ interface DshSessionControllerLike {
   rename?(request: { sessionId: string; title: string }): Promise<unknown>;
 }
 
+interface DshWorkspaceSessionHeaderLike {
+  readonly id?: string;
+  readonly origin?: string;
+  readonly parentSession?: string;
+}
+
+interface DshWorkspaceEntityLike {
+  readonly id?: string;
+  readonly path?: string;
+  readonly sessionIds?: readonly string[];
+  getSessionHeaders?(): readonly DshWorkspaceSessionHeaderLike[];
+}
+
 interface DshWorkspaceRegistryLike {
   archiveSession?(
     sessionId: string,
     options?: { stopActivity?: boolean },
   ): Promise<void>;
-  resolveByPath?(path: string): Promise<{ id?: string } | undefined>;
+  resolveByPath?(path: string): Promise<DshWorkspaceEntityLike | undefined>;
+  list?(): readonly DshWorkspaceEntityLike[];
 }
 
 interface DshSessionsServiceLike {
@@ -259,6 +277,13 @@ export class LocalFallbackHostAdapter implements DshSessionHostAdapter {
     return [];
   }
 
+  async sweepOrphanedChildSessions(
+    _cortexRootSessionIds: ReadonlySet<string>,
+    _liveGraphSessionIds: ReadonlySet<string>,
+  ): Promise<string[]> {
+    return [];
+  }
+
   async listAvailableModels(): Promise<HostModelCatalog> {
     return assertValidHostModelCatalog({ groups: [] });
   }
@@ -417,6 +442,40 @@ export class CordisDshHostAdapter extends LocalFallbackHostAdapter {
       }
     }
     return archived;
+  }
+
+  override async sweepOrphanedChildSessions(
+    cortexRootSessionIds: ReadonlySet<string>,
+    liveGraphSessionIds: ReadonlySet<string>,
+  ): Promise<string[]> {
+    if (cortexRootSessionIds.size === 0) return [];
+    const registry = this.getWorkspaceRegistry();
+    if (!registry || typeof registry.resolveByPath !== 'function') {
+      return [];
+    }
+    let ws: DshWorkspaceEntityLike | undefined;
+    try {
+      ws = await registry.resolveByPath(this.workspaceRoot);
+    } catch {
+      return [];
+    }
+    if (!ws || typeof ws.getSessionHeaders !== 'function') {
+      return [];
+    }
+    const unarchivedIds = Array.isArray(ws.sessionIds) ? new Set(ws.sessionIds) : null;
+    const headers = ws.getSessionHeaders();
+    const orphanIds: string[] = [];
+    for (const header of headers) {
+      const sid = header.id;
+      if (!sid || sid.startsWith('sess-')) continue;
+      if (unarchivedIds && !unarchivedIds.has(sid)) continue;
+      if (header.origin !== 'side') continue;
+      if (!header.parentSession || !cortexRootSessionIds.has(header.parentSession)) continue;
+      if (liveGraphSessionIds.has(sid)) continue;
+      orphanIds.push(sid);
+    }
+    if (orphanIds.length === 0) return [];
+    return this.archiveSessions(orphanIds);
   }
 
   override async switchSession(sessionId: string): Promise<void> {

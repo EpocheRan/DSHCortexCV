@@ -1281,13 +1281,19 @@ export function apply(ctx: DshClientContextLike): void {
 
       if (clientChildId) {
         // Optimistic instant jump + auto-question without waiting for HTTP persistence round-trip
-        knownChildSessionIds.add(clientChildId);
-        store.spawnOrTeleport({
+        const spawned = store.spawnOrTeleport({
           term: cleanTerm,
           spawnKind,
           parentNodeId: sourceParent.id,
           sessionId: clientChildId,
         });
+        if (spawned.node.sessionId !== clientChildId) {
+          // Local store reused an existing node or refused spawn; archive the unused blank fork immediately
+          void archiveHostSessions(sid, [clientChildId]);
+          switchHostSession(spawned.node.sessionId);
+          return;
+        }
+        knownChildSessionIds.add(clientChildId);
         switchHostSession(clientChildId);
         void sendInitialQuestionToSession(clientChildId, cleanTerm);
 
@@ -1302,7 +1308,13 @@ export function apply(ctx: DshClientContextLike): void {
         if (hostSnap) {
           const prevActive = store.getActiveNodeOrNull()?.id;
           store.hydrate(hostSnap.graph, hostSnap.transcripts);
-          if (prevActive && store.getNode(prevActive)) {
+          const persistedNode = store.getNode(cleanTerm);
+          if (persistedNode && persistedNode.sessionId !== clientChildId) {
+            // Host already bound this term to another session; archive the unused blank fork
+            knownChildSessionIds.delete(clientChildId);
+            void archiveHostSessions(sid, [clientChildId]);
+            switchHostSession(persistedNode.sessionId);
+          } else if (prevActive && store.getNode(prevActive)) {
             store.teleportTo(prevActive);
           }
         }

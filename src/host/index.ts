@@ -35,6 +35,7 @@ import {
   loadSessionConceptCache,
   saveMessageConceptsToCache,
 } from './concept-cache-store.js';
+import { loadWorkspaceGraph } from './persistence.js';
 import { loadCortexSettings, saveCortexSettings } from './settings-store.js';
 
 export const CORTEX_API_ROUTE = '/api/cortex-cv';
@@ -88,6 +89,7 @@ export interface CortexHostController {
     snapshot: HostGraphSnapshot;
   }>;
   archiveSessions(sessionIds: readonly string[]): Promise<string[]>;
+  sweepOrphanedChildSessions(): Promise<string[]>;
   handleExternalSessionArchived(sessionId: string): Promise<{
     signalLostClusterId?: string;
     archivedChildSessionIds: string[];
@@ -126,12 +128,40 @@ export function createCortexHostController(
   options: { readonly dataDir?: string; readonly settingsPath?: string } = {},
 ): CortexHostController {
   let storePromise: Promise<CortexStore> | null = null;
+  let startupSweepStarted = false;
+
+  const runOrphanSweep = async (store: CortexStore): Promise<string[]> => {
+    const graph = store.getGraph();
+    const cortexRootSessionIds = new Set<string>();
+    const liveGraphSessionIds = new Set<string>();
+    for (const node of graph.nodes) {
+      if (!node.sessionId || node.sessionId.startsWith('sess-')) continue;
+      liveGraphSessionIds.add(node.sessionId);
+      if (node.isRoot) {
+        cortexRootSessionIds.add(node.sessionId);
+      }
+    }
+    if (cortexRootSessionIds.size === 0) return [];
+    const archived = await adapter.sweepOrphanedChildSessions(
+      cortexRootSessionIds,
+      liveGraphSessionIds,
+    );
+    if (archived.length > 0) {
+      await Promise.all(archived.map((sid) => clearSessionConceptCache(sid, options.dataDir)));
+    }
+    return archived;
+  };
 
   const ensureStore = async (): Promise<CortexStore> => {
     if (!storePromise) {
       storePromise = adapter.loadSnapshot().then((snap) => {
         const validated = assertValidHostGraphSnapshot(snap);
-        return new CortexStore(validated.graph, validated.transcripts);
+        const store = new CortexStore(validated.graph, validated.transcripts);
+        if (!startupSweepStarted) {
+          startupSweepStarted = true;
+          void runOrphanSweep(store).catch(() => undefined);
+        }
+        return store;
       });
     }
     return storePromise;
@@ -337,6 +367,12 @@ export function createCortexHostController(
       return archived;
     },
 
+    async sweepOrphanedChildSessions() {
+      startupSweepStarted = true;
+      const store = await ensureStore();
+      return runOrphanSweep(store);
+    },
+
     async handleExternalSessionArchived(sessionId) {
       const store = await ensureStore();
       const hit = store.markSectorSignalLostByRootSession(sessionId);
@@ -373,6 +409,10 @@ export function createCortexHostController(
 
       // Never create a duplicate child session if the node already exists
       if (existing) {
+        const unusedForkId = childSessionId?.trim();
+        if (unusedForkId && unusedForkId !== existing.sessionId) {
+          await adapter.archiveSessions([unusedForkId]);
+        }
         store.teleportTo(existing.id);
         const anchor = await runOriginAnchorPrompt({
           parentNodeTitle: parent.title,
@@ -421,6 +461,9 @@ export function createCortexHostController(
         sessionId,
         initialAssistantText: anchor.responseText,
       });
+      if (sessionId && result.node.sessionId !== sessionId) {
+        await adapter.archiveSessions([sessionId]);
+      }
 
       await adapter.switchSession(result.node.sessionId);
       const { graph, transcripts } = store.getSnapshot();
@@ -892,6 +935,54 @@ export function apply(
       }
     })();
   });
+
+  // Startup orphan sweep: archive any unarchived `origin: 'side'` child sessions under CORTEX roots
+  // that are not tracked in `.dsh-knowledge/graph.json`, so DSH's New Session (`connectWorkspace`)
+  // never reuses an orphaned blank CORTEX child session. Never touches workspaces without graph.json.
+  const sweepRegisteredWorkspaces = async (registry: {
+    list?(): readonly { readonly path?: string }[];
+  }) => {
+    const workspaces = typeof registry.list === 'function' ? registry.list() : [];
+    for (const ws of workspaces) {
+      if (!ws?.path) continue;
+      try {
+        const diskGraph = await loadWorkspaceGraph(ws.path);
+        if (!diskGraph || diskGraph.nodes.length === 0) continue;
+        const ctrl = getControllerForRoot(ws.path);
+        const swept = await ctrl.sweepOrphanedChildSessions();
+        if (swept.length > 0) {
+          ctx.logger?.info?.(
+            `dsh-cortex-cv: swept ${swept.length} orphaned CORTEX child session(s) in ${ws.path}`,
+          );
+        }
+      } catch {
+        // Non-fatal startup sweep
+      }
+    }
+  };
+
+  let registrySweepTriggered = false;
+  const triggerRegistrySweep = (rawRegistry: unknown) => {
+    if (registrySweepTriggered || typeof rawRegistry !== 'object' || rawRegistry === null) {
+      return;
+    }
+    registrySweepTriggered = true;
+    void sweepRegisteredWorkspaces(
+      rawRegistry as { list?(): readonly { readonly path?: string }[] },
+    );
+  };
+
+  const immediateRegistry = ctx.get?.('workspaceRegistry');
+  if (immediateRegistry) {
+    triggerRegistrySweep(immediateRegistry);
+  } else {
+    ctx.inject?.(['workspaceRegistry'], (child) => {
+      const reg =
+        (child as unknown as CordisHostContextLike).get?.('workspaceRegistry') ??
+        ctx.get?.('workspaceRegistry');
+      triggerRegistrySweep(reg);
+    });
+  }
 
   ctx.logger?.info?.(`dsh-cortex-cv: host plugin ready (route ${CORTEX_API_ROUTE})`);
   return defaultController;

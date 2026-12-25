@@ -281,3 +281,94 @@ test('Stage 1: explicit cortexify, child badge count, root archive signal-lost, 
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Stage 1: orphan side-child sweep archives stale CORTEX forks without touching live or standalone sessions', async () => {
+  const tmpCortexWs = await fs.mkdtemp(path.join(os.tmpdir(), 'cortex-cv-sweep-ws-'));
+  const tmpUnrelatedWs = await fs.mkdtemp(path.join(os.tmpdir(), 'cortex-cv-plain-ws-'));
+  try {
+    const archivedIds = [];
+    const workspaceEntity = {
+      id: 'ws-1',
+      path: tmpCortexWs,
+      // Only unarchived sessions appear in sessionIds
+      sessionIds: [
+        'dsh-root-1',
+        'dsh-live-child-1',
+        'dsh-orphan-side-1',
+        'dsh-orphan-side-2',
+        'dsh-standalone-blank',
+        'dsh-other-root',
+        'dsh-other-side',
+      ],
+      getSessionHeaders() {
+        return [
+          { id: 'dsh-root-1' },
+          { id: 'dsh-live-child-1', origin: 'side', parentSession: 'dsh-root-1' },
+          { id: 'dsh-orphan-side-1', origin: 'side', parentSession: 'dsh-root-1' },
+          { id: 'dsh-orphan-side-2', origin: 'side', parentSession: 'dsh-root-1' },
+          // Already archived orphan (not in sessionIds) should be skipped
+          { id: 'dsh-already-archived-side', origin: 'side', parentSession: 'dsh-root-1' },
+          // Standalone blank session (no origin/parentSession) must NEVER be touched
+          { id: 'dsh-standalone-blank' },
+          // Non-CORTEX root + its side session must NEVER be touched
+          { id: 'dsh-other-root' },
+          { id: 'dsh-other-side', origin: 'side', parentSession: 'dsh-other-root' },
+        ];
+      },
+    };
+    const registry = {
+      async resolveByPath(p) {
+        if (p === tmpCortexWs) return workspaceEntity;
+        return undefined;
+      },
+      list() {
+        return [workspaceEntity, { id: 'ws-2', path: tmpUnrelatedWs, sessionIds: [] }];
+      },
+      async archiveSession(sid) {
+        archivedIds.push(sid);
+      },
+    };
+    const mockCtx = {
+      get(serviceName) {
+        if (serviceName === 'workspaceRegistry') return registry;
+        return undefined;
+      },
+    };
+
+    const adapter = new CordisDshHostAdapter(mockCtx, tmpCortexWs);
+    const controller = createCortexHostController(adapter);
+    await controller.cortexifySession({
+      sessionId: 'dsh-root-1',
+      rootTerm: '大型青贮牧场',
+    });
+    await controller.spawnChildNode({
+      term: '青贮',
+      spawnKind: '点词分化',
+      parentNodeId: '大型青贮牧场',
+      childSessionId: 'dsh-live-child-1',
+    });
+
+    // Duplicate spawn with an extra client-forked childSessionId must immediately archive the unused fork
+    const dupRes = await controller.spawnChildNode({
+      term: '青贮',
+      spawnKind: '点词分化',
+      parentNodeId: '大型青贮牧场',
+      childSessionId: 'dsh-unused-dup-fork',
+    });
+    assert.equal(dupRes.sessionId, 'dsh-live-child-1');
+    assert.deepEqual(archivedIds, ['dsh-unused-dup-fork']);
+
+    // Explicit sweep must archive ONLY unarchived orphan side children of CORTEX roots
+    archivedIds.length = 0;
+    const swept = await controller.sweepOrphanedChildSessions();
+    assert.deepEqual(swept, ['dsh-orphan-side-1', 'dsh-orphan-side-2']);
+    assert.deepEqual(archivedIds, ['dsh-orphan-side-1', 'dsh-orphan-side-2']);
+
+    // Unrelated workspace without .dsh-knowledge/graph.json must never have one created
+    const unrelatedGraph = await loadWorkspaceGraph(tmpUnrelatedWs);
+    assert.equal(unrelatedGraph, null);
+  } finally {
+    await fs.rm(tmpCortexWs, { recursive: true, force: true });
+    await fs.rm(tmpUnrelatedWs, { recursive: true, force: true });
+  }
+});
