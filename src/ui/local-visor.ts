@@ -1400,11 +1400,15 @@ export class LocalVisorView {
         const cNodes = this.store.getClusterNodes(cl.id);
         const brCnt = getClusterBridgePartners(cl.id, graph.nodes, graph.edges).size;
         const isCur = cl.id === cur?.cluster;
+        const displayTitle =
+          cl.shortName === cl.rootId || cl.rootId.startsWith(cl.shortName)
+            ? cl.rootId
+            : `${cl.shortName} · ${cl.rootId}`;
         return `
           <div class="sd-item ${isCur ? 'is-cur' : ''}" data-cid="${escapeHtml(cl.id)}">
             <div class="sd-item-left">
               <span class="sd-item-code mono" style="${cl.signalLost ? 'color:var(--ch-decay);' : ''}">${escapeHtml(cl.code)}</span>
-              <span class="sd-item-title">${escapeHtml(cl.shortName)} · ${escapeHtml(cl.rootId)}</span>
+              <span class="sd-item-title">${escapeHtml(displayTitle)}</span>
             </div>
             <div class="sd-item-meta mono">
               ${cl.signalLost ? '<span style="color:var(--ch-decay); font-weight:900;">丢失信号</span>' : ''}
