@@ -1546,7 +1546,8 @@ export class LocalVisorView {
           ]
             .filter(Boolean)
             .join(' ');
-          return `<div class="${cls}" data-cid="${escapeHtml(slot.cluster.id)}" title="${escapeHtml(slot.cluster.code)} ${escapeHtml(slot.cluster.shortName)}${slot.cluster.signalLost ? ' (丢失信号)' : ''}"></div>`;
+          const wsTag = slot.cluster.workspaceTitle ? ` @${slot.cluster.workspaceTitle}` : '';
+          return `<div class="${cls}" data-cid="${escapeHtml(slot.cluster.id)}" title="${escapeHtml(slot.cluster.code)} ${escapeHtml(slot.cluster.shortName)}${escapeHtml(wsTag)}${slot.cluster.signalLost ? ' (丢失信号)' : ''}"></div>`;
         })
         .join('');
     }
@@ -1562,8 +1563,11 @@ export class LocalVisorView {
     const brCnt = getClusterBridgePartners(cid, graph.nodes, graph.edges).size;
     const tok = cNodes.reduce((s, n) => s + this.store.getNodeMetrics(n.id).tokenEstimate, 0);
     const rootNode = this.store.getNode(cl.rootId);
+    const wsBadge = cl.workspaceTitle
+      ? ` <span style="color:var(--ch-bio); opacity:0.85;">@${escapeHtml(cl.workspaceTitle)}</span>`
+      : '';
     previewEl.innerHTML =
-      `<strong style="color:var(--ch-acid)">[${escapeHtml(cl.code)}] ${escapeHtml(cl.shortName)}</strong> · ${cNodes.length}节点 · ~${tok}tok<br/>` +
+      `<strong style="color:var(--ch-acid)">[${escapeHtml(cl.code)}] ${escapeHtml(cl.shortName)}</strong>${wsBadge} · ${cNodes.length}节点 · ~${tok}tok<br/>` +
       `起源：${escapeHtml(rootNode?.title ?? cl.rootId)} ` +
       (brCnt > 0
         ? `<span style="color:var(--ch-bridge)">[${bridgeIconHtml('#ff881a')} ${brCnt}跨区]</span>`
@@ -1590,6 +1594,7 @@ export class LocalVisorView {
         cl.code.toLowerCase().includes(q) ||
         cl.shortName.toLowerCase().includes(q) ||
         cl.slogan.toLowerCase().includes(q) ||
+        (cl.workspaceTitle?.toLowerCase().includes(q) ?? false) ||
         cNodes.some((n) => n.id.toLowerCase().includes(q) || n.title.toLowerCase().includes(q))
       );
     });
@@ -1611,6 +1616,7 @@ export class LocalVisorView {
             </div>
             <div class="sd-item-meta mono">
               ${cl.signalLost ? '<span style="color:var(--ch-decay); font-weight:900;">丢失信号</span>' : ''}
+              ${cl.workspaceTitle ? `<span style="color:#6d8699;" title="${escapeHtml(cl.workspacePath ?? cl.workspaceTitle)}">@${escapeHtml(cl.workspaceTitle)}</span>` : ''}
               ${brCnt > 0 ? `<span style="color:var(--ch-bridge)">${bridgeIconHtml('#ff881a')} ${brCnt}</span>` : ''}
               <span>${cNodes.length}N</span>
             </div>

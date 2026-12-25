@@ -1,3 +1,4 @@
+import path from 'node:path';
 import {
   assertValidCortexSettings,
   assertValidHostGraphSnapshot,
@@ -36,7 +37,12 @@ import {
   loadSessionConceptCache,
   saveMessageConceptsToCache,
 } from './concept-cache-store.js';
-import { backupWorkspaceGraph, loadWorkspaceGraph } from './persistence.js';
+import {
+  backupWorkspaceGraph,
+  discoverDshRegisteredWorkspacesFromDisk,
+  loadGlobalGraph,
+  type LegacyWorkspaceSource,
+} from './persistence.js';
 import { loadCortexSettings, saveCortexSettings } from './settings-store.js';
 
 export const CORTEX_API_ROUTE = '/api/cortex-cv';
@@ -45,6 +51,7 @@ export interface CortexHostConfig {
   readonly workspaceRoot?: string;
   readonly dataDir?: string;
   readonly settingsPath?: string;
+  readonly storageMode?: 'global' | 'workspace';
 }
 
 export interface EffectiveExtractLlm {
@@ -83,6 +90,8 @@ export interface CortexHostController {
     sessionId: string;
     rootTerm: string;
     title?: string;
+    workspacePath?: string;
+    workspaceTitle?: string;
   }): Promise<{ clusterId: string; rootNodeId: string; snapshot: HostGraphSnapshot }>;
   deleteSector(clusterId: string): Promise<{
     deleted: boolean;
@@ -347,8 +356,12 @@ export function createCortexHostController(
       const prevGraph = store.getGraph();
       const wsId = prevGraph.workspaceId;
       // Write a rolling backup before wiping so accidental clears can still be recovered
-      if (prevGraph.nodes.length > 0 && adapter.workspaceRoot) {
-        await backupWorkspaceGraph(adapter.workspaceRoot, prevGraph).catch(() => undefined);
+      if (prevGraph.nodes.length > 0) {
+        if (typeof adapter.backupGraph === 'function') {
+          await adapter.backupGraph(prevGraph).catch(() => undefined);
+        } else if (adapter.workspaceRoot) {
+          await backupWorkspaceGraph(adapter.workspaceRoot, prevGraph).catch(() => undefined);
+        }
       }
       // Archive derived child sessions before clearing graph
       const childSessionIds = prevGraph.nodes
@@ -363,9 +376,12 @@ export function createCortexHostController(
       return buildSnapshot(store);
     },
 
-    async cortexifySession({ sessionId, rootTerm, title }) {
+    async cortexifySession({ sessionId, rootTerm, title, workspacePath, workspaceTitle }) {
       const store = await ensureStore();
-      const res = store.cortexifySession(sessionId, rootTerm, title);
+      const res = store.cortexifySession(sessionId, rootTerm, title, {
+        ...(workspacePath ? { workspacePath } : {}),
+        ...(workspaceTitle ? { workspaceTitle } : {}),
+      });
       const updated = store.getSnapshot();
       await adapter.persistSnapshot(updated.graph, updated.transcripts);
       return {
@@ -382,7 +398,11 @@ export function createCortexHostController(
       }
       const prevGraph = store.getGraph();
       if (prevGraph.nodes.length > 0 || Object.keys(prevGraph.clusters).length > 0) {
-        await backupWorkspaceGraph(adapter.workspaceRoot, prevGraph).catch(() => undefined);
+        if (typeof adapter.backupGraph === 'function') {
+          await adapter.backupGraph(prevGraph).catch(() => undefined);
+        } else if (adapter.workspaceRoot) {
+          await backupWorkspaceGraph(adapter.workspaceRoot, prevGraph).catch(() => undefined);
+        }
       }
       const removed = store.deleteSector(clusterId);
       if (!removed) {
@@ -500,6 +520,7 @@ export function createCortexHostController(
           title: cleanTerm,
           anchorSystem: anchor.rendered.system,
           anchorUser: anchor.rendered.user,
+          ...(cluster?.workspacePath ? { workspacePath: cluster.workspacePath } : {}),
         });
         sessionId = created.sessionId;
       }
@@ -742,22 +763,68 @@ export function apply(
   config?: CortexHostConfig,
 ): CortexHostController {
   const defaultWorkspaceRoot = config?.workspaceRoot ?? process.cwd();
-  const controllersByRoot = new Map<string, CortexHostController>();
+  const storageMode = config?.storageMode ?? 'global';
+  const customDataDir = config?.dataDir;
 
-  const getControllerForRoot = (root: string): CortexHostController => {
-    const existing = controllersByRoot.get(root);
-    if (existing) return existing;
-    const ctrl = createCortexHostController(new CordisDshHostAdapter(ctx, root), {
-      ...(config?.dataDir ? { dataDir: config.dataDir } : {}),
-      ...(config?.settingsPath ? { settingsPath: config.settingsPath } : {}),
-    });
-    controllersByRoot.set(root, ctrl);
-    return ctrl;
+  const resolveWorkspaceTitle = (workspacePath: string): string => {
+    const clean = workspacePath.trim();
+    if (!clean) return 'Workspace';
+    const norm = clean.replace(/[\\/]+$/, '').toLowerCase();
+    const rawReg = ctx.get?.('workspaceRegistry') as
+      | { list?(): readonly { readonly path?: string; readonly title?: string }[] }
+      | undefined;
+    if (typeof rawReg?.list === 'function') {
+      for (const ws of rawReg.list()) {
+        if (ws?.path && ws.path.replace(/[\\/]+$/, '').toLowerCase() === norm) {
+          if (ws.title && ws.title.trim()) return ws.title.trim();
+        }
+      }
+    }
+    return path.basename(clean) || clean;
   };
 
-  const defaultController = getControllerForRoot(defaultWorkspaceRoot);
+  const collectLegacyWorkspaceSources = async (): Promise<LegacyWorkspaceSource[]> => {
+    const sources: LegacyWorkspaceSource[] = [];
+    const rawReg = ctx.get?.('workspaceRegistry') as
+      | { list?(): readonly { readonly path?: string; readonly title?: string }[] }
+      | undefined;
+    if (typeof rawReg?.list === 'function') {
+      for (const ws of rawReg.list()) {
+        if (ws?.path) {
+          sources.push({
+            path: ws.path,
+            ...(ws.title ? { title: ws.title } : {}),
+          });
+        }
+      }
+    }
+    if (!customDataDir) {
+      const diskWorkspaces = await discoverDshRegisteredWorkspacesFromDisk();
+      sources.push(...diskWorkspaces);
+    }
+    if (config?.workspaceRoot) {
+      sources.push({
+        path: config.workspaceRoot,
+        title: resolveWorkspaceTitle(config.workspaceRoot),
+      });
+    }
+    return sources;
+  };
+
+  const globalController = createCortexHostController(
+    new CordisDshHostAdapter(ctx, defaultWorkspaceRoot, {
+      storageMode,
+      ...(customDataDir ? { dataDir: customDataDir } : {}),
+      legacyWorkspaceSources: collectLegacyWorkspaceSources,
+    }),
+    {
+      ...(customDataDir ? { dataDir: customDataDir } : {}),
+      ...(config?.settingsPath ? { settingsPath: config.settingsPath } : {}),
+    },
+  );
+
   if (typeof ctx.provide === 'function') {
-    ctx.provide('cortexCv', defaultController);
+    ctx.provide('cortexCv', globalController);
   }
 
   ctx.inject?.(['connection'], (child) => {
@@ -781,7 +848,7 @@ export function apply(
           const sessionId = typeof body.sessionId === 'string' ? body.sessionId : undefined;
           const clientTitle = typeof body.title === 'string' ? body.title : undefined;
           const meta = await resolveSessionMeta(ctx, sessionId, defaultWorkspaceRoot, clientTitle);
-          const ctrl = getControllerForRoot(meta.root);
+          const ctrl = globalController;
 
           const lightweight = body.lightweight === true;
           const shapeSnap = (snap: HostGraphSnapshot): HostGraphSnapshot =>
@@ -832,6 +899,9 @@ export function apply(
                   sessionId,
                   rootTerm,
                   ...(meta.title ? { title: meta.title } : {}),
+                  ...(meta.root
+                    ? { workspacePath: meta.root, workspaceTitle: resolveWorkspaceTitle(meta.root) }
+                    : {}),
                 });
                 return jsonResponse({
                   ok: true,
@@ -1000,56 +1070,30 @@ export function apply(
     const req = rawReq as { sessionId?: string } | undefined;
     const archivedSessionId = req?.sessionId;
     if (!archivedSessionId || typeof archivedSessionId !== 'string') return;
-    void (async () => {
-      try {
-        const meta = await resolveSessionMeta(ctx, archivedSessionId, defaultWorkspaceRoot);
-        const targetControllers = new Set<CortexHostController>([
-          getControllerForRoot(meta.root),
-          ...controllersByRoot.values(),
-        ]);
-        for (const ctrl of targetControllers) {
-          await ctrl.handleExternalSessionArchived(archivedSessionId);
-        }
-      } catch {
-        // Non-fatal background archival sync
-      }
-    })();
+    void globalController.handleExternalSessionArchived(archivedSessionId).catch(() => undefined);
   });
 
-  // Startup orphan sweep: archive any unarchived `origin: 'side'` child sessions under CORTEX roots
-  // that are not tracked in `.dsh-knowledge/graph.json`, so DSH's New Session (`connectWorkspace`)
-  // never reuses an orphaned blank CORTEX child session. Never touches workspaces without graph.json.
-  const sweepRegisteredWorkspaces = async (registry: {
-    list?(): readonly { readonly path?: string }[];
-  }) => {
-    const workspaces = typeof registry.list === 'function' ? registry.list() : [];
-    for (const ws of workspaces) {
-      if (!ws?.path) continue;
-      try {
-        const diskGraph = await loadWorkspaceGraph(ws.path);
-        if (!diskGraph || diskGraph.nodes.length === 0) continue;
-        const ctrl = getControllerForRoot(ws.path);
-        const swept = await ctrl.sweepOrphanedChildSessions();
-        if (swept.length > 0) {
-          ctx.logger?.info?.(
-            `dsh-cortex-cv: swept ${swept.length} orphaned CORTEX child session(s) in ${ws.path}`,
-          );
-        }
-      } catch {
-        // Non-fatal startup sweep
-      }
-    }
-  };
-
+  // Startup global sync & orphan sweep: once workspaceRegistry is ready, load the global unified graph
+  // (automatically migrating any unmigrated legacy `.dsh-knowledge/graph.json`) and archive orphaned
+  // `origin: 'side'` child sessions across all registered workspaces.
   let registrySweepTriggered = false;
   const triggerRegistrySweep = (rawRegistry: unknown) => {
     if (registrySweepTriggered || typeof rawRegistry !== 'object' || rawRegistry === null) {
       return;
     }
     registrySweepTriggered = true;
-    void sweepRegisteredWorkspaces(
-      rawRegistry as { list?(): readonly { readonly path?: string }[] },
-    );
+    void (async () => {
+      try {
+        const swept = await globalController.sweepOrphanedChildSessions();
+        if (swept.length > 0) {
+          ctx.logger?.info?.(
+            `dsh-cortex-cv: swept ${swept.length} orphaned CORTEX child session(s) across workspaces`,
+          );
+        }
+      } catch {
+        // Non-fatal startup sweep
+      }
+    })();
   };
 
   const immediateRegistry = ctx.get?.('workspaceRegistry');
@@ -1069,40 +1113,28 @@ export function apply(
   // guardrails into DSH's native `systemPrompt` without cluttering the user's chat bubble or touching
   // unrelated workspaces/root sessions.
   const CORTEX_ANCHOR_CONTEXT_NAME = 'cortex-cv-origin-anchor';
-  const workspaceHasGraphCache = new Map<string, boolean>();
+  let globalHasGraphCache: boolean | undefined;
 
-  const resolveAnchorSyncForSession = (sessionId: string, cwd?: string): string => {
+  const resolveAnchorSyncForSession = (sessionId: string): string => {
     if (!sessionId || sessionId.startsWith('sess-')) return '';
-    if (cwd) {
-      const ctrl = controllersByRoot.get(cwd);
-      const hit = ctrl?.getRuntimeAnchorSync(sessionId);
-      if (hit) return hit;
-    }
-    for (const ctrl of controllersByRoot.values()) {
-      const hit = ctrl.getRuntimeAnchorSync(sessionId);
-      if (hit) return hit;
-    }
-    return '';
+    return globalController.getRuntimeAnchorSync(sessionId) ?? '';
   };
 
-  const resolveAnchorAsyncForSession = async (sessionId: string, cwd?: string): Promise<string> => {
-    const syncHit = resolveAnchorSyncForSession(sessionId, cwd);
+  const resolveAnchorAsyncForSession = async (sessionId: string): Promise<string> => {
+    const syncHit = resolveAnchorSyncForSession(sessionId);
     if (syncHit) return syncHit;
-    if (!cwd || controllersByRoot.has(cwd)) return '';
+    if (!sessionId || sessionId.startsWith('sess-')) return '';
 
-    let hasGraph = workspaceHasGraphCache.get(cwd);
-    if (hasGraph === undefined) {
+    if (globalHasGraphCache === undefined) {
       try {
-        const diskGraph = await loadWorkspaceGraph(cwd);
-        hasGraph = Boolean(diskGraph && diskGraph.nodes.length > 0);
+        const diskGraph = await loadGlobalGraph(customDataDir);
+        globalHasGraphCache = Boolean(diskGraph && diskGraph.nodes.length > 0);
       } catch {
-        hasGraph = false;
+        globalHasGraphCache = false;
       }
-      workspaceHasGraphCache.set(cwd, hasGraph);
     }
-    if (!hasGraph) return '';
-    const ctrl = getControllerForRoot(cwd);
-    return (await ctrl.getRuntimeAnchorForSession(sessionId)) ?? '';
+    if (!globalHasGraphCache) return '';
+    return (await globalController.getRuntimeAnchorForSession(sessionId)) ?? '';
   };
 
   interface PromptContextRegistrar {
@@ -1137,7 +1169,7 @@ export function apply(
         text: (assembleCtx) => {
           const sid = assembleCtx?.session?.id;
           if (!sid) return '';
-          return resolveAnchorSyncForSession(sid, assembleCtx?.session?.header?.cwd);
+          return resolveAnchorSyncForSession(sid);
         },
       });
     if (typeof hostCtx.effect === 'function') {
@@ -1173,10 +1205,7 @@ export function apply(
     if (!sid || !presentation || !Array.isArray(presentation.contexts)) {
       return presentation;
     }
-    const anchorText = await resolveAnchorAsyncForSession(
-      sid,
-      assembleCtx?.session?.header?.cwd,
-    ).catch(() => '');
+    const anchorText = await resolveAnchorAsyncForSession(sid).catch(() => '');
     const existingIdx = presentation.contexts.findIndex(
       (c) => c?.name === CORTEX_ANCHOR_CONTEXT_NAME,
     );
@@ -1197,6 +1226,6 @@ export function apply(
     return presentation;
   });
 
-  ctx.logger?.info?.(`dsh-cortex-cv: host plugin ready (route ${CORTEX_API_ROUTE})`);
-  return defaultController;
+  ctx.logger?.info?.(`dsh-cortex-cv: host plugin ready (route ${CORTEX_API_ROUTE}, storage ${storageMode})`);
+  return globalController;
 }

@@ -860,6 +860,9 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
 .gl-right-hud-stack.has-notebook {
   top: 12px; width: 446px;
 }
+.gl-right-hud-stack.has-notebook.is-nb-collapsed {
+  top: auto; width: 340px;
+}
 .gl-right-hud-stack > * { pointer-events: auto; box-sizing: border-box; width: 100%; }
 
 .gl-notebook-panel {
@@ -871,6 +874,15 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
   cursor: default; user-select: text;
 }
 .gl-notebook-panel[hidden] { display: none; }
+.gl-notebook-panel.is-collapsed {
+  flex: 0 0 auto;
+}
+.gl-notebook-panel.is-collapsed .gl-nb-head {
+  border-bottom: none;
+}
+.gl-notebook-panel.is-collapsed .gl-nb-split {
+  display: none;
+}
 .gl-nb-head {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   padding: 7px 11px; background: #0b131c; border-bottom: 1px solid #172532;
@@ -880,6 +892,12 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
   font-size: 8.6px; font-weight: 900; color: var(--ch-bio);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
+.gl-nb-title-btn {
+  background: transparent; border: none; padding: 0; margin: 0;
+  text-align: left; cursor: pointer; flex: 1 1 auto; min-width: 0;
+  transition: color 0.08s;
+}
+.gl-nb-title-btn:hover { color: var(--ch-acid); }
 .gl-nb-actions { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; }
 .gl-nb-icon-btn {
   width: 24px; height: 24px; box-sizing: border-box; padding: 0; border-radius: 2px;

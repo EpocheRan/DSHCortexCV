@@ -772,13 +772,21 @@ export function apply(ctx: DshClientContextLike): void {
         m.sessionId !== n.sessionId ||
         m.userTurns !== n.userTurns ||
         m.pinned !== n.pinned ||
-        m.folded !== n.folded
+        m.folded !== n.folded ||
+        (m.note ?? '') !== (n.note ?? '')
       ) {
         return false;
       }
     }
     for (const c of Object.values(a.clusters)) {
-      if (b.clusters[c.id]?.signalLost !== c.signalLost) return false;
+      const other = b.clusters[c.id];
+      if (
+        !other ||
+        other.signalLost !== c.signalLost ||
+        (other.workspaceTitle ?? '') !== (c.workspaceTitle ?? '')
+      ) {
+        return false;
+      }
     }
     return true;
   };

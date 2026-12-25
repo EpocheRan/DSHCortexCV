@@ -129,11 +129,24 @@ export {
   GRAPH_FILE_NAME,
   KNOWLEDGE_DIR_NAME,
   SESSIONS_FILE_NAME,
+  backupGlobalGraph,
+  backupWorkspaceGraph,
+  discoverDshRegisteredWorkspacesFromDisk,
+  loadGlobalGraph,
+  loadGlobalTranscripts,
   loadSessionTranscripts,
   loadWorkspaceGraph,
+  mergeWorkspaceGraphIntoGlobal,
+  migrateLegacyWorkspacesIntoGlobal,
+  resolveGlobalKnowledgePaths,
   resolveKnowledgePaths,
+  saveGlobalGraph,
+  saveGlobalTranscripts,
   saveSessionTranscripts,
   saveWorkspaceGraph,
+  type GlobalMergeResult,
+  type GlobalMigrationSummary,
+  type LegacyWorkspaceSource,
 } from './host/persistence.js';
 
 export {
@@ -170,6 +183,7 @@ export {
 export {
   CordisDshHostAdapter,
   LocalFallbackHostAdapter,
+  type CordisDshHostAdapterOptions,
   type CordisHostContextLike,
   type CreateChildSessionParams,
   type DshSessionHostAdapter,

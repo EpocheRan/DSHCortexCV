@@ -450,11 +450,18 @@ export class CortexStore {
     sessionId: string,
     rawRootTerm: string,
     rawTitle?: string,
+    workspaceMeta?: { readonly workspacePath?: string; readonly workspaceTitle?: string },
   ): { cluster: SectorCluster; rootNode: GraphNode; created: boolean } {
     const existing = this.getNodeBySessionId(sessionId);
     if (existing) {
       const existingCl = this.graph.clusters[existing.cluster];
       if (existingCl) {
+        if (!existingCl.workspacePath && workspaceMeta?.workspacePath?.trim()) {
+          existingCl.workspacePath = workspaceMeta.workspacePath.trim();
+        }
+        if (!existingCl.workspaceTitle && workspaceMeta?.workspaceTitle?.trim()) {
+          existingCl.workspaceTitle = workspaceMeta.workspaceTitle.trim();
+        }
         this.teleportTo(existing.id);
         return { cluster: existingCl, rootNode: existing, created: false };
       }
@@ -468,6 +475,12 @@ export class CortexStore {
     const shortName = cleanTerm.length > 8 ? cleanTerm.slice(0, 8) : cleanTerm;
 
     const cl = this.createSector(cleanTerm, shortName, 'TOPIC');
+    if (workspaceMeta?.workspacePath?.trim()) {
+      cl.workspacePath = workspaceMeta.workspacePath.trim();
+    }
+    if (workspaceMeta?.workspaceTitle?.trim()) {
+      cl.workspaceTitle = workspaceMeta.workspaceTitle.trim();
+    }
     const rootNode = this.getNode(cl.rootId)!;
     const oldSessionId = rootNode.sessionId;
     rootNode.sessionId = sessionId;

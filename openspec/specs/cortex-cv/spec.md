@@ -157,7 +157,7 @@
 - **THEN** CORTEX 宿主锚定钩子直接透传不注入上下文，且不创建 `.dsh-knowledge` 目录
 
 ### Requirement: 节点划词笔记、自动展开折叠与随时编辑
-系统 SHALL 在 `GraphNodeSchema` 中支持可选持久化字段 `note`（最大 8000 字符），并在对话划词操作栏（含 DSH 原生 `conversation.chat.selection-actions` 与独立工作台）提供「添加笔记」入口；节点详情底栏（Consciousness Dock）MUST 根据当前选中节点是否存在笔记自动展开或收起笔记抽屉，同时支持用户手动折叠、展开以及对任意节点（无论是否划词添加过笔记）进行自由编辑、保存与清空；在全屏星域（Macro Array）中，当激活扇区存在任意节点笔记时，右侧操作浮窗上方 MUST 自动展示双栏式「扇区笔记本」（左侧切换笔记节点、右侧展示并支持直接编辑与删除）。
+系统 SHALL 在 `GraphNodeSchema` 中支持可选持久化字段 `note`（最大 8000 字符），并在对话划词操作栏（含 DSH 原生 `conversation.chat.selection-actions` 与独立工作台）提供「添加笔记」入口；节点详情底栏（Consciousness Dock）MUST 根据当前选中节点是否存在笔记自动展开或收起笔记抽屉，同时支持用户手动折叠、展开以及对任意节点（无论是否划词添加过笔记）进行自由编辑、保存与清空；在全屏星域（Macro Array）中，当激活扇区存在任意节点笔记时，右侧操作浮窗上方 MUST 自动展示双栏式「扇区笔记本」（左侧切换笔记节点、右侧展示并支持直接编辑与删除），且支持一键向下折叠至底栏上方单行标题条并随时向上展开。
 
 #### Scenario: 划词添加笔记写入当前节点并持久化
 - **WHEN** 用户在已纳入 CORTEX 图谱的会话正文中划选文本并点击 `+ 添加笔记`
@@ -166,3 +166,14 @@
 #### Scenario: 切换至含笔记节点自动展开并支持手动折叠与无笔记节点直接编辑
 - **WHEN** 用户点击已有笔记的图谱节点、随后手动点击收起，或点击尚无笔记的节点并点击 `+ 写笔记` 保存自定义内容
 - **THEN** 切换至含笔记节点时底栏笔记抽屉自动展开；点击折叠按钮可手动收起；尚无笔记的节点默认保持单行折叠态且点击编辑后可直接录入并持久化新笔记
+
+### Requirement: 全局统一知识图谱与多工作区无损自动迁移
+DSH 宿主模式下，系统 SHALL 将跨全部工作区的知识区（`SectorCluster`）、节点（`GraphNode`，含 `note` 笔记与 `sourceExcerpt`）、连线与对话摘要统一原子持久化至 `~/.dsh/cortex-cv/graph.json`（备份至 `graph.backup.json`），并在 `SectorClusterSchema` 中支持可选的工作区溯源字段 `workspacePath` 与 `workspaceTitle`；首次加载或发现尚未迁移的旧工作区 `<workspace>/.dsh-knowledge/graph.json` 时，系统 MUST 自动执行无损合并迁移（按根会话 `sessionId` 去重、自动重排冲突的扇区编号 `C-XX`、节点 ID 与边 ID、完整保留所有节点笔记与来源摘录，并在 `migration-state.json` 记录已迁移源避免已删扇区复活）；任意工作区下打开光学监视腔、晶圆寻址抽屉或全屏星域阵列 MUST 展示全部知识区并支持一键跨工作区切换会话与跨工作区连线。
+
+#### Scenario: 合并多个旧工作区图谱时无损保留所有扇区、节点与笔记
+- **WHEN** 两个不同工作区各自存在 `.dsh-knowledge/graph.json`（均含 `c1` / `C-01` 扇区、相同边 ID `e-004` 及节点 `note` 笔记）
+- **THEN** 全局迁移引擎将其无损合并至 `~/.dsh/cortex-cv/graph.json`，第二个工作区扇区自动重编号为 `C-02`、冲突边 ID 自动消歧、所有节点 `note` 与 `workspaceTitle` 完整保留，且重复执行迁移不会产生重复扇区或复活已删除扇区
+
+#### Scenario: 跨工作区查看全部知识区并无感知直达目标会话
+- **WHEN** 用户当前位于工作区 B，并在右侧光学监视腔或全屏星域中查看或点击源自工作区 A 的扇区节点
+- **THEN** 所有来自工作区 A 与工作区 B 的知识区及其笔记均可见且可按工作区名检索，点击目标节点直接触发 DSH `openSession(sessionId)` 切换至对应会话，且不再向普通代码工作区写入 `.dsh-knowledge/` 目录

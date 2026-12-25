@@ -40,6 +40,7 @@ export class MacroArrayView implements GlobalOpticSource {
   private lastClickedNodeMs = 0;
   private activeNotebookClusterId: string | null = null;
   private activeNotebookNodeId: string | null = null;
+  private notebookCollapsed = false;
   private notebookEditing = false;
   private pendingDeleteNoteNodeId: string | null = null;
   private sweepStartTime = -1;
@@ -314,7 +315,15 @@ export class MacroArrayView implements GlobalOpticSource {
       if (nbActEl?.dataset.glNbAct) {
         const act = nbActEl.dataset.glNbAct;
         const nid = this.activeNotebookNodeId;
-        if (act === 'edit' && nid) {
+        if (act === 'toggle-collapse') {
+          this.notebookCollapsed = !this.notebookCollapsed;
+          if (this.notebookCollapsed) {
+            this.notebookEditing = false;
+            this.pendingDeleteNoteNodeId = null;
+          }
+          this.renderNotebook(true);
+        } else if (act === 'edit' && nid) {
+          this.notebookCollapsed = false;
           this.notebookEditing = true;
           this.pendingDeleteNoteNodeId = null;
           this.renderNotebook(true);
@@ -823,6 +832,7 @@ export class MacroArrayView implements GlobalOpticSource {
         !q ||
         cl.code.toLowerCase().includes(q) ||
         cl.shortName.toLowerCase().includes(q) ||
+        (cl.workspaceTitle?.toLowerCase().includes(q) ?? false) ||
         cNodes.some((n) => n.id.toLowerCase().includes(q));
       const dimOp = matchesQuery ? 1 : 0.18;
 
@@ -1082,7 +1092,7 @@ export class MacroArrayView implements GlobalOpticSource {
       cardEl.innerHTML = `
         <div class="gl-insp-title disp" style="color:${isSignalLost ? '#ffd0d6' : 'var(--ch-bone)'};">${escapeHtml(node.id)}</div>
         <div class="gl-insp-meta mono" style="color:${isSignalLost || m.ephemeral ? 'var(--ch-decay)' : 'var(--ch-bio)'};">
-          ${escapeHtml(cl.code)} ${escapeHtml(cl.shortName)} · ${node.isRoot ? 'ORIGIN (L0)' : `L${m.depth}`} · 下级:${m.childrenCount} · 跨区:${m.crossCount}${isSignalLost ? ' · 丢失信号' : ''}
+          ${escapeHtml(cl.code)} ${escapeHtml(cl.shortName)}${cl.workspaceTitle ? ` · @${escapeHtml(cl.workspaceTitle)}` : ''} · ${node.isRoot ? 'ORIGIN (L0)' : `L${m.depth}`} · 下级:${m.childrenCount} · 跨区:${m.crossCount}${isSignalLost ? ' · 丢失信号' : ''}
         </div>
         <div class="gls-insp-actions">
           ${primaryBtn}
@@ -1151,7 +1161,8 @@ export class MacroArrayView implements GlobalOpticSource {
     if (!selectedNode || !cl) {
       panelEl.hidden = true;
       panelEl.innerHTML = '';
-      stackEl?.classList.remove('has-notebook');
+      panelEl.classList.remove('is-collapsed');
+      stackEl?.classList.remove('has-notebook', 'is-nb-collapsed');
       this.activeNotebookClusterId = null;
       this.activeNotebookNodeId = null;
       this.notebookEditing = false;
@@ -1166,7 +1177,8 @@ export class MacroArrayView implements GlobalOpticSource {
     if (notedNodes.length === 0) {
       panelEl.hidden = true;
       panelEl.innerHTML = '';
-      stackEl?.classList.remove('has-notebook');
+      panelEl.classList.remove('is-collapsed');
+      stackEl?.classList.remove('has-notebook', 'is-nb-collapsed');
       this.activeNotebookClusterId = cl.id;
       this.activeNotebookNodeId = null;
       this.notebookEditing = false;
@@ -1204,7 +1216,9 @@ export class MacroArrayView implements GlobalOpticSource {
 
     panelEl.hidden = false;
     panelEl.dataset.nbNodeId = curNoteNode.id;
+    panelEl.classList.toggle('is-collapsed', this.notebookCollapsed);
     stackEl?.classList.add('has-notebook');
+    stackEl?.classList.toggle('is-nb-collapsed', this.notebookCollapsed);
 
     if (preserveEditor) return;
 
@@ -1219,20 +1233,31 @@ export class MacroArrayView implements GlobalOpticSource {
       '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3.2 8.4L6.4 11.6L12.8 4.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="square" stroke-linejoin="miter"/></svg>';
     const iconCloseSvg =
       '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4 4L12 12M12 4L4 12" stroke="currentColor" stroke-width="1.5" stroke-linecap="square"/></svg>';
+    const iconFoldDownSvg =
+      '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3.5 6L8 10.5L12.5 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter"/></svg>';
+    const iconExpandUpSvg =
+      '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3.5 10L8 5.5L12.5 10" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter"/></svg>';
 
-    const headControls = this.notebookEditing
-      ? `
+    const collapseBtn = `<button type="button" class="gl-nb-icon-btn" data-gl-nb-act="toggle-collapse" title="${this.notebookCollapsed ? '向上展开笔记' : '向下折叠笔记'}" aria-label="${this.notebookCollapsed ? '向上展开笔记' : '向下折叠笔记'}">${this.notebookCollapsed ? iconExpandUpSvg : iconFoldDownSvg}</button>`;
+
+    const headControls = this.notebookCollapsed
+      ? collapseBtn
+      : this.notebookEditing
+        ? `
           <button type="button" class="gl-nb-icon-btn" data-gl-nb-act="cancel" title="取消编辑 (Esc)" aria-label="取消编辑">${iconCloseSvg}</button>
           <button type="button" class="gl-nb-icon-btn is-primary" data-gl-nb-act="save" title="保存笔记 (Ctrl+Enter)" aria-label="保存笔记">${iconCheckSvg}</button>
+          ${collapseBtn}
         `
-      : confirmingDel
-        ? `
+        : confirmingDel
+          ? `
             <button type="button" class="gl-nb-icon-btn" data-gl-nb-act="del-cancel" title="取消删除 (Esc)" aria-label="取消删除">${iconCloseSvg}</button>
             <button type="button" class="gl-nb-icon-btn is-danger-solid" data-gl-nb-act="del-confirm" title="确认删除此笔记" aria-label="确认删除此笔记">${iconCheckSvg}</button>
+            ${collapseBtn}
           `
-        : `
+          : `
             <button type="button" class="gl-nb-icon-btn" data-gl-nb-act="edit" title="编辑笔记" aria-label="编辑笔记">${iconEditSvg}</button>
             <button type="button" class="gl-nb-icon-btn is-danger" data-gl-nb-act="del-req" title="删除笔记" aria-label="删除笔记">${iconTrashSvg}</button>
+            ${collapseBtn}
           `;
 
     const listHtml = notedNodes
@@ -1258,7 +1283,7 @@ export class MacroArrayView implements GlobalOpticSource {
 
     panelEl.innerHTML = `
       <div class="gl-nb-head">
-        <span class="gl-nb-title mono">NOTEBOOK // ${escapeHtml(cl.code)} 笔记 (${notedNodes.length})</span>
+        <button type="button" class="gl-nb-title gl-nb-title-btn mono" data-gl-nb-act="toggle-collapse" title="${this.notebookCollapsed ? '点击向上展开笔记' : '点击向下折叠笔记'}">NOTEBOOK // ${escapeHtml(cl.code)} 笔记 (${notedNodes.length})</button>
         <div class="gl-nb-actions">${headControls}</div>
       </div>
       <div class="gl-nb-split">

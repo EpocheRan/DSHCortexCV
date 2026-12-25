@@ -12,6 +12,8 @@ export const SectorClusterSchema = Type.Object(
     rootId: Type.String({ minLength: 1 }),
     collapsed: Type.Boolean(),
     signalLost: Type.Optional(Type.Boolean()),
+    workspacePath: Type.Optional(Type.String({ minLength: 1 })),
+    workspaceTitle: Type.Optional(Type.String({ minLength: 1 })),
     w: Type.Number({ minimum: 120 }),
     h: Type.Number({ minimum: 60 }),
   },

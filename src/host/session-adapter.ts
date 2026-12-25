@@ -7,10 +7,18 @@ import {
 import type { SessionTranscript, WorkspaceGraph } from '../contracts/graph.schema.js';
 import { createBlankWorkspace, createEmptyWorkspace, createSeedWorkspace } from '../core/seed.js';
 import {
+  backupGlobalGraph,
+  backupWorkspaceGraph,
+  loadGlobalGraph,
+  loadGlobalTranscripts,
   loadSessionTranscripts,
   loadWorkspaceGraph,
+  migrateLegacyWorkspacesIntoGlobal,
+  saveGlobalGraph,
+  saveGlobalTranscripts,
   saveSessionTranscripts,
   saveWorkspaceGraph,
+  type LegacyWorkspaceSource,
 } from './persistence.js';
 import type { LlmInvokeFn } from './prompt-pipeline.js';
 
@@ -27,6 +35,15 @@ export interface CreateChildSessionParams {
   readonly title: string;
   readonly anchorSystem: string;
   readonly anchorUser: string;
+  readonly workspacePath?: string;
+}
+
+export interface CordisDshHostAdapterOptions {
+  readonly storageMode?: 'workspace' | 'global';
+  readonly dataDir?: string;
+  readonly legacyWorkspaceSources?: () =>
+    | Promise<readonly LegacyWorkspaceSource[]>
+    | readonly LegacyWorkspaceSource[];
 }
 
 export interface LlmRouteOverride {
@@ -44,6 +61,7 @@ export interface DshSessionHostAdapter {
     transcripts: Readonly<Record<string, SessionTranscript>>,
   ): Promise<void>;
   persistGraphOnly(graph: WorkspaceGraph): Promise<void>;
+  backupGraph?(graph: WorkspaceGraph): Promise<void>;
   createChildSession(params: CreateChildSessionParams): Promise<{ sessionId: string }>;
   switchSession(sessionId: string): Promise<void>;
   archiveSessions(sessionIds: readonly string[]): Promise<string[]>;
@@ -80,6 +98,7 @@ interface DshWorkspaceSessionHeaderLike {
 interface DshWorkspaceEntityLike {
   readonly id?: string;
   readonly path?: string;
+  readonly title?: string;
   readonly sessionIds?: readonly string[];
   getSessionHeaders?(): readonly DshWorkspaceSessionHeaderLike[];
 }
@@ -273,6 +292,12 @@ export class LocalFallbackHostAdapter implements DshSessionHostAdapter {
     }
   }
 
+  async backupGraph(graph: WorkspaceGraph): Promise<void> {
+    if (this.persistToDisk && this.workspaceRoot) {
+      await backupWorkspaceGraph(this.workspaceRoot, graph);
+    }
+  }
+
   async createChildSession(params: CreateChildSessionParams): Promise<{ sessionId: string }> {
     const slug = params.title.slice(0, 12).replace(/\s+/g, '-');
     const sessionId = `sess-local-${this.sessionSeq++}-${Date.now()}-${slug}`;
@@ -309,11 +334,25 @@ export class LocalFallbackHostAdapter implements DshSessionHostAdapter {
 
 export class CordisDshHostAdapter extends LocalFallbackHostAdapter {
   private readonly ctx: CordisHostContextLike;
+  private readonly storageMode: 'workspace' | 'global';
+  private readonly dataDir?: string;
+  private readonly legacyWorkspaceSources?: () =>
+    | Promise<readonly LegacyWorkspaceSource[]>
+    | readonly LegacyWorkspaceSource[];
   override readonly capabilities: DshSessionHostCapabilities;
 
-  constructor(ctx: CordisHostContextLike, workspaceRoot: string) {
+  constructor(
+    ctx: CordisHostContextLike,
+    workspaceRoot: string,
+    options?: CordisDshHostAdapterOptions,
+  ) {
     super(workspaceRoot, { persistToDisk: true, seedMode: 'blank' });
     this.ctx = ctx;
+    this.storageMode = options?.storageMode ?? 'workspace';
+    if (options?.dataDir) this.dataDir = options.dataDir;
+    if (options?.legacyWorkspaceSources) {
+      this.legacyWorkspaceSources = options.legacyWorkspaceSources;
+    }
     const sessions = this.getSessionsService();
     const sessionCtrl = this.getSessionController();
     const llm = this.getLlmService();
@@ -328,6 +367,65 @@ export class CordisDshHostAdapter extends LocalFallbackHostAdapter {
       nativeLeftSidebarFilter: false,
       nativeSelectionSlot: true,
     };
+  }
+
+  override async loadSnapshot(): Promise<HostGraphSnapshot> {
+    if (this.storageMode !== 'global') {
+      return super.loadSnapshot();
+    }
+
+    if (this.legacyWorkspaceSources) {
+      try {
+        const sources = await this.legacyWorkspaceSources();
+        if (sources.length > 0) {
+          await migrateLegacyWorkspacesIntoGlobal(sources, this.dataDir);
+        }
+      } catch {
+        // Non-fatal migration check; proceed with existing global graph
+      }
+    }
+
+    const diskGraph = await loadGlobalGraph(this.dataDir);
+    if (diskGraph) {
+      const diskTranscripts = await loadGlobalTranscripts(this.dataDir);
+      return {
+        graph: diskGraph,
+        transcripts: diskTranscripts,
+        hostCapabilities: { ...this.capabilities },
+      };
+    }
+
+    const blank = createBlankWorkspace('global');
+    return {
+      graph: blank.graph,
+      transcripts: blank.transcripts,
+      hostCapabilities: { ...this.capabilities },
+    };
+  }
+
+  override async persistSnapshot(
+    graph: WorkspaceGraph,
+    transcripts: Readonly<Record<string, SessionTranscript>>,
+  ): Promise<void> {
+    if (this.storageMode !== 'global') {
+      return super.persistSnapshot(graph, transcripts);
+    }
+    await saveGlobalGraph(graph, this.dataDir);
+    await saveGlobalTranscripts(transcripts, this.dataDir);
+  }
+
+  override async persistGraphOnly(graph: WorkspaceGraph): Promise<void> {
+    if (this.storageMode !== 'global') {
+      return super.persistGraphOnly(graph);
+    }
+    await saveGlobalGraph(graph, this.dataDir);
+  }
+
+  override async backupGraph(graph: WorkspaceGraph): Promise<void> {
+    if (this.storageMode !== 'global') {
+      return super.backupGraph(graph);
+    }
+    await backupGlobalGraph(graph, this.dataDir);
   }
 
   private getSessionController(): DshSessionControllerLike | undefined {
@@ -395,10 +493,11 @@ export class CordisDshHostAdapter extends LocalFallbackHostAdapter {
       }
       if (!createdId && typeof ctrl.create === 'function') {
         try {
+          const targetCwd = params.workspacePath?.trim() || this.workspaceRoot;
           const registry = this.getWorkspaceRegistry();
-          const ws = await registry?.resolveByPath?.(this.workspaceRoot).catch(() => undefined);
+          const ws = await registry?.resolveByPath?.(targetCwd).catch(() => undefined);
           const created = await ctrl.create({
-            cwd: this.workspaceRoot,
+            cwd: targetCwd,
             ...(ws?.id ? { workspaceId: ws.id } : {}),
           });
           if (typeof created?.sessionId === 'string' && created.sessionId.length > 0) {
@@ -482,29 +581,44 @@ export class CordisDshHostAdapter extends LocalFallbackHostAdapter {
   ): Promise<string[]> {
     if (cortexRootSessionIds.size === 0) return [];
     const registry = this.getWorkspaceRegistry();
-    if (!registry || typeof registry.resolveByPath !== 'function') {
+    if (!registry) {
       return [];
     }
-    let ws: DshWorkspaceEntityLike | undefined;
-    try {
-      ws = await registry.resolveByPath(this.workspaceRoot);
-    } catch {
+
+    const targetWorkspaces: DshWorkspaceEntityLike[] = [];
+    if (this.storageMode === 'global' && typeof registry.list === 'function') {
+      for (const ws of registry.list()) {
+        if (ws) targetWorkspaces.push(ws);
+      }
+    }
+    if (targetWorkspaces.length === 0 && typeof registry.resolveByPath === 'function') {
+      try {
+        const ws = await registry.resolveByPath(this.workspaceRoot);
+        if (ws) targetWorkspaces.push(ws);
+      } catch {
+        return [];
+      }
+    }
+    if (targetWorkspaces.length === 0) {
       return [];
     }
-    if (!ws || typeof ws.getSessionHeaders !== 'function') {
-      return [];
-    }
-    const unarchivedIds = Array.isArray(ws.sessionIds) ? new Set(ws.sessionIds) : null;
-    const headers = ws.getSessionHeaders();
+
     const orphanIds: string[] = [];
-    for (const header of headers) {
-      const sid = header.id;
-      if (!sid || sid.startsWith('sess-')) continue;
-      if (unarchivedIds && !unarchivedIds.has(sid)) continue;
-      if (header.origin !== 'side') continue;
-      if (!header.parentSession || !cortexRootSessionIds.has(header.parentSession)) continue;
-      if (liveGraphSessionIds.has(sid)) continue;
-      orphanIds.push(sid);
+    const seenOrphans = new Set<string>();
+    for (const ws of targetWorkspaces) {
+      if (typeof ws.getSessionHeaders !== 'function') continue;
+      const unarchivedIds = Array.isArray(ws.sessionIds) ? new Set(ws.sessionIds) : null;
+      const headers = ws.getSessionHeaders();
+      for (const header of headers) {
+        const sid = header.id;
+        if (!sid || sid.startsWith('sess-') || seenOrphans.has(sid)) continue;
+        if (unarchivedIds && !unarchivedIds.has(sid)) continue;
+        if (header.origin !== 'side') continue;
+        if (!header.parentSession || !cortexRootSessionIds.has(header.parentSession)) continue;
+        if (liveGraphSessionIds.has(sid)) continue;
+        seenOrphans.add(sid);
+        orphanIds.push(sid);
+      }
     }
     if (orphanIds.length === 0) return [];
     return this.archiveSessions(orphanIds);

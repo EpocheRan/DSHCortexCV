@@ -20,12 +20,15 @@ import {
   fallbackExtractConcepts,
   isValidDomainTerm,
   loadCortexSettings,
+  loadGlobalGraph,
   loadSessionConceptCache,
   loadWorkspaceGraph,
+  migrateLegacyWorkspacesIntoGlobal,
   renderHighlightedTextHtml,
   resolveSessionConceptCachePath,
   runConceptExtractPrompt,
   saveMessageConceptsToCache,
+  saveWorkspaceGraph,
   segmentHighlightedText,
 } from '../dist/index.js';
 
@@ -565,6 +568,7 @@ test('Stage 3: ~/.dsh/cortex-cv/ directory auto-migrates legacy settings and sha
 test('Stage 3: host implicitly injects sector, ancestor path, and sourceExcerpt domain anchor for CORTEX child sessions only', async () => {
   const tmpCortexWs = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-cv-anchor-ws-'));
   const tmpPlainWs = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-cv-plain-anchor-'));
+  const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-cv-anchor-global-'));
   try {
     const registeredContexts = [];
     const assembleListeners = [];
@@ -588,7 +592,7 @@ test('Stage 3: host implicitly injects sector, ancestor path, and sourceExcerpt 
       },
     };
 
-    const ctrl = applyHostPlugin(mockCtx, { workspaceRoot: tmpCortexWs });
+    const ctrl = applyHostPlugin(mockCtx, { workspaceRoot: tmpCortexWs, dataDir: tmpDataDir });
     assert.equal(registeredContexts.length, 1);
     assert.equal(registeredContexts[0].name, 'cortex-cv-origin-anchor');
     assert.equal(registeredContexts[0].interpolate, false);
@@ -657,7 +661,7 @@ test('Stage 3: host implicitly injects sector, ancestor path, and sourceExcerpt 
         return () => {};
       },
     };
-    applyHostPlugin(coldCtx, { workspaceRoot: tmpPlainWs });
+    applyHostPlugin(coldCtx, { workspaceRoot: tmpPlainWs, dataDir: tmpDataDir });
     const coldPres = await coldAssembleListeners[0](
       { contexts: [] },
       { session: { id: 'dsh-child-dinggen', header: { cwd: tmpCortexWs, origin: 'side' } } },
@@ -679,5 +683,204 @@ test('Stage 3: host implicitly injects sector, ancestor path, and sourceExcerpt 
   } finally {
     fs.rmSync(tmpCortexWs, { recursive: true, force: true });
     fs.rmSync(tmpPlainWs, { recursive: true, force: true });
+    fs.rmSync(tmpDataDir, { recursive: true, force: true });
+  }
+});
+
+test('Stage 3: global unified graph merges multi-workspace sectors, remaps colliding IDs, preserves all notes, and avoids resurrecting deleted sectors', async () => {
+  const tmpWsA = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-cv-ws-a-'));
+  const tmpWsB = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-cv-ws-b-'));
+  const tmpGlobalDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-cv-global-'));
+  try {
+    // Workspace A: C-01 大型青贮牧场 (with note + colliding edge id e-004 + colliding child term 能量)
+    await saveWorkspaceGraph(tmpWsA, {
+      version: 1,
+      workspaceId: 'DSHCortexCV',
+      activeNodeId: '大型青贮牧场',
+      clusters: {
+        c1: {
+          id: 'c1',
+          idx: 1,
+          code: 'C-01',
+          shortName: '大型青贮牧场',
+          enTag: 'TOPIC',
+          slogan: 'TOPIC // 大型青贮牧场',
+          rootId: '大型青贮牧场',
+          collapsed: false,
+          w: 460,
+          h: 240,
+        },
+      },
+      nodes: [
+        {
+          id: '大型青贮牧场',
+          sessionId: 'session-root-a',
+          code: 'N-01',
+          cluster: 'c1',
+          isRoot: true,
+          parent: null,
+          title: '大型青贮牧场的定义',
+          lx: 204,
+          ly: 112,
+          relGX: 0,
+          relGY: -50,
+          userTurns: 2,
+          pinned: false,
+          folded: false,
+          note: '现代牧业、优然牧业等万头奶牛场',
+          createdAt: 1000,
+          updatedAt: 2000,
+        },
+        {
+          id: '能量',
+          sessionId: 'session-child-a',
+          code: 'N-02',
+          cluster: 'c1',
+          isRoot: false,
+          parent: '大型青贮牧场',
+          title: '牧草能量密度',
+          lx: 204,
+          ly: 234,
+          relGX: 0,
+          relGY: 20,
+          userTurns: 1,
+          pinned: false,
+          folded: false,
+          spawnKind: '点词分化',
+          note: '青贮玉米消化能笔记',
+          createdAt: 1100,
+          updatedAt: 2100,
+        },
+      ],
+      edges: [
+        { id: 'e-004', from: '大型青贮牧场', to: '能量', label: '点词分化', cross: false },
+      ],
+    });
+
+    // Workspace B: also C-01 热玛吉 (colliding cluster id c1, edge id e-004, child node id 能量, plus rich notes)
+    await saveWorkspaceGraph(tmpWsB, {
+      version: 1,
+      workspaceId: 'Downloads',
+      activeNodeId: '热玛吉',
+      clusters: {
+        c1: {
+          id: 'c1',
+          idx: 1,
+          code: 'C-01',
+          shortName: '热玛吉',
+          enTag: 'TOPIC',
+          slogan: 'TOPIC // 热玛吉',
+          rootId: '热玛吉',
+          collapsed: false,
+          w: 460,
+          h: 180,
+        },
+      },
+      nodes: [
+        {
+          id: '热玛吉',
+          sessionId: 'session-root-b',
+          code: 'N-01',
+          cluster: 'c1',
+          isRoot: true,
+          parent: null,
+          title: '热玛吉项目介绍',
+          lx: 204,
+          ly: 112,
+          relGX: 0,
+          relGY: -47,
+          userTurns: 1,
+          pinned: false,
+          folded: false,
+          note: '核心作用是紧致皮肤、改善松弛和淡化细纹。',
+          createdAt: 3000,
+          updatedAt: 4000,
+        },
+        {
+          id: '能量',
+          sessionId: 'session-child-b',
+          code: 'N-02',
+          cluster: 'c1',
+          isRoot: false,
+          parent: '热玛吉',
+          title: '射频能量调谐',
+          lx: 204,
+          ly: 234,
+          relGX: 0,
+          relGY: 10,
+          userTurns: 1,
+          pinned: false,
+          folded: false,
+          spawnKind: '划词分化',
+          sourceExcerpt: '五代在能量自动调谐方面更有优势',
+          note: '射频能量自动调谐笔记',
+          createdAt: 3100,
+          updatedAt: 4100,
+        },
+      ],
+      edges: [
+        { id: 'e-004', from: '热玛吉', to: '能量', label: '划词分化', cross: false },
+      ],
+    });
+
+    // 1. First global load via applyHostPlugin auto-migrates both workspaces via workspaceRegistry
+    const mockCtx = {
+      get(serviceName) {
+        if (serviceName === 'workspaceRegistry') {
+          return {
+            list() {
+              return [
+                { id: 'ws-a', path: tmpWsA, title: 'DSHCortexCV' },
+                { id: 'ws-b', path: tmpWsB, title: 'Downloads' },
+              ];
+            },
+          };
+        }
+        return undefined;
+      },
+    };
+    const ctrl = applyHostPlugin(mockCtx, { workspaceRoot: tmpWsA, dataDir: tmpGlobalDir });
+    const snap = await ctrl.getSnapshot();
+
+    assert.equal(snap.graph.workspaceId, 'global');
+    const clusters = Object.values(snap.graph.clusters).sort((a, b) => a.idx - b.idx);
+    assert.equal(clusters.length, 2);
+    assert.equal(clusters[0].code, 'C-01');
+    assert.equal(clusters[0].shortName, '大型青贮牧场');
+    assert.equal(clusters[0].workspaceTitle, 'DSHCortexCV');
+    assert.equal(clusters[1].code, 'C-02');
+    assert.equal(clusters[1].shortName, '热玛吉');
+    assert.equal(clusters[1].workspaceTitle, 'Downloads');
+
+    // All 4 nodes, disambiguated colliding node id, both edges, and all 4 notes preserved
+    assert.equal(snap.graph.nodes.length, 4);
+    assert.equal(snap.graph.edges.length, 2);
+    assert.equal(new Set(snap.graph.edges.map((e) => e.id)).size, 2);
+    const nodeMap = new Map(snap.graph.nodes.map((n) => [n.sessionId, n]));
+    assert.equal(nodeMap.get('session-root-a')?.note, '现代牧业、优然牧业等万头奶牛场');
+    assert.equal(nodeMap.get('session-child-a')?.note, '青贮玉米消化能笔记');
+    assert.equal(nodeMap.get('session-root-b')?.note, '核心作用是紧致皮肤、改善松弛和淡化细纹。');
+    assert.equal(nodeMap.get('session-child-b')?.note, '射频能量自动调谐笔记');
+    assert.equal(nodeMap.get('session-child-b')?.id, '能量·C-02');
+    assert.equal(nodeMap.get('session-child-b')?.sourceExcerpt, '五代在能量自动调谐方面更有优势');
+
+    // 2. Deleting a migrated sector & re-running migration must NOT resurrect the deleted sector
+    await ctrl.deleteSector(clusters[1].id);
+    const afterDelete = await loadGlobalGraph(tmpGlobalDir);
+    assert.equal(Object.keys(afterDelete?.clusters ?? {}).length, 1);
+
+    const remigrate = await migrateLegacyWorkspacesIntoGlobal(
+      [
+        { path: tmpWsA, title: 'DSHCortexCV' },
+        { path: tmpWsB, title: 'Downloads' },
+      ],
+      tmpGlobalDir,
+    );
+    assert.equal(remigrate.migratedWorkspaceCount, 0);
+    assert.equal(Object.keys(remigrate.graph?.clusters ?? {}).length, 1);
+  } finally {
+    fs.rmSync(tmpWsA, { recursive: true, force: true });
+    fs.rmSync(tmpWsB, { recursive: true, force: true });
+    fs.rmSync(tmpGlobalDir, { recursive: true, force: true });
   }
 });
