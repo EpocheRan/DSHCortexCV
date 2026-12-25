@@ -351,23 +351,6 @@ async function sendHostInitialPrompt(targetSessionId: string, text: string): Pro
   }
 }
 
-async function resetHostState(sessionId: string | undefined): Promise<HostGraphSnapshot | null> {
-  try {
-    const res = await fetch(CORTEX_API_ROUTE, {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ action: 'reset', sessionId, lightweight: true }),
-    });
-    if (!res.ok) return null;
-    const data = (await res.json()) as { ok?: boolean; snapshot?: unknown };
-    if (!data.ok || !data.snapshot) return null;
-    return assertValidHostGraphSnapshot(data.snapshot);
-  } catch {
-    return null;
-  }
-}
-
 async function saveHostState(
   sessionId: string | undefined,
   graph: WorkspaceGraph,
@@ -1549,16 +1532,6 @@ export function apply(ctx: DshClientContextLike): void {
             syncHighlightManagerState(targetSid);
             if (enabled) wakeSessionAnchors(targetSid);
             notifyUi();
-          },
-          onResetWorkspace: () => {
-            void resetHostState(singletonSessionIdRef.current).then((snap) => {
-              if (snap) {
-                store.hydrate(snap.graph, snap.transcripts);
-              } else {
-                const fresh = createBlankWorkspace('dsh-live');
-                store.hydrate(fresh.graph, fresh.transcripts);
-              }
-            });
           },
           onPersist: (graph, transcripts) => {
             const anchorSid = store.getActiveNodeOrNull()?.sessionId;

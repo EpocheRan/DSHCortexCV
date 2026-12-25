@@ -28,7 +28,6 @@ export interface CortexAppOptions {
   readonly onArchiveSessions?: (sessionIds: readonly string[]) => void;
   readonly onDeleteSector?: (clusterId: string) => void;
   readonly onPowerChange?: (enabled: boolean) => void;
-  readonly onResetWorkspace?: () => void;
 }
 
 export class CortexApp {
@@ -50,8 +49,8 @@ export class CortexApp {
   private toastEl!: HTMLElement;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
-  private resetConfirmEl: HTMLElement | null = null;
-  private resetConfirmCleanup: (() => void) | null = null;
+  private deleteSectorConfirmEl: HTMLElement | null = null;
+  private deleteSectorConfirmCleanup: (() => void) | null = null;
   private unsubscribeStore: (() => void) | null = null;
 
   constructor(options: CortexAppOptions) {
@@ -176,7 +175,7 @@ export class CortexApp {
           <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; padding:4px 8px; background:#090d12; border-bottom:1px solid #18232c; flex-shrink:0;">
             <span class="mono" style="font-size:9px; font-weight:900; color:var(--ch-bone);">CORTEX.CV // LIVE</span>
             <div style="display:flex; align-items:center; gap:6px;">
-              ${this.options.onResetWorkspace ? '<button type="button" class="mon-power-btn mono" data-wb-act="reset-graph" title="删除当前区或清空工作区全部图谱（需二次确认）">清空</button>' : ''}
+              ${this.options.onDeleteSector ? '<button type="button" class="mon-power-btn mono" data-wb-act="delete-sector" title="删除当前分区（需二次确认）">删区</button>' : ''}
               <button type="button" class="mon-power-btn mono on" data-wb-act="toggle-power">
                 <i class="mps-led"></i>
                 <span class="mps-val">[ON]</span>
@@ -328,10 +327,10 @@ export class CortexApp {
         this.setPowerEnabled(!this.monitorOn);
         return;
       }
-      if (wbAct === 'reset-graph') {
-        const anchorBtn = target.closest<HTMLElement>('[data-wb-act="reset-graph"]');
+      if (wbAct === 'delete-sector') {
+        const anchorBtn = target.closest<HTMLElement>('[data-wb-act="delete-sector"]');
         if (anchorBtn) {
-          this.toggleResetConfirmPopover(anchorBtn);
+          this.toggleDeleteSectorPopover(anchorBtn);
         }
         return;
       }
@@ -624,34 +623,35 @@ export class CortexApp {
     if (stream) stream.scrollTop = stream.scrollHeight;
   }
 
-  private closeResetConfirmPopover(): void {
-    if (this.resetConfirmCleanup) {
-      this.resetConfirmCleanup();
-      this.resetConfirmCleanup = null;
+  private closeDeleteSectorPopover(): void {
+    if (this.deleteSectorConfirmCleanup) {
+      this.deleteSectorConfirmCleanup();
+      this.deleteSectorConfirmCleanup = null;
     }
-    if (this.resetConfirmEl) {
-      this.resetConfirmEl.remove();
-      this.resetConfirmEl = null;
+    if (this.deleteSectorConfirmEl) {
+      this.deleteSectorConfirmEl.remove();
+      this.deleteSectorConfirmEl = null;
     }
   }
 
-  private toggleResetConfirmPopover(anchorBtn: HTMLElement): void {
-    if (this.resetConfirmEl) {
-      this.closeResetConfirmPopover();
+  private toggleDeleteSectorPopover(anchorBtn: HTMLElement): void {
+    if (this.deleteSectorConfirmEl) {
+      this.closeDeleteSectorPopover();
       return;
     }
-    const graph = this.store.getGraph();
-    const clusterList = Object.values(graph.clusters);
-    if (clusterList.length === 0 && graph.nodes.length === 0) {
-      this.showToast('STANDBY // 当前工作区图谱已是空的');
+    const curNode = this.store.getActiveNodeOrNull();
+    const curCluster = curNode ? this.store.getCluster(curNode.cluster) : undefined;
+    if (!curCluster) {
+      this.showToast('STANDBY // 当前没有可删除的分区');
       return;
     }
 
     const doc = this.container.ownerDocument;
     const win = doc.defaultView;
-    const curNode = this.store.getActiveNodeOrNull();
-    const curCluster = curNode ? this.store.getCluster(curNode.cluster) : undefined;
-    const curClusterNodes = curCluster ? this.store.getClusterNodes(curCluster.id).length : 0;
+    const curNodes = this.store.getClusterNodes(curCluster.id);
+    const curClusterNodes = curNodes.length;
+    const childCount = curNodes.filter((n) => !n.isRoot).length;
+    const sectorTitle = curCluster.shortName || curCluster.rootId;
 
     const pop = doc.createElement('div');
     pop.className = 'cortex-reset-confirm-pop';
@@ -682,14 +682,17 @@ export class CortexApp {
     head.style.color = '#ff334b';
     head.style.letterSpacing = '0.06em';
     head.style.marginBottom = '6px';
-    head.textContent = '! CONFIRM_PURGE // 危险操作二次确认';
+    head.textContent = '! CONFIRM_DELETE // 删除当前分区确认';
 
     const desc = doc.createElement('div');
     desc.style.fontSize = '11.5px';
     desc.style.lineHeight = '1.5';
     desc.style.color = '#c7d3dc';
     desc.style.marginBottom = '10px';
-    desc.textContent = `当前工作区共 ${clusterList.length} 个扇区、${graph.nodes.length} 个节点。清空全部会重置所有扇区并归档其衍生子会话（清空前自动备份至 graph.backup.json）。`;
+    desc.textContent =
+      childCount > 0
+        ? `确定删除当前分区「${curCluster.code} ${sectorTitle}」（共 ${curClusterNodes} 个节点）吗？将仅移除本分区并归档其 ${childCount} 个衍生子会话，不影响其他分区（删除前自动备份至 graph.backup.json）。`
+        : `确定删除当前分区「${curCluster.code} ${sectorTitle}」（仅根节点）吗？将仅移除本分区，不影响其他分区（删除前自动备份至 graph.backup.json）。`;
 
     const actions = doc.createElement('div');
     actions.style.display = 'flex';
@@ -702,60 +705,47 @@ export class CortexApp {
     cancelBtn.textContent = '取消';
     cancelBtn.style.cssText =
       'padding:4px 10px; border:1px solid #2b3946; background:#0c1218; color:#9eb0bd; font-size:11px; font-weight:700; cursor:pointer;';
-    cancelBtn.addEventListener('click', () => this.closeResetConfirmPopover());
+    cancelBtn.addEventListener('click', () => this.closeDeleteSectorPopover());
 
-    if (curCluster && clusterList.length > 1) {
-      const delCurBtn = doc.createElement('button');
-      delCurBtn.type = 'button';
-      delCurBtn.textContent = `仅删当前区 [${curCluster.code}·${curClusterNodes}N]`;
-      delCurBtn.style.cssText =
-        'padding:4px 9px; border:1px solid #ff881a; background:rgba(255,136,26,0.12); color:#ffb366; font-size:11px; font-weight:800; cursor:pointer;';
-      delCurBtn.addEventListener('click', () => {
-        const cid = curCluster.id;
-        this.closeResetConfirmPopover();
-        if (this.options.onDeleteSector) {
-          this.options.onDeleteSector(cid);
-        } else {
-          const removed = this.store.deleteSector(cid);
-          if (removed && removed.childSessionIds.length > 0) {
-            this.options.onArchiveSessions?.(removed.childSessionIds);
-          }
-        }
-        this.showToast(`DELETED // 已删除扇区 ${curCluster.code}`);
-      });
-      actions.appendChild(delCurBtn);
-    }
-
-    const confirmAllBtn = doc.createElement('button');
-    confirmAllBtn.type = 'button';
-    confirmAllBtn.textContent =
-      clusterList.length > 1 ? `确认清空全部(${clusterList.length}区)` : '确认清空';
-    confirmAllBtn.style.cssText =
+    const confirmBtn = doc.createElement('button');
+    confirmBtn.type = 'button';
+    confirmBtn.textContent = `确认删除 [${curCluster.code}]`;
+    confirmBtn.style.cssText =
       'padding:4px 10px; border:1px solid #ff334b; background:#ff334b; color:#090507; font-size:11px; font-weight:900; cursor:pointer;';
-    confirmAllBtn.addEventListener('click', () => {
-      this.closeResetConfirmPopover();
-      this.options.onResetWorkspace?.();
+    confirmBtn.addEventListener('click', () => {
+      const cid = curCluster.id;
+      const code = curCluster.code;
+      this.closeDeleteSectorPopover();
+      if (this.options.onDeleteSector) {
+        this.options.onDeleteSector(cid);
+      } else {
+        const removed = this.store.deleteSector(cid);
+        if (removed && removed.childSessionIds.length > 0) {
+          this.options.onArchiveSessions?.(removed.childSessionIds);
+        }
+      }
+      this.showToast(`DELETED // 已删除分区 ${code}`);
     });
 
     actions.appendChild(cancelBtn);
-    actions.appendChild(confirmAllBtn);
+    actions.appendChild(confirmBtn);
     pop.appendChild(head);
     pop.appendChild(desc);
     pop.appendChild(actions);
     doc.body.appendChild(pop);
-    this.resetConfirmEl = pop;
+    this.deleteSectorConfirmEl = pop;
 
     const onOutside = (ev: MouseEvent) => {
       const tgt = ev.target as Node | null;
       if (tgt && (pop.contains(tgt) || anchorBtn.contains(tgt))) return;
-      this.closeResetConfirmPopover();
+      this.closeDeleteSectorPopover();
     };
     const onKey = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') this.closeResetConfirmPopover();
+      if (ev.key === 'Escape') this.closeDeleteSectorPopover();
     };
     doc.addEventListener('mousedown', onOutside, true);
     doc.addEventListener('keydown', onKey, true);
-    this.resetConfirmCleanup = () => {
+    this.deleteSectorConfirmCleanup = () => {
       doc.removeEventListener('mousedown', onOutside, true);
       doc.removeEventListener('keydown', onKey, true);
     };
@@ -771,7 +761,7 @@ export class CortexApp {
   }
 
   destroy(): void {
-    this.closeResetConfirmPopover();
+    this.closeDeleteSectorPopover();
     if (this.toastTimer !== null) clearTimeout(this.toastTimer);
     if (this.persistTimer !== null) clearTimeout(this.persistTimer);
     this.unsubscribeStore?.();

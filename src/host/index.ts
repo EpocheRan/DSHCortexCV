@@ -377,6 +377,13 @@ export function createCortexHostController(
 
     async deleteSector(clusterId) {
       const store = await ensureStore();
+      if (!store.getCluster(clusterId)) {
+        return { deleted: false, archivedSessionIds: [], snapshot: buildSnapshot(store) };
+      }
+      const prevGraph = store.getGraph();
+      if (prevGraph.nodes.length > 0 || Object.keys(prevGraph.clusters).length > 0) {
+        await backupWorkspaceGraph(adapter.workspaceRoot, prevGraph).catch(() => undefined);
+      }
       const removed = store.deleteSector(clusterId);
       if (!removed) {
         return { deleted: false, archivedSessionIds: [], snapshot: buildSnapshot(store) };

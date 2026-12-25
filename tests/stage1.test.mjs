@@ -268,11 +268,16 @@ test('Stage 1: explicit cortexify, child badge count, root archive signal-lost, 
     assert.equal(afterLostSnap.graph.nodes.length, 3);
     assert.equal(afterLostSnap.graph.clusters[ctxRes.clusterId]?.signalLost, true);
 
-    // 5. Deleting sector from Macro Array removes sector & nodes cleanly
+    // 5. Deleting sector removes sector & nodes cleanly and writes a rolling backup first
     const delRes = await controller.deleteSector(ctxRes.clusterId);
     assert.equal(delRes.deleted, true);
     assert.equal(delRes.snapshot.graph.nodes.length, 0);
     assert.equal(Object.keys(delRes.snapshot.graph.clusters).length, 0);
+    const delBackupRaw = JSON.parse(
+      await fs.readFile(path.join(tmpDir, '.dsh-knowledge', 'graph.backup.json'), 'utf8'),
+    );
+    assert.equal(delBackupRaw.nodes.length, 3);
+    assert.ok(delBackupRaw.clusters[ctxRes.clusterId]);
 
     // Also verify createBlankWorkspace satisfies TypeBox schema
     const blank = createBlankWorkspace('blank-check');
