@@ -103,8 +103,8 @@ export class LocalVisorView {
   private dragLastX = 0;
   private dragLastY = 0;
   private renderSeq = 0;
-  private cachedStageW = 480;
-  private cachedStageH = 500;
+  private cachedStageW = 0;
+  private cachedStageH = 0;
   private opticCanvasEl: HTMLCanvasElement | null = null;
   private stageElCache: HTMLElement | null = null;
   private svgElCache: SVGSVGElement | null = null;
@@ -245,6 +245,21 @@ export class LocalVisorView {
     );
   }
 
+  /**
+   * Keeps SVG viewBox & camera offsets locked 1:1 with the actual rendered stage/canvas CSS dimensions,
+   * preventing any coordinate drift between Canvas photons/dot-matrix and SVG edges/cards after resize
+   * or dock height changes.
+   */
+  syncStageSize(cssW: number, cssH: number): void {
+    if (cssW <= 0 || cssH <= 0) return;
+    const nextW = Math.round(cssW);
+    const nextH = Math.round(cssH);
+    if (nextW === this.cachedStageW && nextH === this.cachedStageH) return;
+    this.cachedStageW = nextW;
+    this.cachedStageH = nextH;
+    this.applyTransform(false);
+  }
+
   setMonitorEnabled(enabled: boolean): void {
     this.monitorOn = enabled;
     if (enabled) {
@@ -288,8 +303,12 @@ export class LocalVisorView {
     if (!this.monitorOn || this.currentTier === 'spine') return;
     const stageEl = this.getStageElement();
     if (!stageEl) return;
-    const cssW = Math.max(200, stageEl.clientWidth || this.cachedStageW);
-    const cssH = Math.max(240, stageEl.clientHeight || this.cachedStageH);
+    const sw = stageEl.clientWidth;
+    const sh = stageEl.clientHeight;
+    if (sw > 0) this.cachedStageW = Math.round(sw);
+    if (sh > 0) this.cachedStageH = Math.round(sh);
+    const cssW = this.cachedStageW > 0 ? this.cachedStageW : 480;
+    const cssH = this.cachedStageH > 0 ? this.cachedStageH : 500;
 
     const cur = this.store.getActiveNodeOrNull();
     if (!cur) return;
@@ -1111,17 +1130,19 @@ export class LocalVisorView {
           this.callbacks.onInteract?.();
           const rect = stageEl.getBoundingClientRect();
           if (!rect.width || !rect.height) return;
+          this.cachedStageW = Math.round(rect.width);
+          this.cachedStageH = Math.round(rect.height);
           const mx = ev.clientX - rect.left;
           const my = ev.clientY - rect.top;
           const { txEff, tyEff, anchorWX, anchorWY } = this.getCameraOffsets(
-            rect.width,
-            rect.height,
+            this.cachedStageW,
+            this.cachedStageH,
           );
           const wx = (mx - txEff) / this.vp.k;
           const wy = (my - tyEff) / this.vp.k;
           const newK = Math.max(0.38, Math.min(2.8, this.vp.k * (ev.deltaY < 0 ? 1.13 : 0.885)));
-          this.vp.tx = mx - rect.width * 0.5 + (anchorWX - wx) * newK;
-          this.vp.ty = my - rect.height * 0.5 + (anchorWY - wy) * newK;
+          this.vp.tx = mx - this.cachedStageW * 0.5 + (anchorWX - wx) * newK;
+          this.vp.ty = my - this.cachedStageH * 0.5 + (anchorWY - wy) * newK;
           this.vp.k = newK;
           this.pointer.wx = wx;
           this.pointer.wy = wy;
@@ -1161,11 +1182,10 @@ export class LocalVisorView {
             this.pendingHoverEvent = null;
             if (!pending || this.dragging) return;
             const rect = stageEl.getBoundingClientRect();
-            if (!rect.width) return;
-            this.cachedStageW = Math.max(200, rect.width);
-            this.cachedStageH = Math.max(240, rect.height);
+            if (!rect.width || !rect.height) return;
+            this.syncStageSize(rect.width, rect.height);
             this.pointer.insideLocal = true;
-            const { txEff, tyEff } = this.getCameraOffsets(rect.width, rect.height);
+            const { txEff, tyEff } = this.getCameraOffsets(this.cachedStageW, this.cachedStageH);
             this.pointer.wx = (pending.clientX - rect.left - txEff) / this.vp.k;
             this.pointer.wy = (pending.clientY - rect.top - tyEff) / this.vp.k;
 
@@ -1204,27 +1224,30 @@ export class LocalVisorView {
     doc.addEventListener('keydown', this.onKeyDownBound);
 
     if (typeof ResizeObserver !== 'undefined') {
-      this.resizeObserver = new ResizeObserver((entries) => {
-        const w = entries[0]?.contentRect.width;
+      this.resizeObserver = new ResizeObserver(() => {
+        const hostW = this.hostEl.clientWidth;
         const stageElNow = this.getStageElement();
         if (stageElNow) {
           const sw = stageElNow.clientWidth;
           const sh = stageElNow.clientHeight;
-          if (sw > 0) this.cachedStageW = Math.max(200, sw);
-          if (sh > 0) this.cachedStageH = Math.max(240, sh);
+          if (sw > 0) this.cachedStageW = Math.round(sw);
+          if (sh > 0) this.cachedStageH = Math.round(sh);
         }
-        if (typeof w === 'number' && w > 0) {
-          const nextTier = resolveResponsiveTier(w);
+        if (hostW > 0) {
+          const nextTier = resolveResponsiveTier(hostW);
           if (nextTier !== this.currentTier) {
             this.currentTier = nextTier;
             this.hostEl.dataset.tier = nextTier;
             this.render(false);
-          } else {
-            this.applyTransform(true);
+            return;
           }
         }
+        this.applyTransform(true);
       });
       this.resizeObserver.observe(this.hostEl);
+      if (stageEl) {
+        this.resizeObserver.observe(stageEl);
+      }
     }
   }
 
@@ -1608,11 +1631,11 @@ export class LocalVisorView {
     if (measureStage || this.cachedStageW <= 0 || this.cachedStageH <= 0) {
       const sw = stageEl.clientWidth;
       const sh = stageEl.clientHeight;
-      if (sw > 0) this.cachedStageW = Math.max(200, sw);
-      if (sh > 0) this.cachedStageH = Math.max(240, sh);
+      if (sw > 0) this.cachedStageW = Math.round(sw);
+      if (sh > 0) this.cachedStageH = Math.round(sh);
     }
-    const cssW = this.cachedStageW;
-    const cssH = this.cachedStageH;
+    const cssW = this.cachedStageW > 0 ? this.cachedStageW : 480;
+    const cssH = this.cachedStageH > 0 ? this.cachedStageH : 500;
     const nextViewBox = `0 0 ${cssW} ${cssH}`;
     if (nextViewBox !== this.lastSvgViewBox) {
       svg.setAttribute('viewBox', nextViewBox);
@@ -1697,8 +1720,8 @@ export class LocalVisorView {
     const readoutEl = this.readoutElCache ?? this.hostEl.querySelector<HTMLElement>('.visor-chroma-readout');
     if (!stageEl || !vxEl || !vxLbl || !vyEl || !readoutEl) return;
 
-    const cssW = this.cachedStageW;
-    const cssH = this.cachedStageH;
+    const cssW = this.cachedStageW > 0 ? this.cachedStageW : 480;
+    const cssH = this.cachedStageH > 0 ? this.cachedStageH : 500;
     const { txEff, tyEff } = this.getCameraOffsets(cssW, cssH);
 
     const setReadoutLines = (l1: string, l2: string, l3: string): void => {
@@ -2006,10 +2029,12 @@ export class LocalVisorView {
     const svg = this.hostEl.querySelector<SVGSVGElement>('.local-graph-svg');
     if (!stageEl || !svg) return;
 
-    const cssW = Math.max(200, stageEl.clientWidth || this.cachedStageW);
-    const cssH = Math.max(240, stageEl.clientHeight || this.cachedStageH);
-    this.cachedStageW = cssW;
-    this.cachedStageH = cssH;
+    const measuredW = stageEl.clientWidth;
+    const measuredH = stageEl.clientHeight;
+    const cssW = measuredW > 0 ? Math.round(measuredW) : this.cachedStageW > 0 ? this.cachedStageW : 480;
+    const cssH = measuredH > 0 ? Math.round(measuredH) : this.cachedStageH > 0 ? this.cachedStageH : 500;
+    if (measuredW > 0) this.cachedStageW = cssW;
+    if (measuredH > 0) this.cachedStageH = cssH;
     const nextViewBox = `0 0 ${cssW} ${cssH}`;
     if (nextViewBox !== this.lastSvgViewBox) {
       svg.setAttribute('viewBox', nextViewBox);

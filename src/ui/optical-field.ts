@@ -345,6 +345,9 @@ export class OpticalFieldEngine {
     const ctx = cvs.getContext('2d');
     if (!ctx) return;
 
+    // Guarantee SVG viewBox + camera transform stay locked 1:1 to live canvas CSS size (zero photon/dot drift)
+    this.localVisor.syncStageSize(cssW, cssH);
+
     const tSec = nowMs * 0.001;
     const { txEff, tyEff } = this.localVisor.getCameraOffsets(cssW, cssH);
     const effK = this.localVisor.vp.k;
