@@ -1148,12 +1148,12 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
 }
 .cv-composer-dot {
   display: none;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: #6c8294;
+  width: 6px;
+  height: 6px;
+  border-radius: 0;
+  background: #647b8c;
   flex-shrink: 0;
-  transition: background 0.14s ease, box-shadow 0.14s ease;
+  transition: background 0.14s ease, box-shadow 0.14s ease, outline-color 0.14s ease;
 }
 .cv-composer-btn::before {
   content: '';
@@ -1259,28 +1259,69 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
   padding: 0;
   gap: 0;
   justify-content: center;
-  border-radius: 50%;
+  border-radius: 0;
   clip-path: none;
+  box-shadow: inset 0 0 0 1px rgba(6, 10, 14, 0.85);
 }
-.cv-composer-btn.is-compact::before,
+.cv-composer-btn.is-compact::before {
+  content: '';
+  display: block;
+  position: absolute;
+  inset: 1px;
+  width: auto;
+  top: 1px;
+  bottom: 1px;
+  left: 1px;
+  right: 1px;
+  pointer-events: none;
+  background:
+    linear-gradient(to right, currentColor 3px, transparent 3px) 0 0 / 100% 1px no-repeat,
+    linear-gradient(to bottom, currentColor 3px, transparent 3px) 0 0 / 1px 100% no-repeat,
+    linear-gradient(to left, currentColor 3px, transparent 3px) 100% 0 / 100% 1px no-repeat,
+    linear-gradient(to bottom, currentColor 3px, transparent 3px) 100% 0 / 1px 100% no-repeat,
+    linear-gradient(to right, currentColor 3px, transparent 3px) 0 100% / 100% 1px no-repeat,
+    linear-gradient(to top, currentColor 3px, transparent 3px) 0 100% / 1px 100% no-repeat,
+    linear-gradient(to left, currentColor 3px, transparent 3px) 100% 100% / 100% 1px no-repeat,
+    linear-gradient(to top, currentColor 3px, transparent 3px) 100% 100% / 1px 100% no-repeat;
+  opacity: 0.72;
+  box-shadow: none;
+  animation: none;
+}
 .cv-composer-btn.is-compact::after {
   display: none;
 }
 .cv-composer-btn.is-compact .cv-composer-dot {
   display: block;
+  width: 6px;
+  height: 6px;
+  border-radius: 0;
+  outline: 1px solid rgba(100, 123, 140, 0.34);
+  outline-offset: 2px;
+}
+.cv-composer-btn.is-compact.is-active {
+  border-color: rgba(200, 255, 0, 0.56);
+  box-shadow:
+    0 0 10px rgba(200, 255, 0, 0.16),
+    inset 0 0 8px rgba(200, 255, 0, 0.08);
 }
 .cv-composer-btn.is-compact.is-active .cv-composer-dot {
   background: #c8ff00;
-  box-shadow: 0 0 7px rgba(200, 255, 0, 0.78);
+  outline-color: rgba(200, 255, 0, 0.38);
+  box-shadow: 0 0 8px rgba(200, 255, 0, 0.85);
 }
 .cv-composer-btn.is-compact.is-picking .cv-composer-dot {
   background: #c8ff00;
   color: #c8ff00;
+  outline-color: rgba(200, 255, 0, 0.52);
   animation: cvLedPulse 0.9s infinite;
+}
+.cv-composer-btn.is-compact.is-lost {
+  border-color: rgba(255, 51, 75, 0.65);
 }
 .cv-composer-btn.is-compact.is-lost .cv-composer-dot {
   background: #ff334b;
   color: #ff334b;
+  outline-color: rgba(255, 51, 75, 0.45);
   animation: cvLedPulse 1.1s infinite;
 }
 .cv-composer-btn.is-compact .cv-composer-code-pill,
@@ -1387,21 +1428,54 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
   padding: 0;
   gap: 0;
   justify-content: center;
-  border-radius: 50%;
+  border-radius: 0;
   clip-path: none;
+  box-shadow: inset 0 0 0 1px rgba(6, 10, 14, 0.85);
+}
+.cv-scan-btn.is-compact::before {
+  content: '';
+  display: block;
+  position: absolute;
+  inset: 1px;
+  pointer-events: none;
+  background:
+    linear-gradient(to right, currentColor 3px, transparent 3px) 0 0 / 100% 1px no-repeat,
+    linear-gradient(to bottom, currentColor 3px, transparent 3px) 0 0 / 1px 100% no-repeat,
+    linear-gradient(to left, currentColor 3px, transparent 3px) 100% 0 / 100% 1px no-repeat,
+    linear-gradient(to bottom, currentColor 3px, transparent 3px) 100% 0 / 1px 100% no-repeat,
+    linear-gradient(to right, currentColor 3px, transparent 3px) 0 100% / 100% 1px no-repeat,
+    linear-gradient(to top, currentColor 3px, transparent 3px) 0 100% / 1px 100% no-repeat,
+    linear-gradient(to left, currentColor 3px, transparent 3px) 100% 100% / 100% 1px no-repeat,
+    linear-gradient(to top, currentColor 3px, transparent 3px) 100% 100% / 1px 100% no-repeat;
+  opacity: 0.72;
+}
+.cv-scan-btn.is-compact.is-on {
+  border-color: rgba(44, 230, 168, 0.54);
+  box-shadow:
+    0 0 10px rgba(44, 230, 168, 0.16),
+    inset 0 0 8px rgba(44, 230, 168, 0.08);
 }
 .cv-scan-btn.is-compact .cv-scan-lbl,
 .cv-scan-btn.is-compact .cv-scan-state {
   display: none;
 }
 .cv-scan-btn.is-compact .cv-scan-led {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
+  width: 6px;
+  height: 6px;
+  border-radius: 0;
+  outline: 1px solid rgba(82, 99, 114, 0.36);
+  outline-offset: 2px;
+}
+.cv-scan-btn.is-compact.is-on .cv-scan-led {
+  background: #2ce6a8;
+  outline-color: rgba(44, 230, 168, 0.42);
+  box-shadow: 0 0 8px rgba(44, 230, 168, 0.85);
+  animation: none;
 }
 .cv-scan-btn.is-compact .cv-scan-spinner {
-  width: 11px;
-  height: 11px;
+  width: 9px;
+  height: 9px;
+  border-radius: 0;
 }
 .cv-hud-popover {
   position: fixed;
