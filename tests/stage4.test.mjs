@@ -357,43 +357,65 @@ test('Stage 4: expanded macro cluster geometry guarantees strict zero node overl
 
   const geom = computeMacroClusterGeometry(c1Nodes, c1.rootId);
   assert.equal(geom.positions.size, c1Nodes.length);
+  assert.equal(geom.nodeRects.length, c1Nodes.length);
   assert.equal(c1.w, geom.w);
   assert.equal(c1.h, geom.h);
+  // Multi-node branches must be grouped into dedicated sub-panels
+  assert.ok(geom.branchGroups.length >= 4, `Expected >= 4 branch groups, got ${geom.branchGroups.length}`);
 
-  const boxes = c1Nodes.map((n) => {
-    const p = geom.positions.get(n.id);
-    assert.ok(p);
-    return {
-      id: n.id,
-      x0: p.relGX - MACRO_NODE_W * 0.5,
-      x1: p.relGX + MACRO_NODE_W * 0.5,
-      y0: p.relGY - MACRO_NODE_H * 0.5,
-      y1: p.relGY + MACRO_NODE_H * 0.5,
-    };
-  });
+  const boxes = geom.nodeRects.map((r) => ({
+    id: r.id,
+    kind: r.kind,
+    x0: r.relGX - r.w * 0.5,
+    x1: r.relGX + r.w * 0.5,
+    y0: r.relGY - r.h * 0.5,
+    y1: r.relGY + r.h * 0.5,
+  }));
 
-  // 1. Strict 0 overlap with >= 10px clean grid gap between every pair of macro node cards
+  // 1. Strict 0 overlap between every pair of rendered macro node rects (hero, branch heads, chips)
   for (let i = 0; i < boxes.length; i++) {
     for (let j = i + 1; j < boxes.length; j++) {
       const a = boxes[i];
       const b = boxes[j];
-      const overlapX = a.x0 < b.x1 + 10 && a.x1 + 10 > b.x0;
-      const overlapY = a.y0 < b.y1 + 10 && a.y1 + 10 > b.y0;
+      const overlapX = a.x0 < b.x1 - 0.5 && a.x1 > b.x0 + 0.5;
+      const overlapY = a.y0 < b.y1 - 0.5 && a.y1 > b.y0 + 0.5;
       assert.equal(
         overlapX && overlapY,
         false,
-        `Macro node cards overlapped/crowded: ${a.id} vs ${b.id}`,
+        `Macro node rects overlapped: ${a.id} (${a.kind}) vs ${b.id} (${b.kind})`,
       );
     }
   }
 
-  // 2. Balanced top & bottom framing inside sector envelope (zero top void bias)
-  const minY0 = Math.min(...boxes.map((b) => b.y0));
-  const maxY1 = Math.max(...boxes.map((b) => b.y1));
-  const topPad = minY0 - -geom.h * 0.5;
-  const botPad = geom.h * 0.5 - maxY1;
-  assert.ok(topPad >= 18 && botPad >= 18, `Insufficient vertical padding: top=${topPad}, bot=${botPad}`);
-  assert.ok(Math.abs(topPad - botPad) <= 2, `Unbalanced vertical framing: top=${topPad}, bot=${botPad}`);
+  // 2. Every node rect sits strictly inside the sector frame w x h, and ORIGIN sits flush at top hero
+  const rootBox = boxes.find((b) => b.id === c1.rootId);
+  assert.ok(rootBox && rootBox.kind === 'root-hero');
+  assert.ok(Math.abs(rootBox.y0 - -geom.h * 0.5) <= 1, 'ORIGIN hero must sit flush at sector top');
+  for (const b of boxes) {
+    assert.ok(
+      b.x0 >= -geom.w * 0.5 - 1 && b.x1 <= geom.w * 0.5 + 1,
+      `Node ${b.id} overflows sector width`,
+    );
+    assert.ok(
+      b.y0 >= -geom.h * 0.5 - 1 && b.y1 <= geom.h * 0.5 + 1,
+      `Node ${b.id} overflows sector height`,
+    );
+  }
+
+  // 3. Matrix layout aligns all sectors in the same row cleanly by their TOP edges
+  const clusters = store.getClusters();
+  clusters.forEach((cl) => {
+    cl.collapsed = false;
+  });
+  store.syncAllClusterMacroGeometry();
+  const matrixTargets = computeGlobalLayoutTargets(clusters, store.getGraph().nodes, store.getGraph().edges, 'matrix');
+  const firstRowTops = clusters
+    .slice(0, 2)
+    .map((cl) => matrixTargets.get(cl.id).ty - (cl.h + 24) * 0.5);
+  assert.ok(
+    Math.abs(firstRowTops[0] - firstRowTops[1]) <= 0.5,
+    `Expected top-aligned matrix row, got top edges ${firstRowTops}`,
+  );
 
   // 3. Legacy clamped graph heals automatically via syncAllClusterMacroGeometry()
   c1Nodes.forEach((n) => {

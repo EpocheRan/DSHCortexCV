@@ -1577,25 +1577,55 @@ export function computeTidyClusterLayout(
   return result;
 }
 
-export const MACRO_NODE_W = 132;
-export const MACRO_NODE_H = 42;
-export const MACRO_GAP_X = 14;
-export const MACRO_GAP_Y = 12;
-const MACRO_ROOT_GAP_Y = 20;
-const MACRO_PAD_X = 22;
-const MACRO_PAD_Y = 20;
+export const MACRO_NODE_W = 136;
+export const MACRO_NODE_H = 30;
+export const MACRO_GAP_X = 8;
+export const MACRO_GAP_Y = 7;
+const MACRO_HERO_H = 54;
+const MACRO_BRANCH_HEAD_H = 30;
+const MACRO_PANEL_PAD_X = 10;
+const MACRO_PANEL_PAD_Y = 9;
+const MACRO_PANEL_GAP_X = 12;
+const MACRO_PANEL_GAP_Y = 10;
+const MACRO_SECTOR_PAD_X = 16;
+const MACRO_SECTOR_PAD_BOTTOM = 16;
+const MACRO_SECTION_GAP = 12;
+
+export interface MacroNodeRect {
+  readonly id: string;
+  readonly relGX: number;
+  readonly relGY: number;
+  readonly w: number;
+  readonly h: number;
+  readonly kind: 'root-hero' | 'leaf-chip' | 'branch-head' | 'chip';
+  readonly depth: number;
+  readonly childCount: number;
+}
+
+export interface MacroBranchGroupBox {
+  readonly branchId: string;
+  readonly x: number;
+  readonly y: number;
+  readonly w: number;
+  readonly h: number;
+  readonly descendantCount: number;
+}
 
 export interface MacroClusterGeometry {
   readonly w: number;
   readonly h: number;
   readonly positions: ReadonlyMap<string, { readonly relGX: number; readonly relGY: number }>;
+  readonly nodeRects: readonly MacroNodeRect[];
+  readonly branchGroups: readonly MacroBranchGroupBox[];
+  readonly leafStripY: number | null;
 }
 
 /**
- * Computes a compact, node-first tactical card grid inside each expanded Macro Array sector:
- * - ORIGIN root sits centered on Row 0 with clear breathing separation
- * - Child nodes flow cleanly left-to-right by depth (L1 -> L2 -> L3...) in a balanced grid
- * - Zero internal wire clutter, strict zero card overlap, and tight symmetric envelope framing
+ * Computes a clean, wire-free branch-grouped editorial layout for an expanded Macro Array sector:
+ * - ORIGIN root is integrated into the top Hero header (eliminating duplicate floating root cards)
+ * - Direct L1 leaf nodes sit neatly in a compact top chip strip
+ * - Multi-node L1 branches are grouped into balanced recessed sub-panels with clickable L1 headers
+ *   and DFS-ordered single-line descendant chips (strict zero overlap, balanced margins)
  */
 export function computeMacroClusterGeometry(
   clusterNodes: readonly Pick<GraphNode, 'id' | 'parent' | 'isRoot' | 'folded' | 'lx' | 'ly'>[],
@@ -1603,79 +1633,260 @@ export function computeMacroClusterGeometry(
 ): MacroClusterGeometry {
   const positions = new Map<string, { readonly relGX: number; readonly relGY: number }>();
   if (clusterNodes.length === 0) {
-    return { w: 280, h: 140, positions };
+    return { w: 280, h: 96, positions, nodeRects: [], branchGroups: [], leafStripY: null };
   }
 
   const nodeMap = new Map(clusterNodes.map((n) => [n.id, n]));
   const root = nodeMap.get(rootId) ?? clusterNodes.find((n) => n.isRoot) ?? clusterNodes[0]!;
 
-  // Compute depth for each node so the macro card grid reads naturally L1 -> L2 -> L3...
-  const depthOf = (id: string): number => {
-    let d = 0;
-    let cur = nodeMap.get(id);
-    const seen = new Set<string>();
-    while (cur && cur.parent && nodeMap.has(cur.parent) && !seen.has(cur.id)) {
-      seen.add(cur.id);
-      d += 1;
-      cur = nodeMap.get(cur.parent);
-    }
-    return d;
+  const childrenByParent = new Map<string, string[]>();
+  for (const n of clusterNodes) {
+    if (n.id === root.id || !n.parent || !nodeMap.has(n.parent)) continue;
+    const list = childrenByParent.get(n.parent) ?? [];
+    list.push(n.id);
+    childrenByParent.set(n.parent, list);
+  }
+
+  // Collect DFS descendants of a given branch root
+  const collectDescendants = (
+    startId: string,
+    visited: Set<string>,
+  ): { id: string; depth: number }[] => {
+    const out: { id: string; depth: number }[] = [];
+    const walk = (pid: string, depth: number) => {
+      const kids = childrenByParent.get(pid) ?? [];
+      for (const cid of kids) {
+        if (visited.has(cid)) continue;
+        visited.add(cid);
+        out.push({ id: cid, depth });
+        walk(cid, depth + 1);
+      }
+    };
+    walk(startId, 2);
+    return out;
   };
 
-  const orderIndex = new Map(clusterNodes.map((n, i) => [n.id, i]));
-  const children = clusterNodes
-    .filter((n) => n.id !== root.id)
-    .sort((a, b) => depthOf(a.id) - depthOf(b.id) || (orderIndex.get(a.id) ?? 0) - (orderIndex.get(b.id) ?? 0));
+  const visited = new Set<string>([root.id]);
+  const l1Ids = [...(childrenByParent.get(root.id) ?? [])];
+  // Attach any detached nodes under L1 so nothing is ever lost
+  for (const n of clusterNodes) {
+    if (n.id !== root.id && (!n.parent || !nodeMap.has(n.parent)) && !l1Ids.includes(n.id)) {
+      l1Ids.push(n.id);
+    }
+  }
 
-  const childCount = children.length;
-  const cols =
-    childCount <= 0
-      ? 1
-      : childCount <= 2
-        ? childCount
-        : childCount <= 9
-          ? 3
-          : childCount <= 16
-            ? 4
-            : childCount <= 30
-              ? 5
-              : 6;
+  const leafL1s: string[] = [];
+  const multiBranches: { id: string; descendants: { id: string; depth: number }[] }[] = [];
 
-  const pitchX = MACRO_NODE_W + MACRO_GAP_X;
-  const pitchY = MACRO_NODE_H + MACRO_GAP_Y;
-  const gridSpanW = cols * MACRO_NODE_W + (cols - 1) * MACRO_GAP_X;
-  const firstColX = -gridSpanW * 0.5 + MACRO_NODE_W * 0.5;
+  for (const id of l1Ids) {
+    if (visited.has(id)) continue;
+    visited.add(id);
+    const descendants = collectDescendants(id, visited);
+    if (descendants.length === 0) {
+      leafL1s.push(id);
+    } else {
+      multiBranches.push({ id, descendants });
+    }
+  }
 
-  const rawPos = new Map<string, { x: number; y: number }>();
-  rawPos.set(root.id, { x: 0, y: 0 });
+  // Catch any remaining cycle/detached nodes as leaves
+  for (const n of clusterNodes) {
+    if (!visited.has(n.id)) {
+      visited.add(n.id);
+      leafL1s.push(n.id);
+    }
+  }
 
-  const childStartY = MACRO_NODE_H + MACRO_ROOT_GAP_Y;
-  children.forEach((n, idx) => {
-    const r = Math.floor(idx / cols);
-    const c = idx % cols;
-    rawPos.set(n.id, {
-      x: firstColX + c * pitchX,
-      y: childStartY + r * pitchY,
-    });
+  // Decide branch panel column width: 2 chip-cols for rich sectors (>= 5 descendants in any branch),
+  // 1 slightly wider chip-col (168px) for compact sectors like 黑洞
+  const maxBranchDesc = multiBranches.reduce((m, b) => Math.max(m, b.descendants.length), 0);
+  const chipColsPerPanel = maxBranchDesc >= 5 ? 2 : 1;
+  const chipW = chipColsPerPanel === 1 ? 164 : MACRO_NODE_W;
+  const panelW =
+    chipColsPerPanel * chipW +
+    (chipColsPerPanel - 1) * MACRO_GAP_X +
+    MACRO_PANEL_PAD_X * 2;
+
+  const panelColCount =
+    multiBranches.length === 0
+      ? 0
+      : multiBranches.length === 1
+        ? 1
+        : multiBranches.length <= 4
+          ? 2
+          : 3;
+
+  // Compute each branch panel's exact height
+  const branchLayouts = multiBranches.map((br) => {
+    const rows = Math.ceil(br.descendants.length / chipColsPerPanel);
+    const bodyH =
+      rows * MACRO_NODE_H + Math.max(0, rows - 1) * MACRO_GAP_Y + MACRO_PANEL_PAD_Y * 2;
+    const h = MACRO_BRANCH_HEAD_H + bodyH;
+    return { ...br, rows, h };
   });
 
-  let minY = Infinity;
-  let maxY = -Infinity;
-  for (const pt of rawPos.values()) {
-    if (pt.y < minY) minY = pt.y;
-    if (pt.y > maxY) maxY = pt.y;
+  // Pack multi-node branch panels into height-balanced columns (masonry)
+  const colHeights = new Array<number>(panelColCount).fill(0);
+  const placedPanels: {
+    branch: (typeof branchLayouts)[number];
+    col: number;
+    yOffset: number;
+  }[] = [];
+
+  if (panelColCount > 0) {
+    // Place taller branches first for clean vertical balance while keeping short tie order stable
+    const indexed = branchLayouts.map((b, i) => ({ b, i }));
+    indexed.sort((u, v) => v.b.h - u.b.h || u.i - v.i);
+    for (const { b } of indexed) {
+      let bestCol = 0;
+      for (let c = 1; c < panelColCount; c++) {
+        if (colHeights[c]! < colHeights[bestCol]!) bestCol = c;
+      }
+      const yOffset = colHeights[bestCol]!;
+      placedPanels.push({ branch: b, col: bestCol, yOffset });
+      colHeights[bestCol] = yOffset + b.h + MACRO_PANEL_GAP_Y;
+    }
   }
-  const centerY = (minY + maxY) * 0.5;
-  for (const [id, pt] of rawPos.entries()) {
-    positions.set(id, {
-      relGX: Math.round(pt.x),
-      relGY: Math.round(pt.y - centerY),
+
+  const branchesTotalH =
+    panelColCount > 0 ? Math.max(0, ...colHeights.map((h) => (h > 0 ? h - MACRO_PANEL_GAP_Y : 0))) : 0;
+  const branchesSpanW =
+    panelColCount > 0 ? panelColCount * panelW + (panelColCount - 1) * MACRO_PANEL_GAP_X : 0;
+
+  // Leaf strip layout
+  const leafChipW = MACRO_NODE_W;
+  const leafCols =
+    panelColCount > 0
+      ? Math.max(2, Math.floor((branchesSpanW + MACRO_GAP_X) / (leafChipW + MACRO_GAP_X)))
+      : Math.max(1, Math.min(3, leafL1s.length));
+  const leafRows = leafL1s.length > 0 ? Math.ceil(leafL1s.length / leafCols) : 0;
+  const leafSpanW =
+    leafL1s.length > 0
+      ? Math.min(leafCols, leafL1s.length) * leafChipW +
+        Math.max(0, Math.min(leafCols, leafL1s.length) - 1) * MACRO_GAP_X
+      : 0;
+  const showLeafLabel = leafL1s.length > 0 && multiBranches.length > 0;
+  const leafLabelH = showLeafLabel ? 14 : 0;
+  const leafTotalH =
+    leafRows > 0
+      ? leafLabelH + leafRows * MACRO_NODE_H + Math.max(0, leafRows - 1) * MACRO_GAP_Y
+      : 0;
+
+  const innerW = Math.max(256, branchesSpanW, leafSpanW);
+  const totalW = Math.round(innerW + MACRO_SECTOR_PAD_X * 2);
+
+  let cursorY = MACRO_HERO_H;
+  const hasBody = leafL1s.length > 0 || multiBranches.length > 0;
+  if (hasBody) cursorY += MACRO_SECTION_GAP;
+
+  const leafSectionTop = cursorY;
+  if (leafTotalH > 0) {
+    cursorY += leafTotalH;
+    if (branchesTotalH > 0) cursorY += MACRO_SECTION_GAP;
+  }
+
+  const branchesSectionTop = cursorY;
+  if (branchesTotalH > 0) {
+    cursorY += branchesTotalH;
+  }
+
+  const totalH = Math.round(cursorY + (hasBody ? MACRO_SECTOR_PAD_BOTTOM : 0));
+  const halfW = totalW * 0.5;
+  const halfH = totalH * 0.5;
+
+  const nodeRects: MacroNodeRect[] = [];
+  const branchGroups: MacroBranchGroupBox[] = [];
+
+  // 1. ORIGIN Hero Header (top full width inside sector frame)
+  const rootRelGY = Math.round(MACRO_HERO_H * 0.5 - halfH);
+  positions.set(root.id, { relGX: 0, relGY: rootRelGY });
+  nodeRects.push({
+    id: root.id,
+    relGX: 0,
+    relGY: rootRelGY,
+    w: totalW,
+    h: MACRO_HERO_H,
+    kind: 'root-hero',
+    depth: 0,
+    childCount: l1Ids.length,
+  });
+
+  // 2. Direct L1 leaf chips
+  const leafStripY = showLeafLabel ? Math.round(leafSectionTop + 8 - halfH) : null;
+  if (leafL1s.length > 0) {
+    const startX = -halfW + MACRO_SECTOR_PAD_X;
+    const startY = leafSectionTop + leafLabelH;
+    leafL1s.forEach((id, idx) => {
+      const r = Math.floor(idx / leafCols);
+      const c = idx % leafCols;
+      const cx = Math.round(startX + c * (leafChipW + MACRO_GAP_X) + leafChipW * 0.5);
+      const cy = Math.round(startY + r * (MACRO_NODE_H + MACRO_GAP_Y) + MACRO_NODE_H * 0.5 - halfH);
+      positions.set(id, { relGX: cx, relGY: cy });
+      nodeRects.push({
+        id,
+        relGX: cx,
+        relGY: cy,
+        w: leafChipW,
+        h: MACRO_NODE_H,
+        kind: 'leaf-chip',
+        depth: 1,
+        childCount: 0,
+      });
     });
   }
 
-  const w = Math.max(260, Math.round(gridSpanW + MACRO_PAD_X * 2));
-  const h = Math.max(116, Math.round(maxY - minY + MACRO_NODE_H + MACRO_PAD_Y * 2));
-  return { w, h, positions };
+  // 3. Multi-node L1 branch sub-panels + clickable branch headers + descendant chips
+  if (placedPanels.length > 0) {
+    const panelBlockStartX = -branchesSpanW * 0.5;
+    for (const { branch, col, yOffset } of placedPanels) {
+      const px = panelBlockStartX + col * (panelW + MACRO_PANEL_GAP_X);
+      const py = branchesSectionTop + yOffset - halfH;
+      branchGroups.push({
+        branchId: branch.id,
+        x: Math.round(px),
+        y: Math.round(py),
+        w: panelW,
+        h: branch.h,
+        descendantCount: branch.descendants.length,
+      });
+
+      const headCX = Math.round(px + panelW * 0.5);
+      const headCY = Math.round(py + MACRO_BRANCH_HEAD_H * 0.5);
+      positions.set(branch.id, { relGX: headCX, relGY: headCY });
+      nodeRects.push({
+        id: branch.id,
+        relGX: headCX,
+        relGY: headCY,
+        w: panelW,
+        h: MACRO_BRANCH_HEAD_H,
+        kind: 'branch-head',
+        depth: 1,
+        childCount: branch.descendants.length,
+      });
+
+      const bodyStartX = px + MACRO_PANEL_PAD_X;
+      const bodyStartY = py + MACRO_BRANCH_HEAD_H + MACRO_PANEL_PAD_Y;
+      branch.descendants.forEach((desc, idx) => {
+        const r = Math.floor(idx / chipColsPerPanel);
+        const c = idx % chipColsPerPanel;
+        const cx = Math.round(bodyStartX + c * (chipW + MACRO_GAP_X) + chipW * 0.5);
+        const cy = Math.round(bodyStartY + r * (MACRO_NODE_H + MACRO_GAP_Y) + MACRO_NODE_H * 0.5);
+        positions.set(desc.id, { relGX: cx, relGY: cy });
+        nodeRects.push({
+          id: desc.id,
+          relGX: cx,
+          relGY: cy,
+          w: chipW,
+          h: MACRO_NODE_H,
+          kind: 'chip',
+          depth: desc.depth,
+          childCount: (childrenByParent.get(desc.id) ?? []).length,
+        });
+      });
+    }
+  }
+
+  return { w: totalW, h: totalH, positions, nodeRects, branchGroups, leafStripY };
 }
 
 export interface ClusterPositionTarget {
@@ -1719,20 +1930,21 @@ export function computeGlobalLayoutTargets(
       curX += w + gapX;
     }
 
-    const rowCenterY: number[] = [];
+    const rowTopY: number[] = [];
     let curY = 66;
     for (let r = 0; r < rows; r++) {
       const h = rowH[r] ?? COLLAPSED_CLUSTER_H;
-      rowCenterY.push(curY + h * 0.5);
+      rowTopY.push(curY);
       curY += h + gapY;
     }
 
     sorted.forEach((cl, i) => {
       const c = i % cols;
       const r = Math.floor(i / cols);
+      const ownH = cl.collapsed ? COLLAPSED_CLUSTER_H : cl.h + 24;
       targets.set(cl.id, {
         tx: colCenterX[c] ?? 180,
-        ty: rowCenterY[r] ?? 120,
+        ty: (rowTopY[r] ?? 66) + ownH * 0.5,
       });
     });
     return targets;

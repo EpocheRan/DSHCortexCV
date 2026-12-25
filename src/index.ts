@@ -93,7 +93,9 @@ export {
   type CameraFitResult,
   type ClusterPositionTarget,
   type FractalLOD,
+  type MacroBranchGroupBox,
   type MacroClusterGeometry,
+  type MacroNodeRect,
   type Point2D,
 } from './core/layout.js';
 

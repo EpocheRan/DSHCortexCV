@@ -3,10 +3,9 @@ import type { SectorCluster } from '../contracts/graph.schema.js';
 import {
   COLLAPSED_CLUSTER_H,
   COLLAPSED_CLUSTER_W,
-  MACRO_NODE_H,
-  MACRO_NODE_W,
   computeAutoFitCamera,
   computeGlobalLayoutTargets,
+  computeMacroClusterGeometry,
   type ClusterPositionTarget,
 } from '../core/layout.js';
 import type { CortexStore } from '../core/store.js';
@@ -767,83 +766,150 @@ export class MacroArrayView implements GlobalOpticSource {
         continue;
       }
 
-      // Expanded sector envelope + internal 45° circuits + nodes
-      const w = cl.w;
-      const h = cl.h;
+      // Expanded sector: clean industrial editorial card with integrated ORIGIN hero + branch-grouped blocks
+      const geom = computeMacroClusterGeometry(cNodes, cl.rootId);
+      const w = geom.w;
+      const h = geom.h;
       const x0 = pos.cx - w * 0.5;
       const y0 = pos.cy - h * 0.5;
-      const borderCol = isSignalLost
+      const accentCol = isSignalLost
         ? '#ff334b'
         : isCurCluster
           ? '#c8ff00'
           : brCnt > 0
             ? '#ff881a'
             : '#2ce6a8';
+      const frameStroke = isSignalLost
+        ? 'rgba(255, 51, 75, 0.72)'
+        : isCurCluster
+          ? 'rgba(200, 255, 0, 0.52)'
+          : '#1c2b38';
       const innerParts: string[] = [
         `<g class="gl-sector-g" data-cid="${escapeHtml(cl.id)}" opacity="${dimOp}">`,
-        `<rect x="${x0.toFixed(1)}" y="${y0.toFixed(1)}" width="${w}" height="${h}" fill="${isSignalLost ? 'rgba(22, 8, 12, 0.92)' : 'rgba(7, 13, 19, 0.92)'}" stroke="${borderCol}" stroke-width="${isCurCluster || isSignalLost ? 1.8 : 1.1}" stroke-dasharray="${isSignalLost ? '6 4' : '14 3'}"/>`,
-        `<rect x="${x0.toFixed(1)}" y="${(y0 - 22).toFixed(1)}" width="${w}" height="22" fill="${isSignalLost ? '#1c0a0f' : '#0d161f'}" stroke="${borderCol}" stroke-width="1"/>`,
-        `<text x="${(x0 + 8).toFixed(1)}" y="${(y0 - 7.5).toFixed(1)}" font-family="JetBrains Mono, monospace" font-size="9" font-weight="900" fill="${borderCol}">${escapeHtml(cl.code)} // ${escapeHtml(cl.shortName)} (${cNodes.length}N)${isSignalLost ? ' · 丢失信号' : ''}</text>`,
-        `<g data-interactive="1" data-gl-fold="${escapeHtml(cl.id)}" data-probe="封装 ${escapeHtml(cl.code)} 为记忆卡匣" style="cursor:pointer;">
-           <rect x="${(x0 + w - 66).toFixed(1)}" y="${(y0 - 19).toFixed(1)}" width="36" height="16" fill="#060a0e" stroke="${borderCol}" stroke-width="0.9"/>
-           <text x="${(x0 + w - 48).toFixed(1)}" y="${(y0 - 8).toFixed(1)}" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="8" font-weight="900" fill="#e8ece6">[−]</text>
-         </g>`,
-        `<g data-interactive="1" data-gl-del-req="${escapeHtml(cl.id)}" data-probe="删除扇区 ${escapeHtml(cl.code)}" style="cursor:pointer;">
-           <rect x="${(x0 + w - 26).toFixed(1)}" y="${(y0 - 19).toFixed(1)}" width="22" height="16" fill="#18080c" stroke="#ff334b" stroke-width="0.9"/>
-           <text x="${(x0 + w - 15).toFixed(1)}" y="${(y0 - 8).toFixed(1)}" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="9" font-weight="900" fill="#ff334b">×</text>
-         </g>`,
+        `<rect x="${x0.toFixed(1)}" y="${y0.toFixed(1)}" width="${w}" height="${h}" rx="2" fill="${isSignalLost ? 'rgba(22, 9, 13, 0.96)' : 'rgba(8, 14, 20, 0.96)'}" stroke="${frameStroke}" stroke-width="${isCurCluster || isSignalLost ? 1.4 : 1}"/>`,
+        `<rect x="${x0.toFixed(1)}" y="${y0.toFixed(1)}" width="${w}" height="2.2" fill="${accentCol}"/>`,
       ];
 
-      // Node-first macro sector display: omit intra-sector wires so node cards stay crisp and uncluttered
-      for (const n of cNodes) {
-        const ngx = pos.cx + n.relGX;
-        const ngy = pos.cy + n.relGY;
+      // Optional eyebrow above standalone L1 leaf chips
+      if (geom.leafStripY !== null && !beaconMode) {
+        innerParts.push(
+          `<text x="${(x0 + 16).toFixed(1)}" y="${(pos.cy + geom.leafStripY).toFixed(1)}" font-family="JetBrains Mono, monospace" font-size="7.4" font-weight="800" fill="#5b7285" letter-spacing="0.4">L1 // 独立分支</text>`,
+        );
+      }
+
+      // Recessed branch sub-panel frames (drawn beneath branch headers & chips)
+      for (const grp of geom.branchGroups) {
+        const gx = pos.cx + grp.x;
+        const gy = pos.cy + grp.y;
+        innerParts.push(
+          `<rect x="${gx.toFixed(1)}" y="${gy.toFixed(1)}" width="${grp.w}" height="${grp.h}" rx="2" fill="#0b131b" stroke="#172531" stroke-width="1"/>`,
+          `<rect x="${gx.toFixed(1)}" y="${gy.toFixed(1)}" width="2" height="${grp.h}" fill="#23574c"/>`,
+        );
+      }
+
+      // Render integrated ORIGIN hero, branch headers, and compact single-line node chips
+      for (const rect of geom.nodeRects) {
+        const n = this.store.getNode(rect.id);
+        if (!n) continue;
+        const ngx = pos.cx + rect.relGX;
+        const ngy = pos.cy + rect.relGY;
+        const nx0 = ngx - rect.w * 0.5;
+        const ny0 = ngy - rect.h * 0.5;
         const isSel = n.id === this.selectedNodeId;
         const isAct = n.id === activeNode.id;
         const m = this.store.getNodeMetrics(n.id);
-        const nw = MACRO_NODE_W;
-        const nh = MACRO_NODE_H;
-        const nx0 = ngx - nw * 0.5;
-        const ny0 = ngy - nh * 0.5;
-        let baseFill = '#0b131b';
-        let fill = '#0b131b';
-        let stroke = '#2ce6a8';
-        let txt = '#e8ece6';
-        let sub = '#2ce6a8';
-        if (isAct) {
-          baseFill = '#c8ff00';
-          fill = 'url(#gAcidScan)';
-          stroke = '#c8ff00';
-          txt = '#050804';
-          sub = '#1c2400';
-        } else if (n.isRoot) {
-          baseFill = '#e8ece6';
-          fill = 'url(#gBoneScan)';
-          stroke = '#e8ece6';
-          txt = '#05080b';
-          sub = '#2b353d';
-        } else if (m.ephemeral) {
-          baseFill = '#18080c';
-          fill = '#18080c';
-          stroke = '#ff334b';
-          txt = '#ffd0d6';
-          sub = '#ff334b';
+        const hasNote = Boolean(n.note && n.note.trim().length > 0);
+
+        if (rect.kind === 'root-hero') {
+          const heroFill = isAct
+            ? '#c8ff00'
+            : isSignalLost
+              ? '#1a0a0f'
+              : '#0e1720';
+          const titleCol = isAct ? '#050804' : isSignalLost ? '#ffd0d6' : '#eff4f8';
+          const metaCol = isAct ? '#2a3600' : isSignalLost ? '#ff6b7d' : '#73899b';
+          const notePillCol = isAct ? '#050804' : '#2ce6a8';
+          const heroTitle =
+            cl.shortName.length > 16 ? `${cl.shortName.slice(0, 16)}…` : cl.shortName;
+          innerParts.push(`
+            <g class="gl-chip-g" data-interactive="1" data-gl-node="${escapeHtml(n.id)}" data-probe="ORIGIN [${escapeHtml(cl.code)} ${escapeHtml(n.id)}] · 单击预览 · 双击迁入根会话" style="cursor:pointer;">
+              <rect x="${(nx0 + 1).toFixed(1)}" y="${(ny0 + 2.2).toFixed(1)}" width="${(rect.w - 2).toFixed(1)}" height="${(rect.h - 2.2).toFixed(1)}" fill="${heroFill}"/>
+              <line x1="${nx0.toFixed(1)}" y1="${(ny0 + rect.h).toFixed(1)}" x2="${(nx0 + rect.w).toFixed(1)}" y2="${(ny0 + rect.h).toFixed(1)}" stroke="${isAct ? '#a3cf00' : '#172531'}" stroke-width="1"/>
+              ${isSel ? `<rect x="${(nx0 + 2).toFixed(1)}" y="${(ny0 + 3).toFixed(1)}" width="${(rect.w - 4).toFixed(1)}" height="${(rect.h - 4).toFixed(1)}" fill="none" stroke="${isAct ? '#050804' : '#c8ff00'}" stroke-width="1.5"/>` : ''}
+              <text x="${(nx0 + 16).toFixed(1)}" y="${(ny0 + 18).toFixed(1)}" font-family="JetBrains Mono, monospace" font-size="7.8" font-weight="800" fill="${metaCol}">${escapeHtml(cl.code)} // ORIGIN · ${cNodes.length} 节点${brCnt > 0 ? ` · ${brCnt} 跨区` : ''}${isSignalLost ? ' · 丢失信号' : ''}</text>
+              ${hasNote ? `<text x="${(nx0 + rect.w - 86).toFixed(1)}" y="${(ny0 + 18).toFixed(1)}" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="7.6" font-weight="900" fill="${notePillCol}">NOTE</text>` : ''}
+              <text x="${(nx0 + 16).toFixed(1)}" y="${(ny0 + 40).toFixed(1)}" font-family="Bahnschrift, PingFang SC, Microsoft YaHei" font-size="16" font-weight="900" fill="${titleCol}">${escapeHtml(heroTitle)}</text>
+            </g>
+            <g class="gl-head-btn" data-interactive="1" data-gl-fold="${escapeHtml(cl.id)}" data-probe="收起 ${escapeHtml(cl.code)} 为记忆卡匣" style="cursor:pointer;">
+              <rect x="${(nx0 + rect.w - 74).toFixed(1)}" y="${(ny0 + 17).toFixed(1)}" width="38" height="20" rx="2" fill="${isAct ? 'rgba(5,8,4,0.16)' : '#121e29'}" stroke="${isAct ? 'rgba(5,8,4,0.4)' : '#243646'}" stroke-width="0.9"/>
+              <text x="${(nx0 + rect.w - 55).toFixed(1)}" y="${(ny0 + 30).toFixed(1)}" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="8.2" font-weight="800" fill="${isAct ? '#050804' : '#b7cad9'}">收起</text>
+            </g>
+            <g class="gl-head-btn is-del" data-interactive="1" data-gl-del-req="${escapeHtml(cl.id)}" data-probe="删除扇区 ${escapeHtml(cl.code)}" style="cursor:pointer;">
+              <rect x="${(nx0 + rect.w - 31).toFixed(1)}" y="${(ny0 + 17).toFixed(1)}" width="20" height="20" rx="2" fill="${isAct ? 'rgba(5,8,4,0.16)' : '#180c10'}" stroke="${isAct ? 'rgba(5,8,4,0.4)' : 'rgba(255,51,75,0.48)'}" stroke-width="0.9"/>
+              <text x="${(nx0 + rect.w - 21).toFixed(1)}" y="${(ny0 + 30.5).toFixed(1)}" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" font-weight="900" fill="${isAct ? '#050804' : '#ff6b7c'}">×</text>
+            </g>
+          `);
+          continue;
         }
 
-        const shortName = n.id.length > 7 ? `${n.id.slice(0, 7)}…` : n.id;
-        const noteTag = n.note && n.note.trim().length > 0 ? ' · NOTE' : '';
+        if (rect.kind === 'branch-head') {
+          const headFill = isAct
+            ? '#c8ff00'
+            : m.ephemeral
+              ? '#1c0b10'
+              : '#101b25';
+          const barCol = isAct ? '#050804' : m.ephemeral ? '#ff334b' : '#2ce6a8';
+          const txtCol = isAct ? '#050804' : m.ephemeral ? '#ffd0d6' : '#ebf2f7';
+          const subCol = isAct ? '#2a3600' : '#6f879a';
+          const maxChars = rect.w >= 260 ? 13 : 8;
+          const labelName = n.id.length > maxChars ? `${n.id.slice(0, maxChars)}…` : n.id;
+          const rightMeta = `${hasNote ? 'NOTE · ' : ''}${rect.childCount + 1}N`;
+          innerParts.push(`
+            <g class="gl-chip-g" data-interactive="1" data-gl-node="${escapeHtml(n.id)}" data-probe="BRANCH [${escapeHtml(cl.code)} · ${escapeHtml(n.code)} ${escapeHtml(n.id)}] · 含 ${rect.childCount} 个下级节点 · 单击预览 · 双击迁入" style="cursor:pointer;">
+              <rect x="${(nx0 + 1).toFixed(1)}" y="${(ny0 + 1).toFixed(1)}" width="${(rect.w - 2).toFixed(1)}" height="${(rect.h - 1).toFixed(1)}" fill="${headFill}"/>
+              <rect x="${nx0.toFixed(1)}" y="${ny0.toFixed(1)}" width="2.5" height="${rect.h}" fill="${barCol}"/>
+              <line x1="${nx0.toFixed(1)}" y1="${(ny0 + rect.h).toFixed(1)}" x2="${(nx0 + rect.w).toFixed(1)}" y2="${(ny0 + rect.h).toFixed(1)}" stroke="#182734" stroke-width="1"/>
+              ${isSel ? `<rect x="${(nx0 + 1).toFixed(1)}" y="${(ny0 + 1).toFixed(1)}" width="${(rect.w - 2).toFixed(1)}" height="${(rect.h - 2).toFixed(1)}" fill="none" stroke="#c8ff00" stroke-width="1.5"/>` : ''}
+              <text x="${(nx0 + 10).toFixed(1)}" y="${(ny0 + 19).toFixed(1)}" font-family="Bahnschrift, PingFang SC, Microsoft YaHei" font-size="12" font-weight="900" fill="${txtCol}">${escapeHtml(labelName)}</text>
+              ${
+                beaconMode
+                  ? ''
+                  : `<text x="${(nx0 + rect.w - 9).toFixed(1)}" y="${(ny0 + 18.5).toFixed(1)}" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="7.6" font-weight="800" fill="${hasNote && !isAct ? '#2ce6a8' : subCol}">${escapeHtml(rightMeta)}</text>`
+              }
+            </g>
+          `);
+          continue;
+        }
+
+        // Compact single-line chip ('chip' or 'leaf-chip')
+        const chipFill = isAct
+          ? '#c8ff00'
+          : m.ephemeral
+            ? '#1a0a0f'
+            : '#0f1822';
+        const chipStroke = isSel
+          ? '#c8ff00'
+          : isAct
+            ? '#c8ff00'
+            : m.ephemeral
+              ? 'rgba(255, 51, 75, 0.48)'
+              : '#1b2b39';
+        const barCol = isAct ? '#050804' : m.ephemeral ? '#ff334b' : '#2ce6a8';
+        const txtCol = isAct ? '#050804' : m.ephemeral ? '#ffd0d6' : '#d6e3ed';
+        const tagCol = isAct ? '#2a3600' : m.ephemeral ? '#ff6b7c' : '#5c7488';
+        const maxChars = rect.w >= 156 ? 8 : 6;
+        const shortName = n.id.length > maxChars ? `${n.id.slice(0, maxChars)}…` : n.id;
+        const rightTag = m.ephemeral ? '0T' : `L${rect.depth}`;
         innerParts.push(`
-          <g data-interactive="1" data-gl-node="${escapeHtml(n.id)}" data-probe="NODE [${escapeHtml(cl.code)} · ${escapeHtml(n.code)} ${escapeHtml(n.id)}] · 单击预览 · 双击迁入会话" style="cursor:pointer;">
-            ${isSel ? `<rect x="${(nx0 - 4).toFixed(1)}" y="${(ny0 - 4).toFixed(1)}" width="${nw + 8}" height="${nh + 8}" fill="none" stroke="#c8ff00" stroke-width="1.8"/>` : ''}
-            <rect x="${nx0.toFixed(1)}" y="${ny0.toFixed(1)}" width="${nw}" height="${nh}" fill="${baseFill}"/>
-            <rect x="${nx0.toFixed(1)}" y="${ny0.toFixed(1)}" width="${nw}" height="${nh}" fill="${fill}" stroke="${stroke}" stroke-width="0.65" stroke-dasharray="${m.ephemeral ? '5 3' : '16 2 6 2'}"/>
-            <path d="M ${nx0.toFixed(1)} ${(ny0 + 14).toFixed(1)} L ${nx0.toFixed(1)} ${ny0.toFixed(1)} L ${(nx0 + 22).toFixed(1)} ${ny0.toFixed(1)} M ${(nx0 + nw - 20).toFixed(1)} ${(ny0 + nh).toFixed(1)} L ${(nx0 + nw).toFixed(1)} ${(ny0 + nh).toFixed(1)} L ${(nx0 + nw).toFixed(1)} ${(ny0 + nh - 14).toFixed(1)}" fill="none" stroke="${stroke}" stroke-width="2.2"/>
+          <g class="gl-chip-g" data-interactive="1" data-gl-node="${escapeHtml(n.id)}" data-probe="NODE [${escapeHtml(cl.code)} · ${escapeHtml(n.code)} ${escapeHtml(n.id)}] · L${rect.depth}${hasNote ? ' · 含笔记' : ''} · 单击预览 · 双击迁入会话" style="cursor:pointer;">
+            <rect class="gl-chip-bg" x="${nx0.toFixed(1)}" y="${ny0.toFixed(1)}" width="${rect.w}" height="${rect.h}" rx="1.5" fill="${chipFill}" stroke="${chipStroke}" stroke-width="${isSel ? 1.5 : 0.9}"/>
+            <rect x="${nx0.toFixed(1)}" y="${(ny0 + 0.5).toFixed(1)}" width="2.4" height="${(rect.h - 1).toFixed(1)}" fill="${barCol}"/>
+            <text x="${(nx0 + 9).toFixed(1)}" y="${(ny0 + 19).toFixed(1)}" font-family="Bahnschrift, PingFang SC, Microsoft YaHei" font-size="11.5" font-weight="800" fill="${txtCol}">${escapeHtml(shortName)}</text>
             ${
               beaconMode
                 ? ''
-                : `<text x="${(nx0 + 8).toFixed(1)}" y="${(ny0 + 13).toFixed(1)}" font-family="JetBrains Mono, monospace" font-size="7.4" font-weight="900" fill="${sub}">${n.isRoot ? '◆ L0' : `L${m.depth}`} · ${m.ephemeral ? '0T' : `${n.userTurns}T`} · ~${m.tokenEstimate}t${noteTag}</text>`
+                : `${hasNote ? `<rect x="${(nx0 + rect.w - 30).toFixed(1)}" y="${(ny0 + 12.5).toFixed(1)}" width="4.5" height="4.5" fill="${isAct ? '#050804' : '#2ce6a8'}"/>` : ''}<text x="${(nx0 + rect.w - 7).toFixed(1)}" y="${(ny0 + 18.5).toFixed(1)}" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="7.4" font-weight="800" fill="${tagCol}">${rightTag}</text>`
             }
-            <text x="${(nx0 + 8).toFixed(1)}" y="${(ny0 + 31.5).toFixed(1)}" font-family="Bahnschrift, PingFang SC, Microsoft YaHei" font-size="13" font-weight="900" fill="${txt}">${escapeHtml(shortName)}</text>
           </g>
         `);
       }

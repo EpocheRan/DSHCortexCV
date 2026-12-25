@@ -838,6 +838,10 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
 }
 .global-graph-svg.has-gl-hover .gl-sector-g:not(.gl-hl) { opacity: 0.24; }
 .global-graph-svg.has-gl-hover .gl-cross-g:not(.gl-hl) { opacity: 0.14; }
+.gl-chip-g:hover .gl-chip-bg { stroke: var(--ch-bio); fill: #152230; }
+.gl-head-btn:hover rect { stroke: var(--ch-bone); }
+.gl-head-btn.is-del:hover rect { fill: var(--ch-decay); stroke: var(--ch-decay); }
+.gl-head-btn.is-del:hover text { fill: #ffffff; }
 .gl-cursor-probe {
   position: absolute; top: 8px; left: 10px; z-index: 10; pointer-events: none;
   background: rgba(5, 9, 13, 0.86); border-left: 2px solid var(--ch-acid);
