@@ -143,6 +143,16 @@ export const HostModelCatalogSchema = Type.Object(
   { additionalProperties: false },
 );
 
+export const SessionConceptCacheSchema = Type.Object(
+  {
+    version: Type.Literal(1),
+    sessionId: Type.String({ minLength: 1, maxLength: 160 }),
+    updatedAt: Type.Integer({ minimum: 0 }),
+    messages: Type.Record(Type.String({ minLength: 1 }), ExtractedConceptListSchema),
+  },
+  { additionalProperties: false },
+);
+
 export type ResponsiveTier = Static<typeof ResponsiveTierSchema>;
 export type MacroTopologyMode = Static<typeof MacroTopologyModeSchema>;
 export type ExtractedConcept = Static<typeof ExtractedConceptSchema>;
@@ -154,6 +164,7 @@ export type CortexSettings = Static<typeof CortexSettingsSchema>;
 export type HostModelCatalogItem = Static<typeof HostModelCatalogItemSchema>;
 export type HostModelProviderGroup = Static<typeof HostModelProviderGroupSchema>;
 export type HostModelCatalog = Static<typeof HostModelCatalogSchema>;
+export type SessionConceptCache = Static<typeof SessionConceptCacheSchema>;
 
 export const DEFAULT_CORTEX_SETTINGS: CortexSettings = {
   version: 1,
@@ -180,6 +191,16 @@ export function assertValidHostModelCatalog(input: unknown): HostModelCatalog {
     .map((err) => `${err.path || '/'}: ${err.message}`)
     .join('; ');
   throw new Error(`HostModelCatalog contract violation: ${issues}`);
+}
+
+export function assertValidSessionConceptCache(input: unknown): SessionConceptCache {
+  if (Value.Check(SessionConceptCacheSchema, input)) {
+    return input;
+  }
+  const issues = [...Value.Errors(SessionConceptCacheSchema, input)]
+    .map((err) => `${err.path || '/'}: ${err.message}`)
+    .join('; ');
+  throw new Error(`SessionConceptCache contract violation: ${issues}`);
 }
 
 export function assertValidExtractedConcepts(input: unknown): ExtractedConcept[] {

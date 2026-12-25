@@ -129,6 +129,21 @@ function tryLoadReact(): ReactLike | null {
 interface HostStateResponse {
   readonly snapshot: HostGraphSnapshot;
   readonly isChildSession: boolean;
+  readonly cachedConcepts?: Record<string, ExtractedConcept[]>;
+}
+
+function parseConceptRecordMap(raw: unknown): Record<string, ExtractedConcept[]> {
+  const out: Record<string, ExtractedConcept[]> = {};
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return out;
+  for (const [mid, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (!mid || !Array.isArray(val)) continue;
+    try {
+      out[mid] = assertValidExtractedConcepts(val);
+    } catch {
+      // Skip malformed entry
+    }
+  }
+  return out;
 }
 
 async function fetchHostState(
@@ -147,11 +162,65 @@ async function fetchHostState(
       ok?: boolean;
       isChildSession?: boolean;
       snapshot?: unknown;
+      cachedConcepts?: unknown;
     };
     if (!data.ok || !data.snapshot) return null;
     return {
       snapshot: assertValidHostGraphSnapshot(data.snapshot),
       isChildSession: data.isChildSession === true,
+      ...(data.cachedConcepts !== undefined
+        ? { cachedConcepts: parseConceptRecordMap(data.cachedConcepts) }
+        : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function fetchHostSessionConceptCache(
+  sessionId: string,
+): Promise<Record<string, ExtractedConcept[]> | null> {
+  if (!sessionId) return null;
+  try {
+    const res = await fetch(CORTEX_API_ROUTE, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'concepts-get', sessionId }),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { ok?: boolean; messages?: unknown };
+    if (!data.ok) return null;
+    return parseConceptRecordMap(data.messages);
+  } catch {
+    return null;
+  }
+}
+
+async function clearHostConceptCache(
+  sessionId?: string,
+): Promise<{ clearedSessions: number; clearedMessages: number } | null> {
+  try {
+    const res = await fetch(CORTEX_API_ROUTE, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(
+        sessionId
+          ? { action: 'concepts-clear', sessionId }
+          : { action: 'concepts-clear', all: true },
+      ),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      ok?: boolean;
+      clearedSessions?: number;
+      clearedMessages?: number;
+    };
+    if (!data.ok) return null;
+    return {
+      clearedSessions: typeof data.clearedSessions === 'number' ? data.clearedSessions : 0,
+      clearedMessages: typeof data.clearedMessages === 'number' ? data.clearedMessages : 0,
     };
   } catch {
     return null;
@@ -505,50 +574,44 @@ export function apply(ctx: DshClientContextLike): void {
     readonly concepts: ExtractedConcept[];
   }
 
-  const EXTRACT_CACHE_STORAGE_KEY = 'cortex-cv:extracted-concepts-v3';
+  // Two-tier concept cache: host disk shards (~/.dsh/cortex-cv/cache/concepts/<sessionId>.json) + 0ms client memory mirror
   const extractedCache = new Map<string, CachedExtractRecord>();
-  const readPersistentStorage = (): Storage | undefined => {
-    try {
-      return globalThis.localStorage ?? globalThis.sessionStorage;
-    } catch {
-      return undefined;
+  const loadedConceptSessions = new Set<string>();
+  const inFlightSessionCacheLoads = new Map<string, Promise<void>>();
+
+  const hydrateSessionConceptsIntoMemory = (
+    sessionId: string,
+    messages: Readonly<Record<string, ExtractedConcept[]>>,
+  ) => {
+    if (!sessionId) return;
+    loadedConceptSessions.add(sessionId);
+    for (const [mid, concepts] of Object.entries(messages)) {
+      extractedCache.set(`${sessionId}:${mid}`, {
+        sessionId,
+        concepts: [...concepts],
+      });
     }
   };
-  try {
-    const raw = readPersistentStorage()?.getItem(EXTRACT_CACHE_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Record<string, unknown>;
-      if (parsed && typeof parsed === 'object') {
-        for (const [k, v] of Object.entries(parsed)) {
-          if (Array.isArray(v)) {
-            extractedCache.set(k, { concepts: v as ExtractedConcept[] });
-          } else if (
-            v &&
-            typeof v === 'object' &&
-            Array.isArray((v as { concepts?: unknown }).concepts)
-          ) {
-            const rec = v as { sessionId?: unknown; concepts: ExtractedConcept[] };
-            extractedCache.set(k, {
-              ...(typeof rec.sessionId === 'string' ? { sessionId: rec.sessionId } : {}),
-              concepts: rec.concepts,
-            });
-          }
-        }
-      }
-    }
-  } catch {
-    // Ignore storage read errors
-  }
 
-  let cacheSaveTimer: ReturnType<typeof setTimeout> | null = null;
-  const flushExtractedCacheToStorage = () => {
-    try {
-      const obj: Record<string, CachedExtractRecord> = {};
-      for (const [k, v] of extractedCache.entries()) obj[k] = v;
-      readPersistentStorage()?.setItem(EXTRACT_CACHE_STORAGE_KEY, JSON.stringify(obj));
-    } catch {
-      // Ignore storage quota errors
+  const ensureSessionConceptCacheLoaded = (sessionId: string): Promise<void> => {
+    if (!sessionId || loadedConceptSessions.has(sessionId)) {
+      return Promise.resolve();
     }
+    const existing = inFlightSessionCacheLoads.get(sessionId);
+    if (existing) return existing;
+    const p = fetchHostSessionConceptCache(sessionId)
+      .then((messages) => {
+        if (messages) {
+          hydrateSessionConceptsIntoMemory(sessionId, messages);
+        } else {
+          loadedConceptSessions.add(sessionId);
+        }
+      })
+      .finally(() => {
+        inFlightSessionCacheLoads.delete(sessionId);
+      });
+    inFlightSessionCacheLoads.set(sessionId, p);
+    return p;
   };
 
   const saveExtractedCache = (
@@ -556,20 +619,11 @@ export function apply(ctx: DshClientContextLike): void {
     list: ExtractedConcept[],
     sessionId?: string,
   ) => {
+    if (sessionId) loadedConceptSessions.add(sessionId);
     extractedCache.set(cacheKey, {
       ...(sessionId ? { sessionId } : {}),
-      concepts: list,
+      concepts: [...list],
     });
-    while (extractedCache.size > 400) {
-      const oldest = extractedCache.keys().next().value;
-      if (oldest === undefined) break;
-      extractedCache.delete(oldest);
-    }
-    if (cacheSaveTimer !== null) clearTimeout(cacheSaveTimer);
-    cacheSaveTimer = setTimeout(() => {
-      cacheSaveTimer = null;
-      flushExtractedCacheToStorage();
-    }, 350);
   };
 
   let extractSettingsRevision = 0;
@@ -585,15 +639,21 @@ export function apply(ctx: DshClientContextLike): void {
     }
   };
 
-  const bumpExtractSettingsRevision = () => {
+  const clearAllExtractedCacheAndRescan = async (): Promise<{
+    clearedSessions: number;
+    clearedMessages: number;
+  }> => {
+    const localCount = extractedCache.size;
     extractSettingsRevision += 1;
     extractedCache.clear();
-    try {
-      readPersistentStorage()?.removeItem(EXTRACT_CACHE_STORAGE_KEY);
-    } catch {
-      // ignore
-    }
+    loadedConceptSessions.clear();
+    inFlightSessionCacheLoads.clear();
+    const hostRes = await clearHostConceptCache(undefined);
     notifyRescanListeners();
+    return {
+      clearedSessions: hostRes?.clearedSessions ?? 0,
+      clearedMessages: hostRes ? hostRes.clearedMessages : localCount,
+    };
   };
 
   const clearSessionExtractedCacheAndRescan = (targetSid?: string) => {
@@ -603,17 +663,15 @@ export function apply(ctx: DshClientContextLike): void {
           extractedCache.delete(k);
         }
       }
+      // Keep marked loaded so we rescan fresh instead of re-reading the shard being deleted
+      loadedConceptSessions.add(targetSid);
       sessionRescanRevision.set(targetSid, (sessionRescanRevision.get(targetSid) ?? 0) + 1);
+      void clearHostConceptCache(targetSid).finally(() => {
+        notifyRescanListeners();
+      });
     } else {
-      extractedCache.clear();
-      extractSettingsRevision += 1;
+      void clearAllExtractedCacheAndRescan();
     }
-    if (cacheSaveTimer !== null) {
-      clearTimeout(cacheSaveTimer);
-      cacheSaveTimer = null;
-    }
-    flushExtractedCacheToStorage();
-    notifyRescanListeners();
   };
 
   const extractingCountBySession = new Map<string, number>();
@@ -707,9 +765,16 @@ export function apply(ctx: DshClientContextLike): void {
     const key = sid ?? '__default__';
     const existing = inflightStateFetches.get(key);
     if (existing) return existing;
-    const p = fetchHostState(sid, title).finally(() => {
-      inflightStateFetches.delete(key);
-    });
+    const p = fetchHostState(sid, title)
+      .then((res) => {
+        if (res && sid && res.cachedConcepts) {
+          hydrateSessionConceptsIntoMemory(sid, res.cachedConcepts);
+        }
+        return res;
+      })
+      .finally(() => {
+        inflightStateFetches.delete(key);
+      });
     inflightStateFetches.set(key, p);
     return p;
   };
@@ -1907,11 +1972,25 @@ export function apply(ctx: DshClientContextLike): void {
         const active = store.getActiveNodeOrNull();
         const cacheKey = `${sid ?? ''}:${msgId}`;
 
-        // Fast-path: if this message was already recognized, reuse cached result directly (0ms, zero LLM call!)
+        // Fast-path: if this message is already in the memory mirror, apply immediately (0ms, zero LLM call!)
         const cached = extractedCache.get(cacheKey);
         if (cached) {
           const merged = mergeWithExistingNodes(cached.concepts, replyText, active?.id);
           domHighlightManager.registerMessage(msgId, msgEls, merged, sid);
+          return;
+        }
+
+        // Hydrate this session's disk shard (~/.dsh/cortex-cv/cache/concepts/<sid>.json) once before considering LLM extraction
+        if (sid && !loadedConceptSessions.has(sid)) {
+          const existingHits = mergeWithExistingNodes([], replyText, active?.id);
+          if (existingHits.length > 0) {
+            domHighlightManager.registerMessage(msgId, msgEls, existingHits, sid);
+          }
+          void ensureSessionConceptCacheLoaded(sid).then(() => {
+            if (!cancelled) {
+              scanAndHighlight(0);
+            }
+          });
           return;
         }
 
@@ -2463,14 +2542,14 @@ export function apply(ctx: DshClientContextLike): void {
       }
     };
 
-    const handleClearCache = () => {
-      const prevCount = extractedCache.size;
-      bumpExtractSettingsRevision();
+    const handleClearCache = async () => {
+      setNotice(null);
+      const res = await clearAllExtractedCacheAndRescan();
       setNotice({
         kind: 'ok',
         text:
-          prevCount > 0
-            ? `已清除全部识词缓存（共 ${prevCount} 条），当前页面将按最新配置重新识别。`
+          res.clearedSessions > 0 || res.clearedMessages > 0
+            ? `已清除全部识词缓存（${res.clearedSessions} 个会话 · ${res.clearedMessages} 条消息），当前页面将按最新配置重新识别。`
             : '当前没有已保存的识词缓存。',
       });
     };
@@ -2742,7 +2821,7 @@ export function apply(ctx: DshClientContextLike): void {
             type: 'button',
             className: 'cv-set-btn',
             disabled: loading,
-            onClick: () => handleClearCache(),
+            onClick: () => void handleClearCache(),
           },
           '清除缓存',
         ),
@@ -2850,7 +2929,6 @@ export function apply(ctx: DshClientContextLike): void {
 
   ctx.effect?.(() => () => {
     unsubscribeStoreNotify();
-    if (cacheSaveTimer !== null) clearTimeout(cacheSaveTimer);
     if (singletonSuspendRafId !== null && singletonDoc?.defaultView?.cancelAnimationFrame) {
       singletonDoc.defaultView.cancelAnimationFrame(singletonSuspendRafId);
       singletonSuspendRafId = null;

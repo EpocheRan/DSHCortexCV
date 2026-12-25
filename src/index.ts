@@ -36,12 +36,14 @@ export {
   HostModelProviderGroupSchema,
   MacroTopologyModeSchema,
   ResponsiveTierSchema,
+  SessionConceptCacheSchema,
   assertValidBridgeEvent,
   assertValidBridgeSuggestions,
   assertValidCortexSettings,
   assertValidExtractedConcepts,
   assertValidHostGraphSnapshot,
   assertValidHostModelCatalog,
+  assertValidSessionConceptCache,
   type BridgeEvent,
   type CortexSettings,
   type CrossSectorBridgeSuggestion,
@@ -53,6 +55,7 @@ export {
   type HostModelProviderGroup,
   type MacroTopologyMode,
   type ResponsiveTier,
+  type SessionConceptCache,
 } from './contracts/bridge.schema.js';
 
 export {
@@ -139,9 +142,19 @@ export {
 
 export {
   loadCortexSettings,
+  resolveCortexDataDir,
   resolveCortexSettingsPath,
   saveCortexSettings,
 } from './host/settings-store.js';
+
+export {
+  clearAllConceptCaches,
+  clearSessionConceptCache,
+  loadSessionConceptCache,
+  resolveConceptCacheDir,
+  resolveSessionConceptCachePath,
+  saveMessageConceptsToCache,
+} from './host/concept-cache-store.js';
 
 export {
   CordisDshHostAdapter,

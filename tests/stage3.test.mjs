@@ -10,14 +10,20 @@ import {
   CortexStore,
   TREE_LEVEL_H,
   TREE_SLOT_W,
+  clearAllConceptCaches,
+  clearSessionConceptCache,
   computeTidyClusterLayout,
   createCortexHostController,
   createEmptyWorkspace,
   createSeedWorkspace,
   fallbackExtractConcepts,
   isValidDomainTerm,
+  loadCortexSettings,
+  loadSessionConceptCache,
   renderHighlightedTextHtml,
+  resolveSessionConceptCachePath,
   runConceptExtractPrompt,
+  saveMessageConceptsToCache,
   segmentHighlightedText,
 } from '../dist/index.js';
 
@@ -460,5 +466,96 @@ test('Stage 3: host CORTEX settings persist and route semantic extraction to sel
     assert.ok(offlineOut.concepts.some((c) => c.term === '事件视界'));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Stage 3: ~/.dsh/cortex-cv/ directory auto-migrates legacy settings and shards concept cache per session', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-global-dir-'));
+  const dataDir = path.join(tmpRoot, 'cortex-cv');
+  const legacySettingsPath = path.join(tmpRoot, 'cortex-cv-settings.json');
+
+  try {
+    // 1. Legacy settings file auto-migrates into <dataDir>/settings.json and removes legacy file
+    fs.writeFileSync(
+      legacySettingsPath,
+      JSON.stringify({
+        version: 1,
+        extractLlmMode: 'custom',
+        extractProvider: 'deepseek-official',
+        extractModel: 'deepseek-flash',
+        extractReasoningEffort: 'low',
+        maxConceptsPerMessage: 8,
+        strictDomainFilter: true,
+      }),
+      'utf8',
+    );
+    const migrated = await loadCortexSettings(undefined, dataDir, legacySettingsPath);
+    assert.equal(migrated.extractProvider, 'deepseek-official');
+    assert.equal(migrated.extractModel, 'deepseek-flash');
+    assert.equal(fs.existsSync(path.join(dataDir, 'settings.json')), true);
+    assert.equal(fs.existsSync(legacySettingsPath), false);
+
+    // 2. Concurrent writes to same session shard do not clobber each other
+    await Promise.all([
+      saveMessageConceptsToCache(
+        'session-alpha',
+        'msg-1',
+        [{ term: '青贮发酵', reason: '厌氧发酵核心工艺' }],
+        dataDir,
+      ),
+      saveMessageConceptsToCache(
+        'session-alpha',
+        'msg-2',
+        [{ term: '反刍动物', reason: '粗饲料消化生理' }],
+        dataDir,
+      ),
+      saveMessageConceptsToCache(
+        'session-beta',
+        'msg-9',
+        [{ term: '霍金辐射', reason: '视界量子涨落' }],
+        dataDir,
+      ),
+    ]);
+
+    const alphaShard = await loadSessionConceptCache('session-alpha', dataDir);
+    assert.deepEqual(alphaShard['msg-1']?.map((c) => c.term), ['青贮发酵']);
+    assert.deepEqual(alphaShard['msg-2']?.map((c) => c.term), ['反刍动物']);
+    assert.equal(fs.existsSync(resolveSessionConceptCachePath('session-alpha', dataDir)), true);
+
+    // 3. Clearing a single session shard leaves other sessions intact
+    const removedAlpha = await clearSessionConceptCache('session-alpha', dataDir);
+    assert.equal(removedAlpha, true);
+    assert.deepEqual(await loadSessionConceptCache('session-alpha', dataDir), {});
+    const betaShard = await loadSessionConceptCache('session-beta', dataDir);
+    assert.deepEqual(betaShard['msg-9']?.map((c) => c.term), ['霍金辐射']);
+
+    // 4. Clearing all concept caches never touches settings.json
+    const clearedAll = await clearAllConceptCaches(dataDir);
+    assert.equal(clearedAll.clearedSessions, 1);
+    assert.equal(clearedAll.clearedMessages, 1);
+    assert.equal(fs.existsSync(path.join(dataDir, 'settings.json')), true);
+
+    // 5. Host controller persists extracted concepts into shard and cleans shard on archiveSessions
+    const adapter = new CordisDshHostAdapter({ get: () => undefined }, tmpRoot);
+    const ctrl = createCortexHostController(adapter, { dataDir });
+    await ctrl.saveSettings({
+      version: 1,
+      extractLlmMode: 'offline',
+      maxConceptsPerMessage: 6,
+      strictDomainFilter: true,
+    });
+    await ctrl.extractConceptsForReply({
+      sessionId: 'session-gamma',
+      nodeId: 'unassigned',
+      messageId: 'msg-g1',
+      assistantReply: '在事件视界附近，霍金辐射揭示了黑洞信息悖论。',
+    });
+    const gammaCached = await ctrl.getSessionCachedConcepts('session-gamma');
+    assert.ok((gammaCached['msg-g1']?.length ?? 0) >= 2);
+
+    await ctrl.archiveSessions(['session-gamma']);
+    assert.deepEqual(await ctrl.getSessionCachedConcepts('session-gamma'), {});
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

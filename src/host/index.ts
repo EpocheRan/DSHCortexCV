@@ -29,12 +29,19 @@ import {
   type DshSessionHostAdapter,
   type LlmRouteOverride,
 } from './session-adapter.js';
+import {
+  clearAllConceptCaches,
+  clearSessionConceptCache,
+  loadSessionConceptCache,
+  saveMessageConceptsToCache,
+} from './concept-cache-store.js';
 import { loadCortexSettings, saveCortexSettings } from './settings-store.js';
 
 export const CORTEX_API_ROUTE = '/api/cortex-cv';
 
 export interface CortexHostConfig {
   readonly workspaceRoot?: string;
+  readonly dataDir?: string;
   readonly settingsPath?: string;
 }
 
@@ -102,16 +109,21 @@ export interface CortexHostController {
     snapshot: HostGraphSnapshot;
   }>;
   extractConceptsForReply(params: {
+    sessionId?: string;
     nodeId: string;
     messageId: string;
     assistantReply: string;
   }): Promise<ConceptExtractOutput>;
+  getSessionCachedConcepts(sessionId: string): Promise<Record<string, ExtractedConcept[]>>;
+  clearConceptCache(
+    sessionId?: string,
+  ): Promise<{ clearedSessions: number; clearedMessages: number }>;
   suggestCrossSectorBridges(nodeId: string): Promise<CrossSectorBridgeOutput>;
 }
 
 export function createCortexHostController(
   adapter: DshSessionHostAdapter,
-  options: { readonly settingsPath?: string } = {},
+  options: { readonly dataDir?: string; readonly settingsPath?: string } = {},
 ): CortexHostController {
   let storePromise: Promise<CortexStore> | null = null;
 
@@ -187,7 +199,7 @@ export function createCortexHostController(
 
     async getSettings() {
       const [settings, catalog] = await Promise.all([
-        loadCortexSettings(options.settingsPath),
+        loadCortexSettings(options.settingsPath, options.dataDir),
         adapter.listAvailableModels(),
       ]);
       const effectiveSelection = await resolveEffectiveSelection(settings, catalog);
@@ -195,7 +207,7 @@ export function createCortexHostController(
     },
 
     async saveSettings(next) {
-      const saved = await saveCortexSettings(next, options.settingsPath);
+      const saved = await saveCortexSettings(next, options.settingsPath, options.dataDir);
       const effectiveSelection = await resolveEffectiveSelection(saved);
       return { settings: saved, effectiveSelection };
     },
@@ -203,7 +215,7 @@ export function createCortexHostController(
     async testExtractLlm(draft, sampleText) {
       const settings = draft
         ? assertValidCortexSettings(draft)
-        : await loadCortexSettings(options.settingsPath);
+        : await loadCortexSettings(options.settingsPath, options.dataDir);
       const effective = await resolveEffectiveSelection(settings);
       const text =
         sampleText && sampleText.trim().length >= 12
@@ -305,6 +317,9 @@ export function createCortexHostController(
         return { deleted: false, archivedSessionIds: [], snapshot: buildSnapshot(store) };
       }
       const archivedSessionIds = await adapter.archiveSessions(removed.childSessionIds);
+      await Promise.all(
+        removed.childSessionIds.map((sid) => clearSessionConceptCache(sid, options.dataDir)),
+      );
       const updated = store.getSnapshot();
       await adapter.persistSnapshot(updated.graph, updated.transcripts);
       return {
@@ -315,7 +330,11 @@ export function createCortexHostController(
     },
 
     async archiveSessions(sessionIds) {
-      return adapter.archiveSessions(sessionIds);
+      const archived = await adapter.archiveSessions(sessionIds);
+      await Promise.all(
+        sessionIds.map((sid) => clearSessionConceptCache(sid, options.dataDir)),
+      );
+      return archived;
     },
 
     async handleExternalSessionArchived(sessionId) {
@@ -325,6 +344,11 @@ export function createCortexHostController(
         return { archivedChildSessionIds: [] };
       }
       const archivedChildSessionIds = await adapter.archiveSessions(hit.childSessionIds);
+      await Promise.all(
+        [sessionId, ...hit.childSessionIds].map((sid) =>
+          clearSessionConceptCache(sid, options.dataDir),
+        ),
+      );
       const updated = store.getSnapshot();
       await adapter.persistSnapshot(updated.graph, updated.transcripts);
       return {
@@ -410,10 +434,10 @@ export function createCortexHostController(
       };
     },
 
-    async extractConceptsForReply({ nodeId, messageId, assistantReply }) {
+    async extractConceptsForReply({ sessionId, nodeId, messageId, assistantReply }) {
       const [store, settings] = await Promise.all([
         ensureStore(),
-        loadCortexSettings(options.settingsPath),
+        loadCortexSettings(options.settingsPath, options.dataDir),
       ]);
       const node = store.getNode(nodeId) ?? store.getActiveNodeOrNull();
       const cluster = node ? store.getCluster(node.cluster) : undefined;
@@ -429,12 +453,38 @@ export function createCortexHostController(
         },
         resolveExtractInvoker(settings),
       );
+      const cacheSessionId = sessionId?.trim() || node?.sessionId;
+      if (cacheSessionId && !cacheSessionId.startsWith('sess-') && messageId.trim()) {
+        await saveMessageConceptsToCache(
+          cacheSessionId,
+          messageId,
+          output.concepts,
+          options.dataDir,
+        );
+      }
       if (node) {
         store.attachAssistantConcepts(node.id, messageId, output.concepts);
         const { graph, transcripts } = store.getSnapshot();
         await adapter.persistSnapshot(graph, transcripts);
       }
       return output;
+    },
+
+    async getSessionCachedConcepts(sessionId) {
+      return loadSessionConceptCache(sessionId, options.dataDir);
+    },
+
+    async clearConceptCache(sessionId) {
+      if (sessionId && sessionId.trim().length > 0) {
+        const existing = await loadSessionConceptCache(sessionId, options.dataDir);
+        const msgCount = Object.keys(existing).length;
+        const removed = await clearSessionConceptCache(sessionId, options.dataDir);
+        return {
+          clearedSessions: removed ? 1 : 0,
+          clearedMessages: removed ? msgCount : 0,
+        };
+      }
+      return clearAllConceptCaches(options.dataDir);
     },
 
     async suggestCrossSectorBridges(nodeId) {
@@ -594,6 +644,7 @@ export function apply(
     const existing = controllersByRoot.get(root);
     if (existing) return existing;
     const ctrl = createCortexHostController(new CordisDshHostAdapter(ctx, root), {
+      ...(config?.dataDir ? { dataDir: config.dataDir } : {}),
       ...(config?.settingsPath ? { settingsPath: config.settingsPath } : {}),
     });
     controllersByRoot.set(root, ctrl);
@@ -631,16 +682,34 @@ export function apply(
           try {
             switch (body.action) {
               case 'state': {
-                const snapshot = await ctrl.getSnapshot({
-                  ...(sessionId ? { sessionId } : {}),
-                  ...(meta.title ? { title: meta.title } : {}),
-                });
+                const [snapshot, cachedConcepts] = await Promise.all([
+                  ctrl.getSnapshot({
+                    ...(sessionId ? { sessionId } : {}),
+                    ...(meta.title ? { title: meta.title } : {}),
+                  }),
+                  sessionId
+                    ? ctrl.getSessionCachedConcepts(sessionId)
+                    : Promise.resolve<Record<string, ExtractedConcept[]>>({}),
+                ]);
                 return jsonResponse({
                   ok: true,
                   workspaceRoot: meta.root,
                   isChildSession: meta.isChildSession,
                   snapshot,
+                  cachedConcepts,
                 });
+              }
+              case 'concepts-get': {
+                if (!sessionId) {
+                  return jsonResponse({ ok: true, sessionId: '', messages: {} });
+                }
+                const messages = await ctrl.getSessionCachedConcepts(sessionId);
+                return jsonResponse({ ok: true, sessionId, messages });
+              }
+              case 'concepts-clear': {
+                const clearAll = body.all === true || !sessionId;
+                const cleared = await ctrl.clearConceptCache(clearAll ? undefined : sessionId);
+                return jsonResponse({ ok: true, ...cleared });
               }
               case 'reset': {
                 const snapshot = await ctrl.resetWorkspace();
@@ -770,6 +839,7 @@ export function apply(
                 const assistantReply =
                   typeof body.assistantReply === 'string' ? body.assistantReply : '';
                 const result = await ctrl.extractConceptsForReply({
+                  ...(sessionId ? { sessionId } : {}),
                   nodeId,
                   messageId,
                   assistantReply,

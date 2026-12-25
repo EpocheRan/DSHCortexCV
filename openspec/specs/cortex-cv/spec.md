@@ -130,7 +130,7 @@
 - **THEN** 系统移除该节点及其全部下属分支，立即自动返回并激活其上一级父节点（并切换 DSH 主会话至该上一级分支且保持右侧监视腔聚焦），同时在图谱落盘后同步归档被切除的子会话
 
 ### Requirement: 高精度领域概念提取与 DSH 设置页宿主 LLM 路由配置
-系统 SHALL 在 DSH 原生设置中挂载独立 `CORTEX.CV` 设置页（`settings.section` 与 `settings.section.icon`），支持选择语义提取宿主 LLM（`follow-default`、`custom` 指定 `provider/model` 或 `offline`）并持久化配置；语义提取 MUST 充分预留最大输出额度并在进行中于画词开关展示旋转加载态，已识别完成的页面结果 MUST 持久缓存复用，仅在重新开关画词或手动清除缓存时重新识别。
+系统 SHALL 在 DSH 原生设置中挂载独立 `CORTEX.CV` 设置页（`settings.section` 与 `settings.section.icon`），并将全局配置与按会话分片的识词缓存统一持久化在 `~/.dsh/cortex-cv/`（`settings.json` 与 `cache/concepts/<sessionId>.json`）；语义提取 MUST 预留最大输出额度并在进行中于画词开关展示旋转加载态，已识别结果 MUST 经宿主磁盘分片与前端内存两级缓存复用，仅在重新开关画词或手动清除缓存时重新识别。
 
 #### Scenario: 用户在 DSH 设置中指定宿主快模型用于 CORTEX 语义提取
 - **WHEN** 用户打开 DSH 设置 → `CORTEX.CV`，将提取引擎切换为 `custom` 并选中宿主目录中的指定 `provider` 与 `model` 后点击保存
