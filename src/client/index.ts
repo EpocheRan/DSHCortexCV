@@ -2454,14 +2454,25 @@ export function apply(ctx: DshClientContextLike): void {
       if (saved) {
         setSettings(saved.settings);
         setEffective(saved.effectiveSelection);
-        bumpExtractSettingsRevision();
         setNotice({
           kind: 'ok',
-          text: '配置已保存并生效，已清空旧识词缓存，当前会话正文将按新引擎重新识别。',
+          text: '配置已保存并生效（已有页面的识词缓存已保留；如需重识历史页面，请点击「清除缓存」）。',
         });
       } else {
         setNotice({ kind: 'err', text: '保存失败，请检查宿主连接后重试。' });
       }
+    };
+
+    const handleClearCache = () => {
+      const prevCount = extractedCache.size;
+      bumpExtractSettingsRevision();
+      setNotice({
+        kind: 'ok',
+        text:
+          prevCount > 0
+            ? `已清除全部识词缓存（共 ${prevCount} 条），当前页面将按最新配置重新识别。`
+            : '当前没有已保存的识词缓存。',
+      });
     };
 
     const handleTest = async () => {
@@ -2723,7 +2734,17 @@ export function apply(ctx: DshClientContextLike): void {
             disabled: saving || loading,
             onClick: () => void handleSave(),
           },
-          saving ? '保存中…' : '保存并重新识词',
+          saving ? '保存中…' : '保存',
+        ),
+        React.createElement(
+          'button',
+          {
+            type: 'button',
+            className: 'cv-set-btn',
+            disabled: loading,
+            onClick: () => handleClearCache(),
+          },
+          '清除缓存',
         ),
         React.createElement(
           'button',
