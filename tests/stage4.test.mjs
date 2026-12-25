@@ -15,6 +15,7 @@ import {
   computeFractalLOD,
   computeGlobalLayoutTargets,
   computeOpticFrameIntervalMs,
+  computeZ1SilhouetteRects,
   createCortexHostController,
   createSeedWorkspace,
   isMacroBeaconMode,
@@ -245,4 +246,52 @@ test('Stage 4: large-graph O(1) store indexes, compact zoom LOD SVG reduction, a
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('Stage 4: Z-1 parallax background silhouettes scale uniformly with zoom and never overlap', () => {
+  const clusters = [
+    {
+      id: 'c1',
+      nodes: [
+        { lx: 0, ly: 0, isRoot: true },
+        { lx: -164, ly: 128, isRoot: false },
+        { lx: 0, ly: 128, isRoot: false },
+        { lx: 164, ly: 128, isRoot: false },
+      ],
+    },
+    {
+      id: 'c2',
+      nodes: [
+        { lx: 220, ly: 86, isRoot: true },
+        { lx: 138, ly: 214, isRoot: false },
+        { lx: 302, ly: 214, isRoot: false },
+      ],
+    },
+  ];
+
+  const zoomLevels = [0.38, 0.55, 1.0, 1.8, 2.8];
+  const widthsAtK = [];
+  for (const k of zoomLevels) {
+    const rects = computeZ1SilhouetteRects(clusters, 6000, 4000, 120, -80, k);
+    assert.equal(rects.length, 7);
+    widthsAtK.push(rects[1].w);
+
+    // Every pair of silhouette rectangles must maintain strict zero overlap at every zoom level
+    for (let i = 0; i < rects.length; i++) {
+      for (let j = i + 1; j < rects.length; j++) {
+        const a = rects[i];
+        const b = rects[j];
+        const overlapX = a.x < b.x + b.w - 0.5 && a.x + a.w > b.x + 0.5;
+        const overlapY = a.y < b.y + b.h - 0.5 && a.y + a.h > b.y + 0.5;
+        assert.equal(
+          overlapX && overlapY,
+          false,
+          `Z-1 silhouette overlap detected at k=${k} between rect ${i} and ${j}`,
+        );
+      }
+    }
+  }
+
+  // Card dimensions must scale strictly linearly with zoom k
+  assert.ok(Math.abs(widthsAtK[4] / widthsAtK[0] - 2.8 / 0.38) < 1e-6);
 });

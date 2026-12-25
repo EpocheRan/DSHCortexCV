@@ -243,7 +243,10 @@ export {
   IDLE_FRAME_INTERVAL_MS,
   OpticalFieldEngine,
   computeOpticFrameIntervalMs,
+  computeZ1SilhouetteRects,
   type GlobalOpticSource,
+  type Z1SilhouetteClusterInput,
+  type Z1SilhouetteRect,
 } from './ui/optical-field.js';
 
 export {

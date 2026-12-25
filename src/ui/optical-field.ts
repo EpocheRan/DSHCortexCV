@@ -26,6 +26,93 @@ export function computeOpticFrameIntervalMs(params: {
   return params.isHot ? HOT_FRAME_INTERVAL_MS : IDLE_FRAME_INTERVAL_MS;
 }
 
+export interface Z1SilhouetteClusterInput {
+  readonly id: string;
+  readonly nodes: readonly { readonly lx: number; readonly ly: number; readonly isRoot: boolean }[];
+}
+
+export interface Z1SilhouetteRect {
+  readonly x: number;
+  readonly y: number;
+  readonly w: number;
+  readonly h: number;
+}
+
+/**
+ * Projects Z-1 parallax neighbor cluster silhouettes using a single uniform scale (`0.52 * effK`)
+ * for both positions and card sizes, and packs multi-cluster layouts side-by-side in Z-1 world space
+ * so sibling cards and adjacent sectors never collide or distort at any zoom level.
+ */
+export function computeZ1SilhouetteRects(
+  clusters: readonly Z1SilhouetteClusterInput[],
+  cssW: number,
+  cssH: number,
+  vpTx: number,
+  vpTy: number,
+  effK: number,
+): Z1SilhouetteRect[] {
+  const z1K = 0.52 * Math.max(0.1, effK);
+  const layouts: {
+    nodes: readonly { readonly lx: number; readonly ly: number; readonly isRoot: boolean }[];
+    cx: number;
+    cy: number;
+    width: number;
+  }[] = [];
+
+  for (const cl of clusters) {
+    if (cl.nodes.length === 0) continue;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const n of cl.nodes) {
+      const hw = (n.isRoot ? 138 : 126) * 0.5;
+      const hh = (n.isRoot ? 52 : 46) * 0.5;
+      if (n.lx - hw < minX) minX = n.lx - hw;
+      if (n.lx + hw > maxX) maxX = n.lx + hw;
+      if (n.ly - hh < minY) minY = n.ly - hh;
+      if (n.ly + hh > maxY) maxY = n.ly + hh;
+    }
+    layouts.push({
+      nodes: cl.nodes,
+      cx: (minX + maxX) * 0.5,
+      cy: (minY + maxY) * 0.5,
+      width: Math.max(138, maxX - minX),
+    });
+  }
+
+  if (layouts.length === 0) return [];
+
+  const clusterGap = 180;
+  let totalW = clusterGap * (layouts.length - 1);
+  for (const l of layouts) totalW += l.width;
+
+  const rects: Z1SilhouetteRect[] = [];
+  const originX = cssW * 0.5 + vpTx * 0.36;
+  const originY = cssH * 0.5 + vpTy * 0.36;
+  let cursorX = -totalW * 0.5;
+
+  for (let idx = 0; idx < layouts.length; idx++) {
+    const l = layouts[idx]!;
+    const targetCX = cursorX + l.width * 0.5;
+    const targetCY = layouts.length > 1 ? (idx % 2 === 0 ? -55 : 55) : 0;
+    cursorX += l.width + clusterGap;
+
+    for (const n of l.nodes) {
+      const w = (n.isRoot ? 138 : 126) * z1K;
+      const h = (n.isRoot ? 52 : 46) * z1K;
+      const cx = originX + (targetCX + (n.lx - l.cx)) * z1K;
+      const cy = originY + (targetCY + (n.ly - l.cy)) * z1K;
+      const x = cx - w * 0.5;
+      const y = cy - h * 0.5;
+      if (x + w < 0 || x > cssW || y + h < 0 || y > cssH) continue;
+      rects.push({ x, y, w, h });
+    }
+  }
+
+  return rects;
+}
+
 export interface GlobalOpticSource {
   readonly isOpen: () => boolean;
   readonly getCanvas: () => HTMLCanvasElement | null;
@@ -252,7 +339,7 @@ export class OpticalFieldEngine {
     const mY = Math.floor(wyMin / lod.majorStep) * lod.majorStep;
 
     // 1-4. Pre-baked offscreen static layer (grain + Z-1 silhouettes + LOD grid + dim crosshairs + strata lines/labels)
-    const staticKey = `${cvs.width}x${cvs.height}:${dpr}:${txEff.toFixed(1)}:${tyEff.toFixed(1)}:${effK.toFixed(3)}:${cur.cluster}:${visibleNodes.length}:${allClusters.length}`;
+    const staticKey = `${cvs.width}x${cvs.height}:${dpr}:${txEff.toFixed(1)}:${tyEff.toFixed(1)}:${this.localVisor.vp.tx.toFixed(1)}:${this.localVisor.vp.ty.toFixed(1)}:${effK.toFixed(3)}:${cur.cluster}:${visibleNodes.length}:${graph.nodes.length}:${allClusters.length}`;
     if (!this.staticLayerCanvas || this.staticLayerCanvas.ownerDocument !== cvs.ownerDocument) {
       this.staticLayerCanvas = cvs.ownerDocument.createElement('canvas');
       this.staticLayerKey = '';
@@ -272,7 +359,7 @@ export class OpticalFieldEngine {
           sctx.fillRect(0, 0, cssW, cssH);
         }
 
-        // Z-1 parallax (0.36) neighbor cluster silhouettes (up to 3)
+        // Z-1 parallax (0.36) neighbor cluster silhouettes (up to 3), uniformly scaled by zoom
         const partnerIds = [...getClusterBridgePartners(cur.cluster, graph.nodes, graph.edges)];
         for (const cl of allClusters) {
           if (partnerIds.length >= 3) break;
@@ -280,22 +367,31 @@ export class OpticalFieldEngine {
         }
         const z1Clusters = partnerIds.slice(0, 3);
         if (z1Clusters.length > 0) {
-          sctx.save();
-          sctx.strokeStyle = 'rgba(130, 160, 178, 0.075)';
-          sctx.fillStyle = 'rgba(130, 160, 178, 0.045)';
-          sctx.lineWidth = 0.8;
-          z1Clusters.forEach((cid, idx) => {
-            const cNodes = this.store.getClusterNodes(cid);
-            const offsetX = (idx - 1) * 190 + this.localVisor.vp.tx * 0.36;
-            const offsetY = (idx % 2 === 0 ? -40 : 65) + this.localVisor.vp.ty * 0.36;
-            for (const n of cNodes) {
-              const sx = cssW * 0.5 + (n.lx - 204) * 0.65 * effK + offsetX;
-              const sy = cssH * 0.5 + (n.ly - 220) * 0.65 * effK + offsetY;
-              sctx.strokeRect(sx - 34, sy - 12, 68, 24);
-              sctx.fillRect(sx - 34, sy - 12, 68, 24);
+          const z1Inputs: Z1SilhouetteClusterInput[] = z1Clusters.map((cid) => ({
+            id: cid,
+            nodes: this.store
+              .getClusterNodes(cid)
+              .filter((n) => !this.store.getNodeMetrics(n.id).hiddenByFold),
+          }));
+          const z1Rects = computeZ1SilhouetteRects(
+            z1Inputs,
+            cssW,
+            cssH,
+            this.localVisor.vp.tx,
+            this.localVisor.vp.ty,
+            effK,
+          );
+          if (z1Rects.length > 0) {
+            sctx.save();
+            sctx.strokeStyle = 'rgba(130, 160, 178, 0.075)';
+            sctx.fillStyle = 'rgba(130, 160, 178, 0.045)';
+            sctx.lineWidth = 0.8;
+            for (const r of z1Rects) {
+              sctx.fillRect(r.x, r.y, r.w, r.h);
+              sctx.strokeRect(r.x, r.y, r.w, r.h);
             }
-          });
-          sctx.restore();
+            sctx.restore();
+          }
         }
 
         // Fractal LOD sub-grid + major grid
