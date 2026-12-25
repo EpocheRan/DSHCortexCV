@@ -133,58 +133,49 @@ export function renderPhysicalCVEdgeSvg(
   const textX = isSecondary ? labelPos[0] : tagX + 4;
   const textAnchor = isSecondary ? 'middle' : 'start';
 
-  // Per-edge deterministic seed so every trace has its own organic, non-uniform fractured cadence
+  // Per-edge deterministic seed for organic fractured thickness/luminance contrast
+  // Uses ONLY ONE lightweight dashed hairline path + fast solid <line> shards (zero Skia multi-dash overdraw!)
   const eSeed = hashStr(`${edge.from}->${edge.to}:${edge.label}`);
-  const ghostPatterns = [
-    '9 3.5 2 3 18 2.5 5 4.5 1.5 3',
-    '13 3 1.5 4 6 2.5 21 3.5 3 3',
-    '7 2.5 3 4.5 15 3 2 2 11 4',
-  ];
-  const shardPatterns = [
-    '14 28 4 19 21 35 3 16',
-    '10 24 6 31 17 22 2.5 27',
-    '18 33 3.5 17 12 29 5 21',
-  ];
-  const burstPatterns = [
-    '5.5 46 2 33 9 58',
-    '4 39 7.5 52 2.5 41',
-    '8 54 2 36 5 44',
-  ];
+  const ghostPatterns = ['11 3.5 3 4', '14 4 2.5 3.5', '8 3 4 5'];
   const ghostDash = toNodeIsEphemeral
-    ? '4.5 3.5 1.5 3 7 4.5'
+    ? '5 3.5 2 3'
     : ghostPatterns[eSeed % ghostPatterns.length]!;
-  const shardDash = toNodeIsEphemeral
-    ? '6 22 3 16 9 28'
-    : isSecondary
-      ? '8 24 3 18 11 30'
-      : shardPatterns[(eSeed >>> 3) % shardPatterns.length]!;
-  const burstDash = burstPatterns[(eSeed >>> 6) % burstPatterns.length]!;
-  const shardOffset = 4 + ((eSeed >>> 8) % 23);
-  const burstOffset = 11 + ((eSeed >>> 12) % 31);
 
   const p1 = pts[1] ?? p0;
   const p2 = pts[pts.length - 2] ?? p3;
   const shoulderStart = p1;
   const shoulderEnd = pts[2] ?? pk;
 
+  // Pick 2 non-uniform solid shard segments along the path (1 mid-weight, 1 bright thick burst)
+  const shardAStartT = 0.22 + ((eSeed >>> 4) % 14) * 0.01;
+  const shardAEndT = Math.min(0.86, shardAStartT + 0.14 + ((eSeed >>> 8) % 9) * 0.01);
+  const shardBStartT = 0.56 + ((eSeed >>> 12) % 14) * 0.01;
+  const shardBEndT = Math.min(0.92, shardBStartT + 0.08 + ((eSeed >>> 16) % 7) * 0.01);
+  const [sa0x, sa0y] = evalPolyline(pts, shardAStartT);
+  const [sa1x, sa1y] = evalPolyline(pts, shardAEndT);
+  const [sb0x, sb0y] = evalPolyline(pts, shardBStartT);
+  const [sb1x, sb1y] = evalPolyline(pts, shardBEndT);
+  // Only render straight chord shards when endpoints stay aligned on a single segment (no diagonal shortcut across a bend)
+  const shardAAligned = Math.abs(sa1x - sa0x) < 1.2 || Math.abs(sa1y - sa0y) < 1.2;
+  const shardBAligned = Math.abs(sb1x - sb0x) < 1.2 || Math.abs(sb1y - sb0y) < 1.2;
+
   // Multiple dark fracture cutouts biting through heavy shoulders & mid-trace for real signal dropout
   const notch1X = shoulderStart[0] + (shoulderEnd[0] - shoulderStart[0]) * 0.46;
   const notch1Y = shoulderStart[1] + (shoulderEnd[1] - shoulderStart[1]) * 0.46;
-  const [notch2X, notch2Y] = evalPolyline(pts, 0.36 + ((eSeed >>> 16) % 14) * 0.01);
-  const [notch3X, notch3Y] = evalPolyline(pts, 0.72 + ((eSeed >>> 20) % 12) * 0.01);
-  const [debrisAX, debrisAY] = evalPolyline(pts, 0.52 + ((eSeed >>> 24) % 10) * 0.01);
-  const [debrisBX, debrisBY] = evalPolyline(pts, 0.28 + ((eSeed >>> 27) % 8) * 0.01);
+  const [notch2X, notch2Y] = evalPolyline(pts, 0.36 + ((eSeed >>> 18) % 14) * 0.01);
+  const [notch3X, notch3Y] = evalPolyline(pts, 0.74 + ((eSeed >>> 22) % 10) * 0.01);
+  const [debrisAX, debrisAY] = evalPolyline(pts, 0.52 + ((eSeed >>> 25) % 10) * 0.01);
 
   const bendKnot = pts.length >= 4 ? pts[2]! : pk;
   const secondKnot = pts.length >= 6 ? pts[pts.length - 3]! : null;
 
   return `
     <g class="edge-group" data-edge-kind="${isSecondary ? 'secondary' : 'tree'}" data-from="${escapeHtml(edge.from)}" data-to="${escapeHtml(edge.to)}" opacity="${baseOp}">
-      <path class="cv-trace-hi" d="${fullPoly}" fill="none" stroke="${col}" stroke-width="${touchesCur ? 0.6 : 0.48}" stroke-dasharray="${ghostDash}" opacity="${touchesCur ? 0.56 : 0.42}"/>
-      <path class="cv-trace-hi" d="${fullPoly}" fill="none" stroke="${col}" stroke-width="${touchesCur ? 1.65 : isSecondary ? 1.25 : 1.35}" stroke-dasharray="${shardDash}" stroke-dashoffset="${shardOffset}" opacity="${touchesCur ? 0.88 : 0.76}"/>
-      <path class="cv-trace-hi" d="${fullPoly}" fill="none" stroke="${col}" stroke-width="${touchesCur ? 2.45 : isSecondary ? 1.85 : 2.05}" stroke-dasharray="${burstDash}" stroke-dashoffset="${burstOffset}" opacity="${touchesCur ? 0.98 : 0.9}"/>
+      <path class="cv-trace-hi" d="${fullPoly}" fill="none" stroke="${col}" stroke-width="${touchesCur ? 0.62 : 0.5}" stroke-dasharray="${ghostDash}" opacity="${touchesCur ? 0.58 : 0.44}"/>
+      ${shardAAligned ? `<line class="cv-trace-hi" x1="${sa0x.toFixed(1)}" y1="${sa0y.toFixed(1)}" x2="${sa1x.toFixed(1)}" y2="${sa1y.toFixed(1)}" stroke="${col}" stroke-width="${touchesCur ? 1.7 : 1.35}" opacity="${touchesCur ? 0.88 : 0.78}"/>` : ''}
+      ${shardBAligned ? `<line class="cv-trace-hi" x1="${sb0x.toFixed(1)}" y1="${sb0y.toFixed(1)}" x2="${sb1x.toFixed(1)}" y2="${sb1y.toFixed(1)}" stroke="${col}" stroke-width="${touchesCur ? 2.45 : 2.05}" opacity="${touchesCur ? 0.98 : 0.9}"/>` : ''}
       <line class="cv-trace-hi" x1="${p0[0].toFixed(1)}" y1="${p0[1].toFixed(1)}" x2="${p1[0].toFixed(1)}" y2="${p1[1].toFixed(1)}" stroke="${col}" stroke-width="${touchesCur ? 3.2 : isSecondary ? 2.2 : 2.7}" opacity="0.96"/>
-      <line class="cv-trace-hi" x1="${shoulderStart[0].toFixed(1)}" y1="${shoulderStart[1].toFixed(1)}" x2="${shoulderEnd[0].toFixed(1)}" y2="${shoulderEnd[1].toFixed(1)}" stroke="${col}" stroke-width="${touchesCur ? 1.85 : 1.45}" stroke-dasharray="${toNodeIsEphemeral || isSecondary ? '4.5 2.5 1.5 2' : '8 2.2 3 1.8'}" opacity="0.88"/>
+      <line class="cv-trace-hi" x1="${shoulderStart[0].toFixed(1)}" y1="${shoulderStart[1].toFixed(1)}" x2="${shoulderEnd[0].toFixed(1)}" y2="${shoulderEnd[1].toFixed(1)}" stroke="${col}" stroke-width="${touchesCur ? 1.85 : 1.45}" opacity="0.88"/>
       <line class="cv-trace-hi" x1="${p2[0].toFixed(1)}" y1="${p2[1].toFixed(1)}" x2="${p3[0].toFixed(1)}" y2="${p3[1].toFixed(1)}" stroke="${col}" stroke-width="${touchesCur ? 2.6 : isSecondary ? 1.85 : 2.15}" opacity="0.94"/>
       <rect x="${(notch1X - 1.5).toFixed(1)}" y="${(notch1Y - 1.5).toFixed(1)}" width="3" height="3" fill="#060a0e"/>
       <rect x="${(notch2X - 1.8).toFixed(1)}" y="${(notch2Y - 1.8).toFixed(1)}" width="3.6" height="3.6" fill="#060a0e"/>
@@ -198,7 +189,6 @@ export function renderPhysicalCVEdgeSvg(
           : ''
       }
       <rect x="${(debrisAX - 1.4).toFixed(1)}" y="${(debrisAY - 1.4).toFixed(1)}" width="2.8" height="2.8" fill="${col}" opacity="0.92"/>
-      <rect x="${(debrisBX - 1.0).toFixed(1)}" y="${(debrisBY - 1.0).toFixed(1)}" width="2" height="2" fill="${hotCore}" opacity="0.58"/>
       <rect x="${(p3[0] - 2.4).toFixed(1)}" y="${(p3[1] - 1.6).toFixed(1)}" width="4.8" height="3.2" fill="${col}"/>
       <rect x="${(p3[0] - 0.85).toFixed(1)}" y="${(p3[1] - 0.85).toFixed(1)}" width="1.7" height="1.7" fill="${hotCore}"/>
       <rect x="${tagX.toFixed(1)}" y="${tagY.toFixed(1)}" width="${tagW.toFixed(0)}" height="11" fill="rgba(6,10,14,0.88)" ${isSecondary ? `stroke="${col}" stroke-width="0.55" stroke-opacity="0.48"` : ''}/>

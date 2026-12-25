@@ -62,6 +62,13 @@ export class OpticalFieldEngine {
   private switchCooldownUntil = 0;
   private staticLayerCanvas: HTMLCanvasElement | null = null;
   private staticLayerKey = '';
+  private cachedEdgePolyKey = '';
+  private cachedEdgePolys: {
+    readonly from: string;
+    readonly to: string;
+    readonly isSecondary: boolean;
+    readonly pts: readonly (readonly [number, number])[];
+  }[] = [];
   private readonly grainPatternCache = new WeakMap<
     CanvasRenderingContext2D,
     CanvasPattern | null
@@ -504,51 +511,67 @@ export class OpticalFieldEngine {
       }
     }
 
-    // 6. Wire signal photons (routed along the exact obstacle-free PCB tracks, capped for large graphs)
-    const nodeById = new Map(visibleNodes.map((n) => [n.id, n]));
-    let secondaryLane = 0;
+    // 6. Wire signal photons (uses cached routed polylines — ZERO buildCVPolyline / obstacle allocations per frame!)
+    let coordChecksum = 0;
+    for (let i = 0; i < visibleNodes.length; i++) {
+      const vn = visibleNodes[i]!;
+      coordChecksum = (coordChecksum + Math.round(vn.lx) * 31 + Math.round(vn.ly) * 17) | 0;
+    }
+    const edgePolyKey = `${cur.cluster}:${visibleNodes.length}:${graph.edges.length}:${coordChecksum}`;
+    if (edgePolyKey !== this.cachedEdgePolyKey) {
+      this.cachedEdgePolyKey = edgePolyKey;
+      const nodeById = new Map(visibleNodes.map((n) => [n.id, n]));
+      const nextPolys: OpticalFieldEngine['cachedEdgePolys'] = [];
+      let secondaryLane = 0;
+      for (const e of graph.edges) {
+        if (e.cross || !visIds.has(e.from) || !visIds.has(e.to)) continue;
+        const a = nodeById.get(e.from);
+        const b = nodeById.get(e.to);
+        if (!a || !b) continue;
+        const isSecondary = b.parent !== a.id && a.parent !== b.id;
+        const laneIndex = isSecondary ? secondaryLane++ : 0;
+        const pw = buildCVPolyline(
+          a.lx,
+          a.ly,
+          a.isRoot ? 52 : 46,
+          b.lx,
+          b.ly,
+          b.isRoot ? 52 : 46,
+          {
+            isSecondary,
+            laneIndex,
+            obstacles: visibleNodes,
+          },
+        );
+        nextPolys.push({ from: e.from, to: e.to, isSecondary, pts: pw.pts });
+      }
+      this.cachedEdgePolys = nextPolys;
+    }
+
     let renderedPhotonEdges = 0;
     const maxPhotonEdges = 60;
-    graph.edges.forEach((e, eIdx) => {
-      if (e.cross || !visIds.has(e.from) || !visIds.has(e.to)) return;
-      const a = nodeById.get(e.from);
-      const b = nodeById.get(e.to);
-      if (!a || !b) return;
-      const touchesCur = e.from === cur.id || e.to === cur.id;
-      const isSecondary = b.parent !== a.id && a.parent !== b.id;
-      const laneIndex = isSecondary ? secondaryLane++ : 0;
-      if (!touchesCur && renderedPhotonEdges >= maxPhotonEdges) return;
+    for (let eIdx = 0; eIdx < this.cachedEdgePolys.length; eIdx++) {
+      const ep = this.cachedEdgePolys[eIdx]!;
+      const touchesCur = ep.from === cur.id || ep.to === cur.id;
+      if (!touchesCur && renderedPhotonEdges >= maxPhotonEdges) continue;
       renderedPhotonEdges += 1;
-      const pw = buildCVPolyline(
-        a.lx,
-        a.ly,
-        a.isRoot ? 52 : 46,
-        b.lx,
-        b.ly,
-        b.isRoot ? 52 : 46,
-        {
-          isSecondary,
-          laneIndex,
-          obstacles: visibleNodes,
-        },
-      );
-      const bDecay = metricsMap.get(b.id)?.ephemeral ?? false;
+      const bDecay = metricsMap.get(ep.to)?.ephemeral ?? false;
       const speed = touchesCur ? 0.42 : 0.27;
       const count = touchesCur ? 2 : 1;
       for (let k = 0; k < count; k++) {
         const prog = (tSec * speed + eIdx * 0.37 + k * 0.5) % 1;
         if (bDecay && Math.sin(tSec * 9 + eIdx) < -0.2) continue;
-        const [wx, wy] = evalPolyline(pw.pts, prog);
+        const [wx, wy] = evalPolyline(ep.pts, prog);
         ctx.fillStyle = bDecay
           ? 'rgba(255,51,75,0.55)'
           : touchesCur
             ? 'rgba(200,255,0,0.72)'
-            : isSecondary
+            : ep.isSecondary
               ? 'rgba(82,209,255,0.58)'
               : 'rgba(44,230,168,0.52)';
         ctx.fillRect(toSX(wx) - 1.5, toSY(wy) - 1.5, 3, 3);
       }
-    });
+    }
 
     // 7. Subtle cursor optical ring
     if (this.localVisor.pointer.insideLocal) {

@@ -118,7 +118,7 @@ export class LocalVisorView {
   private isViewportCulled = false;
   private lastCullSafeBounds: { minX: number; maxX: number; minY: number; maxY: number } | null =
     null;
-  private cullRenderQueued = false;
+  private cullRenderTimerId: ReturnType<typeof setTimeout> | null = null;
   private readonly nodeGroupEls = new Map<string, SVGGElement>();
   private readonly edgeGroupEls = new Map<string, SVGGElement>();
   private edgesLayerEl: SVGGElement | null = null;
@@ -1489,14 +1489,15 @@ export class LocalVisorView {
   }
 
   private scheduleViewportCullRender(): void {
-    if (this.cullRenderQueued) return;
-    this.cullRenderQueued = true;
-    const raf =
-      this.hostEl.ownerDocument.defaultView?.requestAnimationFrame ?? requestAnimationFrame;
-    raf(() => {
-      this.cullRenderQueued = false;
-      this.render(false);
-    });
+    if (this.cullRenderTimerId !== null) {
+      clearTimeout(this.cullRenderTimerId);
+    }
+    this.cullRenderTimerId = setTimeout(() => {
+      this.cullRenderTimerId = null;
+      if (!this.dragging && this.camTarget === null) {
+        this.render(false);
+      }
+    }, 140);
   }
 
   applyTransform(): void {
@@ -1910,10 +1911,10 @@ export class LocalVisorView {
     const lodDetail = this.resolveSvgLod(this.vp.k);
     this.currentSvgLod = lodDetail;
 
-    // Viewport culling for large clusters (>24 nodes): only mount on-screen + padded-buffer nodes & edges in SVG
+    // Viewport culling for very large clusters (>80 nodes): keep <=80 node clusters 100% GPU-transformed with zero mid-pan rebuilds
     let renderedNodes = visibleNodes;
     let renderedIds = visIds;
-    if (visibleNodes.length > 24) {
+    if (visibleNodes.length > 80) {
       const effK = Math.max(0.1, this.vp.k);
       const wxMin = -txEff / effK;
       const wxMax = (cssW - txEff) / effK;
@@ -2113,6 +2114,10 @@ export class LocalVisorView {
   }
 
   destroy(): void {
+    if (this.cullRenderTimerId !== null) {
+      clearTimeout(this.cullRenderTimerId);
+      this.cullRenderTimerId = null;
+    }
     if (this.reticleRafId !== null) {
       const caf =
         this.hostEl.ownerDocument.defaultView?.cancelAnimationFrame ?? cancelAnimationFrame;
