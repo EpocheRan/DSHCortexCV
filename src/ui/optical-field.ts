@@ -13,6 +13,43 @@ import type { LocalVisorView } from './local-visor.js';
 export const HOT_WINDOW_MS = 950;
 export const HOT_FRAME_INTERVAL_MS = 14;
 export const IDLE_FRAME_INTERVAL_MS = 36;
+const COMPACT_PHOTON_ZOOM_THRESHOLD = 0.62;
+
+export interface EdgePhotonSpec {
+  readonly count: number;
+  readonly size: number;
+  readonly alphaScale: number;
+}
+
+/**
+ * Scales flowing wire photon density with zoom LOD:
+ * - Full zoom (>= 62%): 2 photons on active-node edges, 1 on up to 60 background edges.
+ * - Compact zoom (< 62%): 1 photon on active-node edges, sparse capped sparks on background edges
+ *   (<= 6 at < 45% zoom, <= 10 at 45%..62% zoom) to eliminate zoomed-out visual clutter.
+ */
+export function computeEdgePhotonSpec(
+  effK: number,
+  edgeIndex: number,
+  touchesCur: boolean,
+  bgRenderedCount: number,
+): EdgePhotonSpec {
+  if (effK >= COMPACT_PHOTON_ZOOM_THRESHOLD) {
+    if (touchesCur) return { count: 2, size: 3, alphaScale: 1 };
+    if (bgRenderedCount >= 60) return { count: 0, size: 0, alphaScale: 0 };
+    return { count: 1, size: 3, alphaScale: 1 };
+  }
+
+  if (touchesCur) {
+    return { count: 1, size: 2.5, alphaScale: 0.9 };
+  }
+
+  const stride = effK < 0.45 ? 5 : 4;
+  const maxBg = effK < 0.45 ? 6 : 10;
+  if (edgeIndex % stride !== 0 || bgRenderedCount >= maxBg) {
+    return { count: 0, size: 0, alphaScale: 0 };
+  }
+  return { count: 1, size: 2.2, alphaScale: 0.68 };
+}
 
 export function computeOpticFrameIntervalMs(params: {
   readonly isHot: boolean;
@@ -640,28 +677,31 @@ export class OpticalFieldEngine {
       this.cachedEdgePolys = nextPolys;
     }
 
-    let renderedPhotonEdges = 0;
-    const maxPhotonEdges = 60;
+    let renderedBgPhotonEdges = 0;
     for (let eIdx = 0; eIdx < this.cachedEdgePolys.length; eIdx++) {
       const ep = this.cachedEdgePolys[eIdx]!;
       const touchesCur = ep.from === cur.id || ep.to === cur.id;
-      if (!touchesCur && renderedPhotonEdges >= maxPhotonEdges) continue;
-      renderedPhotonEdges += 1;
+      const spec = computeEdgePhotonSpec(effK, eIdx, touchesCur, renderedBgPhotonEdges);
+      if (spec.count <= 0) continue;
+      if (!touchesCur) renderedBgPhotonEdges += 1;
+
       const bDecay = metricsMap.get(ep.to)?.ephemeral ?? false;
       const speed = touchesCur ? 0.42 : 0.27;
-      const count = touchesCur ? 2 : 1;
-      for (let k = 0; k < count; k++) {
+      const halfSz = spec.size * 0.5;
+      const baseAlpha = bDecay ? 0.55 : touchesCur ? 0.72 : ep.isSecondary ? 0.58 : 0.52;
+      const finalAlpha = (baseAlpha * spec.alphaScale).toFixed(2);
+      ctx.fillStyle = bDecay
+        ? `rgba(255,51,75,${finalAlpha})`
+        : touchesCur
+          ? `rgba(200,255,0,${finalAlpha})`
+          : ep.isSecondary
+            ? `rgba(82,209,255,${finalAlpha})`
+            : `rgba(44,230,168,${finalAlpha})`;
+      for (let k = 0; k < spec.count; k++) {
         const prog = (tSec * speed + eIdx * 0.37 + k * 0.5) % 1;
         if (bDecay && Math.sin(tSec * 9 + eIdx) < -0.2) continue;
         const [wx, wy] = evalPolyline(ep.pts, prog);
-        ctx.fillStyle = bDecay
-          ? 'rgba(255,51,75,0.55)'
-          : touchesCur
-            ? 'rgba(200,255,0,0.72)'
-            : ep.isSecondary
-              ? 'rgba(82,209,255,0.58)'
-              : 'rgba(44,230,168,0.52)';
-        ctx.fillRect(toSX(wx) - 1.5, toSY(wy) - 1.5, 3, 3);
+        ctx.fillRect(toSX(wx) - halfSz, toSY(wy) - halfSz, spec.size, spec.size);
       }
     }
 

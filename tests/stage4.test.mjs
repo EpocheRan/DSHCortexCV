@@ -12,6 +12,7 @@ import {
   IDLE_FRAME_INTERVAL_MS,
   LocalFallbackHostAdapter,
   computeAutoFitCamera,
+  computeEdgePhotonSpec,
   computeFractalLOD,
   computeGlobalLayoutTargets,
   computeOpticFrameIntervalMs,
@@ -294,4 +295,39 @@ test('Stage 4: Z-1 parallax background silhouettes scale uniformly with zoom and
 
   // Card dimensions must scale strictly linearly with zoom k
   assert.ok(Math.abs(widthsAtK[4] / widthsAtK[0] - 2.8 / 0.38) < 1e-6);
+});
+
+test('Stage 4: compact zoom LOD sharply reduces flowing wire photon density on background and active edges', () => {
+  const simulate = (effK) => {
+    let bgEdges = 0;
+    let totalPhotons = 0;
+    let activePhotons = 0;
+    for (let i = 0; i < 45; i++) {
+      const touchesCur = i < 6;
+      const spec = computeEdgePhotonSpec(effK, i, touchesCur, bgEdges);
+      if (spec.count > 0 && !touchesCur) bgEdges += 1;
+      totalPhotons += spec.count;
+      if (touchesCur) activePhotons += spec.count;
+    }
+    return { bgEdges, totalPhotons, activePhotons };
+  };
+
+  const full = simulate(1.0);
+  const compactMid = simulate(0.55);
+  const compactFar = simulate(0.38);
+
+  // Full zoom: 2 photons per active edge (12) + 1 per background edge (39) = 51
+  assert.equal(full.activePhotons, 12);
+  assert.equal(full.bgEdges, 39);
+  assert.equal(full.totalPhotons, 51);
+
+  // Compact zoom (< 62%): active edges drop 2 -> 1, background edges sparse & capped
+  assert.equal(compactMid.activePhotons, 6);
+  assert.ok(compactMid.bgEdges <= 10, `Expected <= 10 bg photon edges at k=0.55, got ${compactMid.bgEdges}`);
+  assert.ok(compactMid.totalPhotons <= 16);
+
+  // Far compact zoom (< 45%, e.g., K=38%): even sparser ambient sparks (<= 6 bg edges)
+  assert.equal(compactFar.activePhotons, 6);
+  assert.ok(compactFar.bgEdges <= 6, `Expected <= 6 bg photon edges at k=0.38, got ${compactFar.bgEdges}`);
+  assert.ok(compactFar.totalPhotons < full.totalPhotons * 0.3);
 });
