@@ -332,6 +332,42 @@ async function archiveHostSessions(
   }
 }
 
+async function checkHostSessionAlive(
+  targetSessionId: string,
+): Promise<{ readonly alive: boolean; readonly snapshot?: HostGraphSnapshot }> {
+  if (!targetSessionId || targetSessionId.startsWith('sess-')) {
+    return { alive: true };
+  }
+  try {
+    const res = await fetch(CORTEX_API_ROUTE, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        action: 'check-session',
+        sessionId: targetSessionId,
+        targetSessionId,
+        lightweight: true,
+      }),
+    });
+    if (!res.ok) return { alive: true };
+    const data = (await res.json()) as {
+      ok?: boolean;
+      alive?: boolean;
+      snapshot?: HostGraphSnapshot;
+    };
+    if (data.ok && data.alive === false) {
+      return {
+        alive: false,
+        ...(data.snapshot ? { snapshot: data.snapshot } : {}),
+      };
+    }
+    return { alive: true };
+  } catch {
+    return { alive: true };
+  }
+}
+
 async function sendHostInitialPrompt(targetSessionId: string, text: string): Promise<boolean> {
   if (!targetSessionId || !text.trim()) return false;
   try {
@@ -1514,6 +1550,13 @@ export function apply(ctx: DshClientContextLike): void {
           container: singletonHostEl,
           store,
           mode: 'sidebar-panel',
+          onVerifySessionAlive: async (targetSessionId) => {
+            const res = await checkHostSessionAlive(targetSessionId);
+            if (!res.alive && res.snapshot) {
+              store.hydrate(res.snapshot.graph, res.snapshot.transcripts);
+            }
+            return res.alive;
+          },
           onHostSessionSwitch: switchHostSession,
           onArchiveSessions: (sessionIds) => {
             const anchorSid = store.getActiveNodeOrNull()?.sessionId;

@@ -132,6 +132,7 @@ export {
   backupGlobalGraph,
   backupWorkspaceGraph,
   discoverDshRegisteredWorkspacesFromDisk,
+  loadDshArchivedSessionIdsFromDisk,
   loadGlobalGraph,
   loadGlobalTranscripts,
   loadSessionTranscripts,

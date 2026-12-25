@@ -1555,6 +1555,11 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
   background: rgba(6, 10, 14, 0.96); border: 1px solid var(--ch-acid);
   color: var(--ch-acid); padding: 6px 14px; font-size: 10px; font-weight: 800;
   z-index: 160; pointer-events: none; opacity: 0; transition: opacity 0.14s, transform 0.14s;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.65);
+}
+.crt-toast.is-warn {
+  background: rgba(26, 7, 12, 0.97); border-color: var(--ch-decay);
+  color: #ffd0d6;
 }
 .crt-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 

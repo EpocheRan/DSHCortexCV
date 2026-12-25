@@ -260,6 +260,28 @@ export async function discoverDshRegisteredWorkspacesFromDisk(
   }
 }
 
+export async function loadDshArchivedSessionIdsFromDisk(
+  customWorkspaceJsonPath?: string,
+): Promise<Set<string>> {
+  const filePath =
+    customWorkspaceJsonPath && customWorkspaceJsonPath.trim().length > 0
+      ? customWorkspaceJsonPath.trim()
+      : path.join(os.homedir(), '.dsh', 'storages', 'workspace.json');
+  try {
+    const raw = await readFile(filePath, 'utf8');
+    const parsed = JSON.parse(raw) as {
+      global?: {
+        archivedSessionIds?: unknown;
+      };
+    };
+    const archived = parsed?.global?.archivedSessionIds;
+    if (!Array.isArray(archived)) return new Set();
+    return new Set(archived.filter((id): id is string => typeof id === 'string' && id.length > 0));
+  } catch {
+    return new Set();
+  }
+}
+
 export function mergeWorkspaceGraphIntoGlobal(
   baseGraph: WorkspaceGraph,
   baseTranscripts: Readonly<Record<string, SessionTranscript>>,

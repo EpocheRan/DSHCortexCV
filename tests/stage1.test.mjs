@@ -393,3 +393,76 @@ test('Stage 1: orphan side-child sweep archives stale CORTEX forks without touch
     await fs.rm(tmpUnrelatedWs, { recursive: true, force: true });
   }
 });
+
+test('Stage 1: checkSessionAlive detects archived sessions and reconciles offline-deleted root sectors to signalLost without unarchiving children', async () => {
+  const tmpWs = await fs.mkdtemp(path.join(os.tmpdir(), 'cortex-cv-dead-sess-'));
+  try {
+    const archivedSet = new Set();
+    const unarchivedCalls = [];
+    const mockCtx = {
+      get(serviceName) {
+        if (serviceName === 'workspaceRegistry') {
+          return {
+            archivedSessionIds: archivedSet,
+            isSessionArchived(sid) {
+              return archivedSet.has(sid);
+            },
+            async archiveSession(sid) {
+              archivedSet.add(sid);
+            },
+            async unarchiveSession(sid) {
+              unarchivedCalls.push(sid);
+              archivedSet.delete(sid);
+            },
+          };
+        }
+        return undefined;
+      },
+    };
+
+    const adapter = new CordisDshHostAdapter(mockCtx, tmpWs);
+    const ctrl = createCortexHostController(adapter);
+    await ctrl.cortexifySession({ sessionId: 'dsh-root-live', rootTerm: '热玛吉' });
+    await ctrl.spawnChildNode({
+      term: 'FLX',
+      spawnKind: '点词分化',
+      parentNodeId: '热玛吉',
+      childSessionId: 'dsh-child-flx',
+    });
+    await ctrl.cortexifySession({ sessionId: 'dsh-root-dead', rootTerm: '黑洞' });
+    await ctrl.spawnChildNode({
+      term: '事件视界',
+      spawnKind: '点词分化',
+      parentNodeId: '黑洞',
+      childSessionId: 'dsh-child-horizon',
+    });
+
+    // Simulate user deleting 黑洞 root + child and a single child (FLX) in DSH
+    archivedSet.add('dsh-root-dead');
+    archivedSet.add('dsh-child-horizon');
+    archivedSet.add('dsh-child-flx');
+
+    // 1. Live root returns alive=true; deleted child returns alive=false without marking live sector signalLost
+    const liveRes = await ctrl.checkSessionAlive('dsh-root-live');
+    assert.equal(liveRes.alive, true);
+    const deadChildRes = await ctrl.checkSessionAlive('dsh-child-flx');
+    assert.equal(deadChildRes.alive, false);
+    assert.equal(deadChildRes.reason, 'archived');
+
+    // 2. Cold controller load reconciles offline-deleted 黑洞 root -> signalLost=true and NEVER unarchives its child
+    const coldCtrl = createCortexHostController(new CordisDshHostAdapter(mockCtx, tmpWs));
+    const snap = await coldCtrl.getSnapshot();
+    const deadCluster = Object.values(snap.graph.clusters).find((c) => c.shortName === '黑洞');
+    const liveCluster = Object.values(snap.graph.clusters).find((c) => c.shortName === '热玛吉');
+    assert.equal(deadCluster?.signalLost, true);
+    assert.equal(liveCluster?.signalLost, undefined);
+    assert.equal(unarchivedCalls.includes('dsh-child-horizon'), false);
+
+    // 3. Checking archived root session directly also reports alive=false
+    const deadRootRes = await coldCtrl.checkSessionAlive('dsh-root-dead');
+    assert.equal(deadRootRes.alive, false);
+    assert.equal(deadRootRes.reason, 'archived');
+  } finally {
+    await fs.rm(tmpWs, { recursive: true, force: true });
+  }
+});

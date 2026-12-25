@@ -25,6 +25,7 @@ export interface CortexAppOptions {
     transcripts: Record<string, SessionTranscript>,
   ) => void;
   readonly onHostSessionSwitch?: (sessionId: string) => void;
+  readonly onVerifySessionAlive?: (sessionId: string) => Promise<boolean> | boolean;
   readonly onArchiveSessions?: (sessionIds: readonly string[]) => void;
   readonly onDeleteSector?: (clusterId: string) => void;
   readonly onPowerChange?: (enabled: boolean) => void;
@@ -200,13 +201,16 @@ export class CortexApp {
         const node = this.store.getNode(nodeId);
         const cl = node ? this.store.getCluster(node.cluster) : undefined;
         if (node && !cl?.signalLost) {
-          this.options.onHostSessionSwitch?.(node.sessionId);
+          this.switchHostSessionIfAlive(node.sessionId, node.id);
         }
         this.renderWorkbenchChrome(true);
       },
     });
 
     this.macroArray = new MacroArrayView(this.overlayEl, this.store, {
+      ...(this.options.onVerifySessionAlive
+        ? { onVerifySessionAlive: this.options.onVerifySessionAlive }
+        : {}),
       onTeleportClose: (nodeId) => {
         const prev = this.store.getActiveNodeOrNull();
         const res = this.store.teleportTo(nodeId);
@@ -225,8 +229,9 @@ export class CortexApp {
         this.renderWorkbenchChrome(true);
         this.showToast(
           cl?.signalLost
-            ? `SIGNAL LOST // 【${next.id}】根会话已删除，只读检视`
+            ? `SIGNAL LOST // 原会话已删除，无法跳转（【${next.id}】保留只读检视与笔记）`
             : `TELEPORTED // 已从星域迁入 【${next.id}】`,
+          cl?.signalLost ? 'warn' : 'info',
         );
       },
       onDeleteSector: (clusterId) => {
@@ -239,7 +244,7 @@ export class CortexApp {
           }
         }
       },
-      onToast: (msg) => this.showToast(msg),
+      onToast: (msg, tone) => this.showToast(msg, tone),
       onInteract: () => this.opticalField?.markInteractiveWake(),
     });
 
@@ -476,6 +481,30 @@ export class CortexApp {
     this.macroArray.open(expandAll);
   }
 
+  private switchHostSessionIfAlive(sessionId: string, nodeLabel: string): void {
+    const verify = this.options.onVerifySessionAlive;
+    if (!verify) {
+      this.options.onHostSessionSwitch?.(sessionId);
+      return;
+    }
+    void Promise.resolve(verify(sessionId))
+      .then((alive) => {
+        if (!alive) {
+          this.localVisor.render(true);
+          if (this.macroArray.isOpen()) this.macroArray.render();
+          this.showToast(
+            `SIGNAL LOST // 原会话已删除，无法跳转（【${nodeLabel}】保留只读检视与笔记）`,
+            'warn',
+          );
+          return;
+        }
+        this.options.onHostSessionSwitch?.(sessionId);
+      })
+      .catch(() => {
+        this.options.onHostSessionSwitch?.(sessionId);
+      });
+  }
+
   private teleportFromChrome(targetId: string): void {
     const prev = this.store.getActiveNode();
     const res = this.store.teleportTo(targetId);
@@ -484,7 +513,15 @@ export class CortexApp {
       this.localVisor.vp.ty = 0;
     }
     const next = this.store.getActiveNode();
-    this.options.onHostSessionSwitch?.(next.sessionId);
+    const cl = this.store.getCluster(next.cluster);
+    if (cl?.signalLost) {
+      this.showToast(
+        `SIGNAL LOST // 原会话已删除，无法跳转（【${next.id}】保留只读检视与笔记）`,
+        'warn',
+      );
+    } else {
+      this.switchHostSessionIfAlive(next.sessionId, next.id);
+    }
     this.localVisor.render(true);
     this.localVisor.launchReticleTo(prev, next);
     this.renderWorkbenchChrome(true);
@@ -766,13 +803,17 @@ export class CortexApp {
     };
   }
 
-  private showToast(msg: string): void {
+  private showToast(msg: string, tone: 'info' | 'warn' = 'info'): void {
     this.toastEl.textContent = msg;
+    this.toastEl.classList.toggle('is-warn', tone === 'warn');
     this.toastEl.classList.add('show');
     if (this.toastTimer !== null) clearTimeout(this.toastTimer);
-    this.toastTimer = setTimeout(() => {
-      this.toastEl.classList.remove('show');
-    }, 2600);
+    this.toastTimer = setTimeout(
+      () => {
+        this.toastEl.classList.remove('show');
+      },
+      tone === 'warn' ? 3600 : 2600,
+    );
   }
 
   destroy(): void {

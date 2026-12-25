@@ -99,6 +99,11 @@ export interface CortexHostController {
     snapshot: HostGraphSnapshot;
   }>;
   archiveSessions(sessionIds: readonly string[]): Promise<string[]>;
+  checkSessionAlive(sessionId: string): Promise<{
+    readonly alive: boolean;
+    readonly reason?: 'archived' | 'missing';
+    readonly snapshot?: HostGraphSnapshot;
+  }>;
   sweepOrphanedChildSessions(): Promise<string[]>;
   handleExternalSessionArchived(sessionId: string): Promise<{
     signalLostClusterId?: string;
@@ -161,7 +166,44 @@ export function createCortexHostController(
     });
   };
 
+  const reconcileArchivedRootSessions = async (store: CortexStore): Promise<boolean> => {
+    if (typeof adapter.checkSessionAlive !== 'function') return false;
+    const graph = store.getGraph();
+    const rootNodes = graph.nodes.filter(
+      (n) =>
+        n.isRoot &&
+        n.sessionId &&
+        !n.sessionId.startsWith('sess-') &&
+        !graph.clusters[n.cluster]?.signalLost,
+    );
+    if (rootNodes.length === 0) return false;
+
+    let changed = false;
+    for (const root of rootNodes) {
+      try {
+        const status = await adapter.checkSessionAlive(root.sessionId);
+        if (!status.alive) {
+          const hit = store.markSectorSignalLostByRootSession(root.sessionId);
+          if (hit) {
+            changed = true;
+            if (hit.childSessionIds.length > 0) {
+              await adapter.archiveSessions(hit.childSessionIds).catch(() => undefined);
+            }
+          }
+        }
+      } catch {
+        // Non-fatal check
+      }
+    }
+    if (changed) {
+      const updated = store.getSnapshot();
+      await adapter.persistGraphOnly(updated.graph).catch(() => undefined);
+    }
+    return changed;
+  };
+
   const runOrphanSweep = async (store: CortexStore): Promise<string[]> => {
+    await reconcileArchivedRootSessions(store);
     const graph = store.getGraph();
     const cortexRootSessionIds = new Set<string>();
     const liveGraphSessionIds = new Set<string>();
@@ -170,7 +212,9 @@ export function createCortexHostController(
       if (!node.sessionId || node.sessionId.startsWith('sess-')) continue;
       liveGraphSessionIds.add(node.sessionId);
       if (node.isRoot) {
-        cortexRootSessionIds.add(node.sessionId);
+        if (!graph.clusters[node.cluster]?.signalLost) {
+          cortexRootSessionIds.add(node.sessionId);
+        }
       } else if (!graph.clusters[node.cluster]?.signalLost) {
         liveActiveChildSessionIds.push(node.sessionId);
       }
@@ -341,6 +385,7 @@ export function createCortexHostController(
 
     async getSnapshot(sessionMeta): Promise<HostGraphSnapshot> {
       const store = await ensureStore();
+      await reconcileArchivedRootSessions(store);
       // Never passively auto-create sectors for ordinary sessions; only focus if already cortexified.
       if (sessionMeta?.sessionId) {
         const existing = store.getNodeBySessionId(sessionMeta.sessionId);
@@ -427,6 +472,56 @@ export function createCortexHostController(
         sessionIds.map((sid) => clearSessionConceptCache(sid, options.dataDir)),
       );
       return archived;
+    },
+
+    async checkSessionAlive(sessionId) {
+      if (!sessionId || sessionId.startsWith('sess-')) {
+        return { alive: true };
+      }
+      const status =
+        typeof adapter.checkSessionAlive === 'function'
+          ? await adapter.checkSessionAlive(sessionId)
+          : { alive: true as const };
+      if (status.alive) {
+        return { alive: true };
+      }
+      const store = await ensureStore();
+      let mutated = false;
+      const node = store.getNodeBySessionId(sessionId);
+      if (node) {
+        const cl = store.getCluster(node.cluster);
+        const rootNode = cl ? store.getNode(cl.rootId) : undefined;
+        if (node.isRoot) {
+          const hit = store.markSectorSignalLostByRootSession(sessionId);
+          if (hit) {
+            mutated = true;
+            if (hit.childSessionIds.length > 0) {
+              await adapter.archiveSessions(hit.childSessionIds).catch(() => undefined);
+            }
+          }
+        } else if (rootNode && !cl?.signalLost && typeof adapter.checkSessionAlive === 'function') {
+          const rootStatus = await adapter.checkSessionAlive(rootNode.sessionId).catch(() => ({
+            alive: true,
+          }));
+          if (!rootStatus.alive) {
+            const hit = store.markSectorSignalLostByRootSession(rootNode.sessionId);
+            if (hit) mutated = true;
+          }
+        }
+      }
+      if (mutated) {
+        const updated = store.getSnapshot();
+        await adapter.persistGraphOnly(updated.graph).catch(() => undefined);
+        return {
+          alive: false,
+          ...(status.reason ? { reason: status.reason } : {}),
+          snapshot: buildSnapshot(store),
+        };
+      }
+      return {
+        alive: false,
+        ...(status.reason ? { reason: status.reason } : {}),
+      };
     },
 
     async sweepOrphanedChildSessions() {
@@ -926,6 +1021,19 @@ export function apply(
                 const sessionIds = rawIds.filter((x): x is string => typeof x === 'string');
                 const archived = await ctrl.archiveSessions(sessionIds);
                 return jsonResponse({ ok: true, archived });
+              }
+              case 'check-session': {
+                const targetSid =
+                  typeof body.targetSessionId === 'string' && body.targetSessionId.trim()
+                    ? body.targetSessionId.trim()
+                    : sessionId ?? '';
+                const result = await ctrl.checkSessionAlive(targetSid);
+                return jsonResponse({
+                  ok: true,
+                  alive: result.alive,
+                  ...(result.reason ? { reason: result.reason } : {}),
+                  ...(result.snapshot ? { snapshot: shapeSnap(result.snapshot) } : {}),
+                });
               }
               case 'save': {
                 const graph = assertValidWorkspaceGraph(body.graph);

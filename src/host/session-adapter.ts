@@ -9,6 +9,7 @@ import { createBlankWorkspace, createEmptyWorkspace, createSeedWorkspace } from 
 import {
   backupGlobalGraph,
   backupWorkspaceGraph,
+  loadDshArchivedSessionIdsFromDisk,
   loadGlobalGraph,
   loadGlobalTranscripts,
   loadSessionTranscripts,
@@ -62,6 +63,9 @@ export interface DshSessionHostAdapter {
   ): Promise<void>;
   persistGraphOnly(graph: WorkspaceGraph): Promise<void>;
   backupGraph?(graph: WorkspaceGraph): Promise<void>;
+  checkSessionAlive?(
+    sessionId: string,
+  ): Promise<{ readonly alive: boolean; readonly reason?: 'archived' | 'missing' }>;
   createChildSession(params: CreateChildSessionParams): Promise<{ sessionId: string }>;
   switchSession(sessionId: string): Promise<void>;
   archiveSessions(sessionIds: readonly string[]): Promise<string[]>;
@@ -109,6 +113,8 @@ interface DshWorkspaceRegistryLike {
     options?: { stopActivity?: boolean },
   ): Promise<void>;
   unarchiveSession?(sessionId: string): Promise<void>;
+  isSessionArchived?(sessionId: string): boolean;
+  archivedSessionIds?: ReadonlySet<string> | readonly string[];
   resolveByPath?(path: string): Promise<DshWorkspaceEntityLike | undefined>;
   list?(): readonly DshWorkspaceEntityLike[];
 }
@@ -298,6 +304,12 @@ export class LocalFallbackHostAdapter implements DshSessionHostAdapter {
     }
   }
 
+  async checkSessionAlive(
+    _sessionId: string,
+  ): Promise<{ readonly alive: boolean; readonly reason?: 'archived' | 'missing' }> {
+    return { alive: true };
+  }
+
   async createChildSession(params: CreateChildSessionParams): Promise<{ sessionId: string }> {
     const slug = params.title.slice(0, 12).replace(/\s+/g, '-');
     const sessionId = `sess-local-${this.sessionSeq++}-${Date.now()}-${slug}`;
@@ -426,6 +438,66 @@ export class CordisDshHostAdapter extends LocalFallbackHostAdapter {
       return super.backupGraph(graph);
     }
     await backupGlobalGraph(graph, this.dataDir);
+  }
+
+  override async checkSessionAlive(
+    sessionId: string,
+  ): Promise<{ readonly alive: boolean; readonly reason?: 'archived' | 'missing' }> {
+    if (!sessionId || sessionId.startsWith('sess-')) {
+      return { alive: true };
+    }
+
+    const registry = this.getWorkspaceRegistry();
+    if (registry) {
+      try {
+        if (typeof registry.isSessionArchived === 'function' && registry.isSessionArchived(sessionId)) {
+          return { alive: false, reason: 'archived' };
+        }
+        const archivedIds = registry.archivedSessionIds;
+        if (archivedIds instanceof Set && archivedIds.has(sessionId)) {
+          return { alive: false, reason: 'archived' };
+        }
+        if (Array.isArray(archivedIds) && archivedIds.includes(sessionId)) {
+          return { alive: false, reason: 'archived' };
+        }
+      } catch {
+        // Continue checking fallback sources
+      }
+    }
+
+    if (this.storageMode === 'global' && !this.dataDir) {
+      const diskArchived = await loadDshArchivedSessionIdsFromDisk();
+      if (diskArchived.has(sessionId)) {
+        return { alive: false, reason: 'archived' };
+      }
+    }
+
+    const sessions = this.getSessionsService();
+    if (typeof sessions?.get === 'function') {
+      try {
+        if (sessions.get(sessionId)) {
+          return { alive: true };
+        }
+      } catch {
+        // Fall through
+      }
+    }
+
+    const persistence = this.ctx.get?.('sessionPersistence') as
+      | { stat?(id: string): Promise<unknown> }
+      | undefined;
+    if (typeof persistence?.stat === 'function') {
+      try {
+        const snap = await persistence.stat(sessionId);
+        if (!snap) {
+          return { alive: false, reason: 'missing' };
+        }
+      } catch {
+        return { alive: false, reason: 'missing' };
+      }
+    }
+
+    return { alive: true };
   }
 
   private getSessionController(): DshSessionControllerLike | undefined {

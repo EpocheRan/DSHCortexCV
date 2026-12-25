@@ -21,8 +21,9 @@ export function isMacroBeaconMode(k: number): boolean {
 
 export interface MacroArrayCallbacks {
   readonly onTeleportClose: (nodeId: string) => void;
+  readonly onVerifySessionAlive?: (sessionId: string) => Promise<boolean> | boolean;
   readonly onDeleteSector?: (clusterId: string) => void;
-  readonly onToast: (msg: string) => void;
+  readonly onToast: (msg: string, tone?: 'info' | 'warn') => void;
   readonly onInteract: () => void;
 }
 
@@ -38,6 +39,9 @@ export class MacroArrayView implements GlobalOpticSource {
   private hoveredClusterId: string | null = null;
   private lastClickedNodeId: string | null = null;
   private lastClickedNodeMs = 0;
+  private teleportVerifySeq = 0;
+  private lastTeleportAttemptNodeId: string | null = null;
+  private lastTeleportAttemptMs = 0;
   private activeNotebookClusterId: string | null = null;
   private activeNotebookNodeId: string | null = null;
   private notebookCollapsed = false;
@@ -235,8 +239,7 @@ export class MacroArrayView implements GlobalOpticSource {
         else if (act === 'sweep') this.triggerNeuralSweep();
         else if (act === 'fit') this.autoFitCamera(true);
         else if (act === 'teleport') {
-          this.close();
-          this.callbacks.onTeleportClose(this.selectedNodeId);
+          this.tryTeleportNode(this.selectedNodeId);
         }
         return;
       }
@@ -381,8 +384,7 @@ export class MacroArrayView implements GlobalOpticSource {
           if (isRapidDbl) {
             this.lastClickedNodeId = null;
             this.lastClickedNodeMs = 0;
-            this.close();
-            this.callbacks.onTeleportClose(nid);
+            this.tryTeleportNode(nid);
             return;
           }
           this.lastClickedNodeId = nid;
@@ -414,8 +416,7 @@ export class MacroArrayView implements GlobalOpticSource {
       if (!nid) return;
       this.lastClickedNodeId = null;
       this.lastClickedNodeMs = 0;
-      this.close();
-      this.callbacks.onTeleportClose(nid);
+      this.tryTeleportNode(nid);
     });
 
     this.overlayEl.addEventListener('keydown', (ev) => {
@@ -1297,6 +1298,58 @@ export class MacroArrayView implements GlobalOpticSource {
         </div>
       </div>
     `;
+  }
+
+  private tryTeleportNode(nid: string): void {
+    const node = this.store.getNode(nid);
+    if (!node) return;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (this.lastTeleportAttemptNodeId === nid && now - this.lastTeleportAttemptMs < 260) {
+      return;
+    }
+    this.lastTeleportAttemptNodeId = nid;
+    this.lastTeleportAttemptMs = now;
+
+    const cl = this.store.getCluster(node.cluster);
+    if (cl?.signalLost) {
+      this.selectedNodeId = nid;
+      this.syncSelectedNodeHighlight();
+      this.renderInspector();
+      this.callbacks.onToast(
+        `SIGNAL LOST // 原会话已删除，无法跳转（【${node.id}】保留只读检视与笔记）`,
+        'warn',
+      );
+      return;
+    }
+
+    const verify = this.callbacks.onVerifySessionAlive;
+    if (!verify) {
+      this.close();
+      this.callbacks.onTeleportClose(nid);
+      return;
+    }
+
+    const seq = ++this.teleportVerifySeq;
+    void Promise.resolve(verify(node.sessionId))
+      .then((alive) => {
+        if (seq !== this.teleportVerifySeq || !this.isOpen()) return;
+        if (!alive) {
+          this.selectedNodeId = nid;
+          this.render();
+          this.callbacks.onToast(
+            `SIGNAL LOST // 原会话已删除，无法跳转（【${node.id}】保留只读检视与笔记）`,
+            'warn',
+          );
+          return;
+        }
+        this.close();
+        this.callbacks.onTeleportClose(nid);
+      })
+      .catch(() => {
+        if (seq !== this.teleportVerifySeq || !this.isOpen()) return;
+        this.close();
+        this.callbacks.onTeleportClose(nid);
+      });
   }
 
   private renderDeleteModal(): void {
