@@ -38,6 +38,10 @@ export class MacroArrayView implements GlobalOpticSource {
   private hoveredClusterId: string | null = null;
   private lastClickedNodeId: string | null = null;
   private lastClickedNodeMs = 0;
+  private activeNotebookClusterId: string | null = null;
+  private activeNotebookNodeId: string | null = null;
+  private notebookEditing = false;
+  private pendingDeleteNoteNodeId: string | null = null;
   private sweepStartTime = -1;
   private morphActive = false;
   private waveTimers: ReturnType<typeof setTimeout>[] = [];
@@ -76,6 +80,16 @@ export class MacroArrayView implements GlobalOpticSource {
         if (this.pendingDeleteClusterId) {
           this.pendingDeleteClusterId = null;
           this.renderDeleteModal();
+          return;
+        }
+        if (this.notebookEditing) {
+          this.notebookEditing = false;
+          this.renderNotebook(true);
+          return;
+        }
+        if (this.pendingDeleteNoteNodeId) {
+          this.pendingDeleteNoteNodeId = null;
+          this.renderNotebook(true);
           return;
         }
         this.close();
@@ -188,13 +202,16 @@ export class MacroArrayView implements GlobalOpticSource {
           <svg class="global-graph-svg"></svg>
           <div class="gl-cursor-probe mono">GLOBAL_XY [0000, 0000] · SCALE 72%</div>
 
-          <div class="gl-inspector-dock" data-interactive="1">
-            <div class="gl-insp-head mono">
-              <span class="gl-insp-code"></span>
-              <span class="gl-turns-lbl"></span>
+          <div class="gl-right-hud-stack">
+            <div class="gl-notebook-panel" data-interactive="1" hidden></div>
+            <div class="gl-inspector-dock" data-interactive="1">
+              <div class="gl-insp-head mono">
+                <span class="gl-insp-code"></span>
+                <span class="gl-turns-lbl"></span>
+              </div>
+              <div class="gl-insp-card"></div>
+              <div class="gl-insp-msg-scroll"></div>
             </div>
-            <div class="gl-insp-card"></div>
-            <div class="gl-insp-msg-scroll"></div>
           </div>
         </div>
 
@@ -281,6 +298,51 @@ export class MacroArrayView implements GlobalOpticSource {
         return;
       }
 
+      const nbSelEl = target.closest<HTMLElement>('[data-gl-nb-select]');
+      if (nbSelEl?.dataset.glNbSelect) {
+        const nid = nbSelEl.dataset.glNbSelect;
+        this.activeNotebookNodeId = nid;
+        this.notebookEditing = false;
+        this.pendingDeleteNoteNodeId = null;
+        this.selectedNodeId = nid;
+        this.syncSelectedNodeHighlight();
+        this.renderInspector();
+        return;
+      }
+
+      const nbActEl = target.closest<HTMLElement>('[data-gl-nb-act]');
+      if (nbActEl?.dataset.glNbAct) {
+        const act = nbActEl.dataset.glNbAct;
+        const nid = this.activeNotebookNodeId;
+        if (act === 'edit' && nid) {
+          this.notebookEditing = true;
+          this.pendingDeleteNoteNodeId = null;
+          this.renderNotebook(true);
+          this.focusNotebookTextarea();
+        } else if (act === 'cancel') {
+          this.notebookEditing = false;
+          this.pendingDeleteNoteNodeId = null;
+          this.renderNotebook(true);
+        } else if (act === 'save' && nid) {
+          this.saveActiveNotebookEdit();
+        } else if (act === 'del-req' && nid) {
+          this.notebookEditing = false;
+          this.pendingDeleteNoteNodeId = nid;
+          this.renderNotebook(true);
+        } else if (act === 'del-cancel') {
+          this.pendingDeleteNoteNodeId = null;
+          this.renderNotebook(true);
+        } else if (act === 'del-confirm' && nid) {
+          this.pendingDeleteNoteNodeId = null;
+          this.notebookEditing = false;
+          this.store.setNodeNote(nid, '');
+          this.activeNotebookNodeId = null;
+          this.render();
+          this.callbacks.onToast(`NOTE_DELETED // 已删除【${nid}】笔记`);
+        }
+        return;
+      }
+
       const delCancelEl = target.closest<Element>('[data-gl-del-cancel]');
       if (delCancelEl || target.classList.contains('gl-del-modal-backdrop')) {
         this.pendingDeleteClusterId = null;
@@ -327,7 +389,17 @@ export class MacroArrayView implements GlobalOpticSource {
     });
 
     this.overlayEl.addEventListener('dblclick', (ev) => {
-      const nodeEl = (ev.target as Element | null)?.closest<Element>('[data-gl-node]');
+      const target = ev.target as Element | null;
+      if (target?.closest('.gl-nb-text')) {
+        if (this.activeNotebookNodeId) {
+          this.notebookEditing = true;
+          this.pendingDeleteNoteNodeId = null;
+          this.renderNotebook(true);
+          this.focusNotebookTextarea();
+        }
+        return;
+      }
+      const nodeEl = target?.closest<Element>('[data-gl-node]');
       if (!nodeEl) return;
       const nid = nodeEl.getAttribute('data-gl-node');
       if (!nid) return;
@@ -335,6 +407,20 @@ export class MacroArrayView implements GlobalOpticSource {
       this.lastClickedNodeMs = 0;
       this.close();
       this.callbacks.onTeleportClose(nid);
+    });
+
+    this.overlayEl.addEventListener('keydown', (ev) => {
+      const target = ev.target as HTMLElement | null;
+      if (!target?.classList.contains('gl-nb-textarea')) return;
+      if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
+        ev.preventDefault();
+        this.saveActiveNotebookEdit();
+      } else if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.notebookEditing = false;
+        this.renderNotebook(true);
+      }
     });
 
     this.overlayEl
@@ -346,7 +432,7 @@ export class MacroArrayView implements GlobalOpticSource {
       stageEl.addEventListener(
         'wheel',
         (ev) => {
-          if ((ev.target as Element | null)?.closest('.gl-inspector-dock')) {
+          if ((ev.target as Element | null)?.closest('.gl-right-hud-stack')) {
             ev.stopPropagation();
             return;
           }
@@ -859,7 +945,6 @@ export class MacroArrayView implements GlobalOpticSource {
               : '#0e1720';
           const titleCol = isAct ? '#050804' : isSignalLost ? '#ffd0d6' : '#eff4f8';
           const metaCol = isAct ? '#2a3600' : isSignalLost ? '#ff6b7d' : '#73899b';
-          const notePillCol = isAct ? '#050804' : '#2ce6a8';
           const heroTitle =
             cl.shortName.length > 16 ? `${cl.shortName.slice(0, 16)}…` : cl.shortName;
           const foldBtnX = nx0 + rect.w - 36;
@@ -873,7 +958,6 @@ export class MacroArrayView implements GlobalOpticSource {
               <line x1="${nx0.toFixed(1)}" y1="${(ny0 + rect.h).toFixed(1)}" x2="${(nx0 + rect.w).toFixed(1)}" y2="${(ny0 + rect.h).toFixed(1)}" stroke="${isAct ? '#a3cf00' : '#1b2c3a'}" stroke-width="1"/>
               <rect class="gl-sel-ring" x="${(nx0 + 2).toFixed(1)}" y="${(ny0 + 3).toFixed(1)}" width="${(rect.w - 4).toFixed(1)}" height="${(rect.h - 4).toFixed(1)}" fill="none" stroke="${isAct ? '#050804' : '#c8ff00'}" stroke-width="1.5"/>
               <text x="${(nx0 + 16).toFixed(1)}" y="${(ny0 + 18).toFixed(1)}" font-family="JetBrains Mono, monospace" font-size="7.8" font-weight="800" fill="${metaCol}">${escapeHtml(cl.code)} // ORIGIN · ${cNodes.length} 节点${brCnt > 0 ? ` · ${brCnt} 跨区` : ''}${isSignalLost ? ' · 丢失信号' : ''}</text>
-              ${hasNote ? `<text x="${(nx0 + rect.w - 46).toFixed(1)}" y="${(ny0 + 18).toFixed(1)}" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="7.6" font-weight="900" fill="${notePillCol}">NOTE</text>` : ''}
               <text x="${(nx0 + 16).toFixed(1)}" y="${(ny0 + 40).toFixed(1)}" font-family="Bahnschrift, PingFang SC, Microsoft YaHei" font-size="16" font-weight="900" fill="${titleCol}">${escapeHtml(heroTitle)}</text>
             </g>
             <g class="gl-head-btn" data-interactive="1" data-gl-fold="${escapeHtml(cl.id)}" data-probe="收起 ${escapeHtml(cl.code)} 为记忆卡匣" style="cursor:pointer;">
@@ -895,7 +979,7 @@ export class MacroArrayView implements GlobalOpticSource {
           const subCol = isAct ? '#2a3600' : '#6f879a';
           const maxChars = rect.w >= 260 ? 13 : 8;
           const labelName = n.id.length > maxChars ? `${n.id.slice(0, maxChars)}…` : n.id;
-          const rightMeta = `${hasNote ? 'NOTE · ' : ''}${rect.childCount + 1}N`;
+          const rightMeta = `${rect.childCount + 1}N`;
           innerParts.push(`
             <g class="gl-chip-g ${isSel ? 'is-gl-selected' : ''}" data-interactive="1" data-gl-node="${escapeHtml(n.id)}" data-probe="BRANCH [${escapeHtml(cl.code)} · ${escapeHtml(n.code)} ${escapeHtml(n.id)}] · 含 ${rect.childCount} 个下级节点 · 单击预览 · 双击迁入" style="cursor:pointer;">
               <rect x="${(nx0 + 1).toFixed(1)}" y="${(ny0 + 1).toFixed(1)}" width="${(rect.w - 2).toFixed(1)}" height="${(rect.h - 1).toFixed(1)}" fill="${headFill}"/>
@@ -906,7 +990,7 @@ export class MacroArrayView implements GlobalOpticSource {
               ${
                 beaconMode
                   ? ''
-                  : `<text x="${(nx0 + rect.w - 9).toFixed(1)}" y="${(ny0 + 18.5).toFixed(1)}" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="7.6" font-weight="800" fill="${hasNote && !isAct ? '#2ce6a8' : subCol}">${escapeHtml(rightMeta)}</text>`
+                  : `<text x="${(nx0 + rect.w - 9).toFixed(1)}" y="${(ny0 + 18.5).toFixed(1)}" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="7.6" font-weight="800" fill="${subCol}">${escapeHtml(rightMeta)}</text>`
               }
             </g>
           `);
@@ -967,7 +1051,12 @@ export class MacroArrayView implements GlobalOpticSource {
         cardEl.innerHTML = `<div class="mono" style="font-size:10px; color:var(--cv-ink-muted);">暂无扇区，点击输入框下方「CORTEX 图谱」创建首个知识区。</div>`;
       }
       if (turnsEl) turnsEl.textContent = '0 MSGS';
-      if (scrollEl) scrollEl.innerHTML = '';
+      if (scrollEl) {
+        scrollEl.hidden = true;
+        scrollEl.innerHTML = '';
+      }
+      this.renderNotebook(false);
+      this.renderDeleteModal();
       return;
     }
 
@@ -976,14 +1065,13 @@ export class MacroArrayView implements GlobalOpticSource {
     const m = this.store.getNodeMetrics(node.id);
     const tr = this.store.getTranscript(node.sessionId);
     const isSignalLost = cl.signalLost === true;
-    const noteText = (node.note ?? '').trim();
 
     if (codeEl) {
       codeEl.textContent = `${cl.code} (${cl.idx}/${this.store.getClusters().length}) // ${node.code}${isSignalLost ? ' · SIGNAL LOST' : ''}`;
     }
     if (turnsEl) {
-      turnsEl.textContent = noteText ? 'NOTE' : `${node.userTurns}T`;
-      turnsEl.classList.toggle('is-note', Boolean(noteText));
+      turnsEl.textContent = `${node.userTurns}T`;
+      turnsEl.classList.remove('is-note');
     }
     if (cardEl) {
       const primaryBtn = isSignalLost
@@ -1004,10 +1092,7 @@ export class MacroArrayView implements GlobalOpticSource {
     }
 
     if (scrollEl) {
-      if (noteText) {
-        scrollEl.hidden = false;
-        scrollEl.innerHTML = `<div class="gl-insp-note-preview"><span class="gl-insp-note-tag mono">NOTE</span><span>${escapeHtml(noteText)}</span></div>`;
-      } else if (tr.messages.length > 0) {
+      if (tr.messages.length > 0) {
         scrollEl.hidden = false;
         scrollEl.innerHTML = tr.messages
           .slice(-2)
@@ -1026,7 +1111,158 @@ export class MacroArrayView implements GlobalOpticSource {
       }
     }
 
+    this.renderNotebook(false);
     this.renderDeleteModal();
+  }
+
+  private focusNotebookTextarea(): void {
+    const ta = this.overlayEl.querySelector<HTMLTextAreaElement>('.gl-nb-textarea');
+    if (!ta) return;
+    ta.focus();
+    const len = ta.value.length;
+    ta.setSelectionRange(len, len);
+  }
+
+  private saveActiveNotebookEdit(): void {
+    const nid = this.activeNotebookNodeId;
+    if (!nid) return;
+    const ta = this.overlayEl.querySelector<HTMLTextAreaElement>('.gl-nb-textarea');
+    const raw = ta ? ta.value : '';
+    const trimmed = raw.trim();
+    this.notebookEditing = false;
+    this.pendingDeleteNoteNodeId = null;
+    this.store.setNodeNote(nid, raw);
+    if (!trimmed) {
+      this.activeNotebookNodeId = null;
+    }
+    this.render();
+    this.callbacks.onToast(
+      trimmed ? `NOTE_SAVED // 已保存【${nid}】笔记` : `NOTE_DELETED // 已清空【${nid}】笔记`,
+    );
+  }
+
+  private renderNotebook(forceRedraw: boolean): void {
+    const stackEl = this.overlayEl.querySelector<HTMLElement>('.gl-right-hud-stack');
+    const panelEl = this.overlayEl.querySelector<HTMLElement>('.gl-notebook-panel');
+    if (!panelEl) return;
+
+    const selectedNode = this.store.getNode(this.selectedNodeId) ?? this.store.getActiveNodeOrNull();
+    const cl = selectedNode ? this.store.getCluster(selectedNode.cluster) : undefined;
+    if (!selectedNode || !cl) {
+      panelEl.hidden = true;
+      panelEl.innerHTML = '';
+      stackEl?.classList.remove('has-notebook');
+      this.activeNotebookClusterId = null;
+      this.activeNotebookNodeId = null;
+      this.notebookEditing = false;
+      this.pendingDeleteNoteNodeId = null;
+      return;
+    }
+
+    const notedNodes = this.store
+      .getClusterNodes(cl.id)
+      .filter((n) => Boolean(n.note && n.note.trim().length > 0));
+
+    if (notedNodes.length === 0) {
+      panelEl.hidden = true;
+      panelEl.innerHTML = '';
+      stackEl?.classList.remove('has-notebook');
+      this.activeNotebookClusterId = cl.id;
+      this.activeNotebookNodeId = null;
+      this.notebookEditing = false;
+      this.pendingDeleteNoteNodeId = null;
+      return;
+    }
+
+    const clusterSwitched = this.activeNotebookClusterId !== cl.id;
+    this.activeNotebookClusterId = cl.id;
+    if (clusterSwitched) {
+      this.notebookEditing = false;
+      this.pendingDeleteNoteNodeId = null;
+    }
+
+    // If user clicked a noted node in this sector, focus its note directly; otherwise keep current or fall back to first
+    if (selectedNode.note && selectedNode.note.trim().length > 0 && !this.notebookEditing) {
+      this.activeNotebookNodeId = selectedNode.id;
+    }
+    if (
+      !this.activeNotebookNodeId ||
+      !notedNodes.some((n) => n.id === this.activeNotebookNodeId)
+    ) {
+      this.activeNotebookNodeId = notedNodes[0]!.id;
+      this.notebookEditing = false;
+      this.pendingDeleteNoteNodeId = null;
+    }
+
+    const curNoteNode = notedNodes.find((n) => n.id === this.activeNotebookNodeId) ?? notedNodes[0]!;
+    const preserveEditor =
+      !forceRedraw &&
+      !clusterSwitched &&
+      this.notebookEditing &&
+      panelEl.dataset.nbNodeId === curNoteNode.id &&
+      Boolean(panelEl.querySelector('.gl-nb-textarea'));
+
+    panelEl.hidden = false;
+    panelEl.dataset.nbNodeId = curNoteNode.id;
+    stackEl?.classList.add('has-notebook');
+
+    if (preserveEditor) return;
+
+    const noteContent = (curNoteNode.note ?? '').trim();
+    const confirmingDel = this.pendingDeleteNoteNodeId === curNoteNode.id;
+
+    const headControls = this.notebookEditing
+      ? `
+          <button type="button" class="gl-nb-btn mono" data-gl-nb-act="cancel">取消</button>
+          <button type="button" class="gl-nb-btn is-primary mono" data-gl-nb-act="save">保存</button>
+        `
+      : confirmingDel
+        ? `
+            <button type="button" class="gl-nb-btn mono" data-gl-nb-act="del-cancel">取消</button>
+            <button type="button" class="gl-nb-btn is-danger-solid mono" data-gl-nb-act="del-confirm">确认删除</button>
+          `
+        : `
+            <button type="button" class="gl-nb-btn mono" data-gl-nb-act="edit">编辑</button>
+            <button type="button" class="gl-nb-btn is-danger mono" data-gl-nb-act="del-req">删除</button>
+          `;
+
+    const listHtml = notedNodes
+      .map((n) => {
+        const isActItem = n.id === curNoteNode.id;
+        return `
+          <button type="button" class="gl-nb-item ${isActItem ? 'act' : ''}" data-gl-nb-select="${escapeHtml(n.id)}" title="${escapeHtml(n.id)}">
+            <span class="gl-nb-item-name">${escapeHtml(n.id)}</span>
+            <span class="gl-nb-item-code mono">${escapeHtml(n.code)}</span>
+          </button>
+        `;
+      })
+      .join('');
+
+    const rightBodyHtml = this.notebookEditing
+      ? `
+          <textarea class="gl-nb-textarea" placeholder="编辑节点笔记（Ctrl+Enter 保存，Esc 取消）…">${escapeHtml(curNoteNode.note ?? '')}</textarea>
+          <div class="gl-nb-foot mono">CTRL+ENTER 保存 · ESC 取消</div>
+        `
+      : `
+          <div class="gl-nb-text" title="双击进入编辑">${escapeHtml(noteContent)}</div>
+        `;
+
+    panelEl.innerHTML = `
+      <div class="gl-nb-head">
+        <span class="gl-nb-title mono">NOTEBOOK // ${escapeHtml(cl.code)} 笔记 (${notedNodes.length})</span>
+        <div class="gl-nb-actions">${headControls}</div>
+      </div>
+      <div class="gl-nb-split">
+        <div class="gl-nb-list">${listHtml}</div>
+        <div class="gl-nb-pane">
+          <div class="gl-nb-pane-meta mono">
+            <span class="gl-nb-pane-name">${escapeHtml(curNoteNode.id)}</span>
+            <span class="gl-nb-pane-len">${noteContent.length}字</span>
+          </div>
+          ${rightBodyHtml}
+        </div>
+      </div>
+    `;
   }
 
   private renderDeleteModal(): void {

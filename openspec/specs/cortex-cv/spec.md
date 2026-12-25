@@ -157,7 +157,7 @@
 - **THEN** CORTEX 宿主锚定钩子直接透传不注入上下文，且不创建 `.dsh-knowledge` 目录
 
 ### Requirement: 节点划词笔记、自动展开折叠与随时编辑
-系统 SHALL 在 `GraphNodeSchema` 中支持可选持久化字段 `note`（最大 8000 字符），并在对话划词操作栏（含 DSH 原生 `conversation.chat.selection-actions` 与独立工作台）提供「添加笔记」入口；节点详情底栏（Consciousness Dock）MUST 根据当前选中节点是否存在笔记自动展开或收起笔记抽屉，同时支持用户手动折叠、展开以及对任意节点（无论是否划词添加过笔记）进行自由编辑、保存与清空。
+系统 SHALL 在 `GraphNodeSchema` 中支持可选持久化字段 `note`（最大 8000 字符），并在对话划词操作栏（含 DSH 原生 `conversation.chat.selection-actions` 与独立工作台）提供「添加笔记」入口；节点详情底栏（Consciousness Dock）MUST 根据当前选中节点是否存在笔记自动展开或收起笔记抽屉，同时支持用户手动折叠、展开以及对任意节点（无论是否划词添加过笔记）进行自由编辑、保存与清空；在全屏星域（Macro Array）中，当激活扇区存在任意节点笔记时，右侧操作浮窗上方 MUST 自动展示双栏式「扇区笔记本」（左侧切换笔记节点、右侧展示并支持直接编辑与删除）。
 
 #### Scenario: 划词添加笔记写入当前节点并持久化
 - **WHEN** 用户在已纳入 CORTEX 图谱的会话正文中划选文本并点击 `+ 添加笔记`
