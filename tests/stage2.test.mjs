@@ -365,3 +365,129 @@ test('Stage 2: dynamic topology optimizer reorders sibling subtrees to pull link
   const staticLayout = computeTidyClusterLayout(cNodes, '大型青贮牧场');
   assert.equal(staticLayout.size, cNodes.length);
 });
+
+test('Stage 2: multi-gutter river routing eliminates card self-slicing, bus riding, and fan-in crossings', () => {
+  // Exact subgraph geometry from 大型青贮牧场 (c1):
+  // 青绿饲料(599,356) -> 禾本科(599,478) -> [黑麦草(441,600)..., 须根系(678,600) -> 直根系(678,722) -> 主根(678,844)]
+  const nodes = [
+    { id: '以地定畜', parent: '牧场', isRoot: false, lx: 204, ly: 356 },
+    { id: '以草定畜', parent: '以地定畜', isRoot: false, lx: 283, ly: 478 },
+    { id: '青绿饲料', parent: '青贮', isRoot: false, lx: 599, ly: 356 },
+    { id: '禾本科', parent: '青绿饲料', isRoot: false, lx: 599, ly: 478 },
+    { id: '黑麦草', parent: '禾本科', isRoot: false, lx: 441, ly: 600 },
+    { id: '覆盖作物', parent: '黑麦草', isRoot: false, lx: 441, ly: 722 },
+    { id: '根瘤菌固氮', parent: '覆盖作物', isRoot: false, lx: 441, ly: 844 },
+    { id: '须根系', parent: '禾本科', isRoot: false, lx: 678, ly: 600 },
+    { id: '直根系', parent: '须根系', isRoot: false, lx: 678, ly: 722 },
+    { id: '主根', parent: '直根系', isRoot: false, lx: 678, ly: 844 },
+  ];
+  const edges = [
+    { id: 't1', from: '以地定畜', to: '以草定畜', label: '点词分化', cross: false },
+    { id: 't2', from: '青绿饲料', to: '禾本科', label: '点词分化', cross: false },
+    { id: 't3', from: '禾本科', to: '黑麦草', label: '点词分化', cross: false },
+    { id: 't4', from: '黑麦草', to: '覆盖作物', label: '点词分化', cross: false },
+    { id: 't5', from: '覆盖作物', to: '根瘤菌固氮', label: '点词分化', cross: false },
+    { id: 't6', from: '禾本科', to: '须根系', label: '点词分化', cross: false },
+    { id: 't7', from: '须根系', to: '直根系', label: '点词分化', cross: false },
+    { id: 't8', from: '直根系', to: '主根', label: '点词分化', cross: false },
+    { id: 'm1', from: '须根系', to: '以地定畜', label: '手动连线', cross: false },
+    { id: 'm2', from: '青绿饲料', to: '主根', label: '手动连线', cross: false },
+    { id: 'm3', from: '须根系', to: '主根', label: '手动连线', cross: false },
+  ];
+
+  const routed = routeClusterEdges(nodes, edges);
+  const pFeedToRoot = routed.get('青绿饲料\0主根');
+  const pFibToRoot = routed.get('须根系\0主根');
+  const pFibToLand = routed.get('须根系\0以地定畜');
+  assert.ok(pFeedToRoot && pFibToRoot && pFibToLand);
+
+  // 1. 青绿饲料 -> 主根 must take the wide-open RIGHT gutter (> 741) with 0 tree crossings and NEVER slice through 青绿饲料
+  assert.ok(
+    pFeedToRoot.p0[0] > 599 + 60,
+    `青绿饲料->主根 should exit RIGHT face of 青绿饲料, got p0=${JSON.stringify(pFeedToRoot.p0)}`,
+  );
+  assert.ok(
+    pFeedToRoot.p3[0] > 678 + 60,
+    `青绿饲料->主根 should enter RIGHT face of 主根, got p3=${JSON.stringify(pFeedToRoot.p3)}`,
+  );
+
+  // 2. 须根系 -> 以地定畜 must use a clean 2-bend side-gutter path (<= 6 chamfered pts) instead of riding on 禾本科's horizontal bus
+  assert.ok(
+    pFibToLand.pts.length <= 6,
+    `须根系->以地定畜 should be a clean <=2-bend route, got ${pFibToLand.pts.length} pts`,
+  );
+  // Must exit LEFT face of 须根系 (not top face crowding 禾本科 -> 须根系)
+  assert.ok(
+    pFibToLand.p0[0] < 678 - 60,
+    `须根系->以地定畜 should exit LEFT face of 须根系, got p0=${JSON.stringify(pFibToLand.p0)}`,
+  );
+
+  // 3. Pairwise check: NONE of the 3 manual links may cross each other!
+  const segsOf = (poly) => {
+    const out = [];
+    for (let i = 0; i < poly.pts.length - 1; i++) {
+      out.push([poly.pts[i], poly.pts[i + 1]]);
+    }
+    return out;
+  };
+  const cross2d = (a1, a2, b1, b2) => {
+    if (
+      Math.max(a1[0], a2[0]) <= Math.min(b1[0], b2[0]) + 1 ||
+      Math.min(a1[0], a2[0]) >= Math.max(b1[0], b2[0]) - 1 ||
+      Math.max(a1[1], a2[1]) <= Math.min(b1[1], b2[1]) + 1 ||
+      Math.min(a1[1], a2[1]) >= Math.max(b1[1], b2[1]) - 1
+    ) {
+      return false;
+    }
+    const ccw = (p, q, r) => (r[1] - p[1]) * (q[0] - p[0]) > (q[1] - p[1]) * (r[0] - p[0]);
+    return ccw(a1, b1, b2) !== ccw(a2, b1, b2) && ccw(a1, a2, b1) !== ccw(a1, a2, b2);
+  };
+  const pairs = [
+    ['青绿饲料->主根', pFeedToRoot, '须根系->主根', pFibToRoot],
+    ['青绿饲料->主根', pFeedToRoot, '须根系->以地定畜', pFibToLand],
+    ['须根系->主根', pFibToRoot, '须根系->以地定畜', pFibToLand],
+  ];
+  for (const [nA, polyA, nB, polyB] of pairs) {
+    for (const [a1, a2] of segsOf(polyA)) {
+      for (const [b1, b2] of segsOf(polyB)) {
+        assert.equal(
+          cross2d(a1, a2, b1, b2),
+          false,
+          `Manual edges crossed: ${nA} (${a1}->${a2}) vs ${nB} (${b1}->${b2})`,
+        );
+      }
+    }
+  }
+
+  // 4. River-routing corner test: two vertical tracks approaching 主根 left face from above MUST NOT cross
+  const leftFanInNodes = [
+    { id: 'A', parent: null, isRoot: true, lx: 204, ly: 112 },
+    { id: 'B', parent: 'A', isRoot: false, lx: 204, ly: 234 },
+    { id: 'C', parent: 'B', isRoot: false, lx: 204, ly: 356 },
+    { id: 'D', parent: 'C', isRoot: false, lx: 204, ly: 478 },
+    { id: 'BlockR1', parent: 'A', isRoot: false, lx: 362, ly: 234 },
+    { id: 'BlockR2', parent: 'BlockR1', isRoot: false, lx: 362, ly: 356 },
+  ];
+  const leftFanInEdges = [
+    { id: 't1', from: 'A', to: 'B', label: '点词分化', cross: false },
+    { id: 't2', from: 'B', to: 'C', label: '点词分化', cross: false },
+    { id: 't3', from: 'C', to: 'D', label: '点词分化', cross: false },
+    { id: 't4', from: 'A', to: 'BlockR1', label: '点词分化', cross: false },
+    { id: 't5', from: 'BlockR1', to: 'BlockR2', label: '点词分化', cross: false },
+    { id: 'm1', from: 'B', to: 'D', label: '手动连线', cross: false },
+    { id: 'm2', from: 'A', to: 'D', label: '手动连线', cross: false },
+  ];
+  const fanRouted = routeClusterEdges(leftFanInNodes, leftFanInEdges);
+  const pBD = fanRouted.get('B\0D');
+  const pAD = fanRouted.get('A\0D');
+  assert.ok(pBD && pAD);
+  for (const [a1, a2] of segsOf(pBD)) {
+    for (const [b1, b2] of segsOf(pAD)) {
+      assert.equal(
+        cross2d(a1, a2, b1, b2),
+        false,
+        `Nested same-side tracks crossed: B->D (${a1}->${a2}) vs A->D (${b1}->${b2})`,
+      );
+    }
+  }
+});
