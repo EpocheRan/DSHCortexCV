@@ -35,6 +35,9 @@ export class MacroArrayView implements GlobalOpticSource {
   private filterMode: 'all' | 'bridge' = 'all';
   private selectedNodeId: string;
   private pendingDeleteClusterId: string | null = null;
+  private hoveredClusterId: string | null = null;
+  private lastClickedNodeId: string | null = null;
+  private lastClickedNodeMs = 0;
   private sweepStartTime = -1;
   private morphActive = false;
   private waveTimers: ReturnType<typeof setTimeout>[] = [];
@@ -299,9 +302,24 @@ export class MacroArrayView implements GlobalOpticSource {
       if (nodeEl) {
         const nid = nodeEl.getAttribute('data-gl-node');
         if (nid) {
+          const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+          const isRapidDbl =
+            ev.detail >= 2 || (this.lastClickedNodeId === nid && now - this.lastClickedNodeMs < 400);
+          if (isRapidDbl) {
+            this.lastClickedNodeId = null;
+            this.lastClickedNodeMs = 0;
+            this.close();
+            this.callbacks.onTeleportClose(nid);
+            return;
+          }
+          this.lastClickedNodeId = nid;
+          this.lastClickedNodeMs = now;
           this.selectedNodeId = nid;
           this.pendingDeleteClusterId = null;
-          this.render();
+          // Update selection highlight & inspector in-place without tearing down SVG DOM
+          // so native dblclick and hover resonance stay 100% intact!
+          this.syncSelectedNodeHighlight();
+          this.renderInspector();
         }
       }
     });
@@ -311,6 +329,8 @@ export class MacroArrayView implements GlobalOpticSource {
       if (!nodeEl) return;
       const nid = nodeEl.getAttribute('data-gl-node');
       if (!nid) return;
+      this.lastClickedNodeId = null;
+      this.lastClickedNodeMs = 0;
       this.close();
       this.callbacks.onTeleportClose(nid);
     });
@@ -387,7 +407,16 @@ export class MacroArrayView implements GlobalOpticSource {
     doc.addEventListener('keydown', this.onKeyDownBound);
   }
 
+  private syncSelectedNodeHighlight(): void {
+    const svg = this.overlayEl.querySelector<SVGSVGElement>('.global-graph-svg');
+    if (!svg) return;
+    svg.querySelectorAll<Element>('.gl-chip-g[data-gl-node]').forEach((el) => {
+      el.classList.toggle('is-gl-selected', el.getAttribute('data-gl-node') === this.selectedNodeId);
+    });
+  }
+
   private applySectorHoverResonance(cid: string | null): void {
+    this.hoveredClusterId = cid;
     const svg = this.overlayEl.querySelector<SVGSVGElement>('.global-graph-svg');
     if (!svg) return;
     if (!cid) {
@@ -832,10 +861,10 @@ export class MacroArrayView implements GlobalOpticSource {
           const heroTitle =
             cl.shortName.length > 16 ? `${cl.shortName.slice(0, 16)}…` : cl.shortName;
           innerParts.push(`
-            <g class="gl-chip-g" data-interactive="1" data-gl-node="${escapeHtml(n.id)}" data-probe="ORIGIN [${escapeHtml(cl.code)} ${escapeHtml(n.id)}] · 单击预览 · 双击迁入根会话" style="cursor:pointer;">
+            <g class="gl-chip-g ${isSel ? 'is-gl-selected' : ''}" data-interactive="1" data-gl-node="${escapeHtml(n.id)}" data-probe="ORIGIN [${escapeHtml(cl.code)} ${escapeHtml(n.id)}] · 单击预览 · 双击迁入根会话" style="cursor:pointer;">
               <rect x="${(nx0 + 1).toFixed(1)}" y="${(ny0 + 2.2).toFixed(1)}" width="${(rect.w - 2).toFixed(1)}" height="${(rect.h - 2.2).toFixed(1)}" fill="${heroFill}"/>
-              <line x1="${nx0.toFixed(1)}" y1="${(ny0 + rect.h).toFixed(1)}" x2="${(nx0 + rect.w).toFixed(1)}" y2="${(ny0 + rect.h).toFixed(1)}" stroke="${isAct ? '#a3cf00' : '#172531'}" stroke-width="1"/>
-              ${isSel ? `<rect x="${(nx0 + 2).toFixed(1)}" y="${(ny0 + 3).toFixed(1)}" width="${(rect.w - 4).toFixed(1)}" height="${(rect.h - 4).toFixed(1)}" fill="none" stroke="${isAct ? '#050804' : '#c8ff00'}" stroke-width="1.5"/>` : ''}
+              <line x1="${nx0.toFixed(1)}" y1="${(ny0 + rect.h).toFixed(1)}" x2="${(nx0 + rect.w).toFixed(1)}" y2="${(ny0 + rect.h).toFixed(1)}" stroke="${isAct ? '#a3cf00' : '#1b2c3a'}" stroke-width="1"/>
+              <rect class="gl-sel-ring" x="${(nx0 + 2).toFixed(1)}" y="${(ny0 + 3).toFixed(1)}" width="${(rect.w - 4).toFixed(1)}" height="${(rect.h - 4).toFixed(1)}" fill="none" stroke="${isAct ? '#050804' : '#c8ff00'}" stroke-width="1.5"/>
               <text x="${(nx0 + 16).toFixed(1)}" y="${(ny0 + 18).toFixed(1)}" font-family="JetBrains Mono, monospace" font-size="7.8" font-weight="800" fill="${metaCol}">${escapeHtml(cl.code)} // ORIGIN · ${cNodes.length} 节点${brCnt > 0 ? ` · ${brCnt} 跨区` : ''}${isSignalLost ? ' · 丢失信号' : ''}</text>
               ${hasNote ? `<text x="${(nx0 + rect.w - 86).toFixed(1)}" y="${(ny0 + 18).toFixed(1)}" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="7.6" font-weight="900" fill="${notePillCol}">NOTE</text>` : ''}
               <text x="${(nx0 + 16).toFixed(1)}" y="${(ny0 + 40).toFixed(1)}" font-family="Bahnschrift, PingFang SC, Microsoft YaHei" font-size="16" font-weight="900" fill="${titleCol}">${escapeHtml(heroTitle)}</text>
@@ -865,11 +894,11 @@ export class MacroArrayView implements GlobalOpticSource {
           const labelName = n.id.length > maxChars ? `${n.id.slice(0, maxChars)}…` : n.id;
           const rightMeta = `${hasNote ? 'NOTE · ' : ''}${rect.childCount + 1}N`;
           innerParts.push(`
-            <g class="gl-chip-g" data-interactive="1" data-gl-node="${escapeHtml(n.id)}" data-probe="BRANCH [${escapeHtml(cl.code)} · ${escapeHtml(n.code)} ${escapeHtml(n.id)}] · 含 ${rect.childCount} 个下级节点 · 单击预览 · 双击迁入" style="cursor:pointer;">
+            <g class="gl-chip-g ${isSel ? 'is-gl-selected' : ''}" data-interactive="1" data-gl-node="${escapeHtml(n.id)}" data-probe="BRANCH [${escapeHtml(cl.code)} · ${escapeHtml(n.code)} ${escapeHtml(n.id)}] · 含 ${rect.childCount} 个下级节点 · 单击预览 · 双击迁入" style="cursor:pointer;">
               <rect x="${(nx0 + 1).toFixed(1)}" y="${(ny0 + 1).toFixed(1)}" width="${(rect.w - 2).toFixed(1)}" height="${(rect.h - 1).toFixed(1)}" fill="${headFill}"/>
               <rect x="${nx0.toFixed(1)}" y="${ny0.toFixed(1)}" width="2.5" height="${rect.h}" fill="${barCol}"/>
-              <line x1="${nx0.toFixed(1)}" y1="${(ny0 + rect.h).toFixed(1)}" x2="${(nx0 + rect.w).toFixed(1)}" y2="${(ny0 + rect.h).toFixed(1)}" stroke="#182734" stroke-width="1"/>
-              ${isSel ? `<rect x="${(nx0 + 1).toFixed(1)}" y="${(ny0 + 1).toFixed(1)}" width="${(rect.w - 2).toFixed(1)}" height="${(rect.h - 2).toFixed(1)}" fill="none" stroke="#c8ff00" stroke-width="1.5"/>` : ''}
+              <line x1="${nx0.toFixed(1)}" y1="${(ny0 + rect.h).toFixed(1)}" x2="${(nx0 + rect.w).toFixed(1)}" y2="${(ny0 + rect.h).toFixed(1)}" stroke="#1c2f3e" stroke-width="1"/>
+              <rect class="gl-sel-ring" x="${(nx0 + 1).toFixed(1)}" y="${(ny0 + 1).toFixed(1)}" width="${(rect.w - 2).toFixed(1)}" height="${(rect.h - 2).toFixed(1)}" fill="none" stroke="${isAct ? '#050804' : '#c8ff00'}" stroke-width="1.5"/>
               <text x="${(nx0 + 10).toFixed(1)}" y="${(ny0 + 19).toFixed(1)}" font-family="Bahnschrift, PingFang SC, Microsoft YaHei" font-size="12" font-weight="900" fill="${txtCol}">${escapeHtml(labelName)}</text>
               ${
                 beaconMode
@@ -886,23 +915,21 @@ export class MacroArrayView implements GlobalOpticSource {
           ? '#c8ff00'
           : m.ephemeral
             ? '#1a0a0f'
-            : '#0f1822';
-        const chipStroke = isSel
+            : '#101a24';
+        const chipStroke = isAct
           ? '#c8ff00'
-          : isAct
-            ? '#c8ff00'
-            : m.ephemeral
-              ? 'rgba(255, 51, 75, 0.48)'
-              : '#1b2b39';
+          : m.ephemeral
+            ? 'rgba(255, 51, 75, 0.55)'
+            : '#203242';
         const barCol = isAct ? '#050804' : m.ephemeral ? '#ff334b' : '#2ce6a8';
-        const txtCol = isAct ? '#050804' : m.ephemeral ? '#ffd0d6' : '#d6e3ed';
-        const tagCol = isAct ? '#2a3600' : m.ephemeral ? '#ff6b7c' : '#5c7488';
+        const txtCol = isAct ? '#050804' : m.ephemeral ? '#ffd0d6' : '#e2edf5';
+        const tagCol = isAct ? '#2a3600' : m.ephemeral ? '#ff6b7c' : '#6c8599';
         const maxChars = rect.w >= 156 ? 8 : 6;
         const shortName = n.id.length > maxChars ? `${n.id.slice(0, maxChars)}…` : n.id;
         const rightTag = m.ephemeral ? '0T' : `L${rect.depth}`;
         innerParts.push(`
-          <g class="gl-chip-g" data-interactive="1" data-gl-node="${escapeHtml(n.id)}" data-probe="NODE [${escapeHtml(cl.code)} · ${escapeHtml(n.code)} ${escapeHtml(n.id)}] · L${rect.depth}${hasNote ? ' · 含笔记' : ''} · 单击预览 · 双击迁入会话" style="cursor:pointer;">
-            <rect class="gl-chip-bg" x="${nx0.toFixed(1)}" y="${ny0.toFixed(1)}" width="${rect.w}" height="${rect.h}" rx="1.5" fill="${chipFill}" stroke="${chipStroke}" stroke-width="${isSel ? 1.5 : 0.9}"/>
+          <g class="gl-chip-g ${isSel ? 'is-gl-selected' : ''}" data-interactive="1" data-gl-node="${escapeHtml(n.id)}" data-probe="NODE [${escapeHtml(cl.code)} · ${escapeHtml(n.code)} ${escapeHtml(n.id)}] · L${rect.depth}${hasNote ? ' · 含笔记' : ''} · 单击预览 · 双击迁入会话" style="cursor:pointer;">
+            <rect class="gl-chip-bg" x="${nx0.toFixed(1)}" y="${ny0.toFixed(1)}" width="${rect.w}" height="${rect.h}" rx="1.5" fill="${chipFill}" stroke="${chipStroke}" stroke-width="0.95"/>
             <rect x="${nx0.toFixed(1)}" y="${(ny0 + 0.5).toFixed(1)}" width="2.4" height="${(rect.h - 1).toFixed(1)}" fill="${barCol}"/>
             <text x="${(nx0 + 9).toFixed(1)}" y="${(ny0 + 19).toFixed(1)}" font-family="Bahnschrift, PingFang SC, Microsoft YaHei" font-size="11.5" font-weight="800" fill="${txtCol}">${escapeHtml(shortName)}</text>
             ${
@@ -920,6 +947,7 @@ export class MacroArrayView implements GlobalOpticSource {
 
     parts.push('</g>');
     svg.innerHTML = parts.join('');
+    this.applySectorHoverResonance(this.hoveredClusterId);
     this.renderInspector();
   }
 

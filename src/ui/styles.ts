@@ -838,7 +838,10 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
 }
 .global-graph-svg.has-gl-hover .gl-sector-g:not(.gl-hl) { opacity: 0.24; }
 .global-graph-svg.has-gl-hover .gl-cross-g:not(.gl-hl) { opacity: 0.14; }
-.gl-chip-g:hover .gl-chip-bg { stroke: var(--ch-bio); fill: #152230; }
+.gl-chip-g .gl-sel-ring { opacity: 0; pointer-events: none; }
+.gl-chip-g.is-gl-selected .gl-sel-ring { opacity: 1; }
+.gl-chip-g.is-gl-selected .gl-chip-bg { stroke: var(--ch-acid); stroke-width: 1.6; }
+.gl-chip-g:hover .gl-chip-bg { stroke: var(--ch-bio); fill: #162432; }
 .gl-head-btn:hover rect { stroke: var(--ch-bone); }
 .gl-head-btn.is-del:hover rect { fill: var(--ch-decay); stroke: var(--ch-decay); }
 .gl-head-btn.is-del:hover text { fill: #ffffff; }
