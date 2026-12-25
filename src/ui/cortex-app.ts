@@ -50,6 +50,8 @@ export class CortexApp {
   private toastEl!: HTMLElement;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
+  private resetConfirmEl: HTMLElement | null = null;
+  private resetConfirmCleanup: (() => void) | null = null;
   private unsubscribeStore: (() => void) | null = null;
 
   constructor(options: CortexAppOptions) {
@@ -174,7 +176,7 @@ export class CortexApp {
           <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; padding:4px 8px; background:#090d12; border-bottom:1px solid #18232c; flex-shrink:0;">
             <span class="mono" style="font-size:9px; font-weight:900; color:var(--ch-bone);">CORTEX.CV // LIVE</span>
             <div style="display:flex; align-items:center; gap:6px;">
-              ${this.options.onResetWorkspace ? '<button type="button" class="mon-power-btn mono" data-wb-act="reset-graph" title="清空当前工作区图谱，从零开始">清空</button>' : ''}
+              ${this.options.onResetWorkspace ? '<button type="button" class="mon-power-btn mono" data-wb-act="reset-graph" title="删除当前区或清空工作区全部图谱（需二次确认）">清空</button>' : ''}
               <button type="button" class="mon-power-btn mono on" data-wb-act="toggle-power">
                 <i class="mps-led"></i>
                 <span class="mps-val">[ON]</span>
@@ -327,7 +329,10 @@ export class CortexApp {
         return;
       }
       if (wbAct === 'reset-graph') {
-        this.options.onResetWorkspace?.();
+        const anchorBtn = target.closest<HTMLElement>('[data-wb-act="reset-graph"]');
+        if (anchorBtn) {
+          this.toggleResetConfirmPopover(anchorBtn);
+        }
         return;
       }
       if (wbAct === 'send') {
@@ -619,6 +624,143 @@ export class CortexApp {
     if (stream) stream.scrollTop = stream.scrollHeight;
   }
 
+  private closeResetConfirmPopover(): void {
+    if (this.resetConfirmCleanup) {
+      this.resetConfirmCleanup();
+      this.resetConfirmCleanup = null;
+    }
+    if (this.resetConfirmEl) {
+      this.resetConfirmEl.remove();
+      this.resetConfirmEl = null;
+    }
+  }
+
+  private toggleResetConfirmPopover(anchorBtn: HTMLElement): void {
+    if (this.resetConfirmEl) {
+      this.closeResetConfirmPopover();
+      return;
+    }
+    const graph = this.store.getGraph();
+    const clusterList = Object.values(graph.clusters);
+    if (clusterList.length === 0 && graph.nodes.length === 0) {
+      this.showToast('STANDBY // 当前工作区图谱已是空的');
+      return;
+    }
+
+    const doc = this.container.ownerDocument;
+    const win = doc.defaultView;
+    const curNode = this.store.getActiveNodeOrNull();
+    const curCluster = curNode ? this.store.getCluster(curNode.cluster) : undefined;
+    const curClusterNodes = curCluster ? this.store.getClusterNodes(curCluster.id).length : 0;
+
+    const pop = doc.createElement('div');
+    pop.className = 'cortex-reset-confirm-pop';
+    const rect = anchorBtn.getBoundingClientRect();
+    const popW = 296;
+    const left = Math.max(
+      12,
+      Math.min((win?.innerWidth ?? 1280) - popW - 12, rect.right - popW),
+    );
+    const top = Math.min((win?.innerHeight ?? 800) - 180, rect.bottom + 8);
+    pop.style.position = 'fixed';
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+    pop.style.width = `${popW}px`;
+    pop.style.zIndex = '100000';
+    pop.style.background = '#080c10';
+    pop.style.border = '1px solid #ff334b';
+    pop.style.borderTop = '2px solid #ff334b';
+    pop.style.boxShadow = '0 14px 36px rgba(0, 0, 0, 0.88)';
+    pop.style.padding = '10px 12px';
+    pop.style.color = '#e8ece6';
+    pop.style.fontFamily = 'PingFang SC, Microsoft YaHei, sans-serif';
+
+    const head = doc.createElement('div');
+    head.className = 'mono';
+    head.style.fontSize = '10px';
+    head.style.fontWeight = '900';
+    head.style.color = '#ff334b';
+    head.style.letterSpacing = '0.06em';
+    head.style.marginBottom = '6px';
+    head.textContent = '! CONFIRM_PURGE // 危险操作二次确认';
+
+    const desc = doc.createElement('div');
+    desc.style.fontSize = '11.5px';
+    desc.style.lineHeight = '1.5';
+    desc.style.color = '#c7d3dc';
+    desc.style.marginBottom = '10px';
+    desc.textContent = `当前工作区共 ${clusterList.length} 个扇区、${graph.nodes.length} 个节点。清空全部会重置所有扇区并归档其衍生子会话（清空前自动备份至 graph.backup.json）。`;
+
+    const actions = doc.createElement('div');
+    actions.style.display = 'flex';
+    actions.style.flexWrap = 'wrap';
+    actions.style.justifyContent = 'flex-end';
+    actions.style.gap = '6px';
+
+    const cancelBtn = doc.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.textContent = '取消';
+    cancelBtn.style.cssText =
+      'padding:4px 10px; border:1px solid #2b3946; background:#0c1218; color:#9eb0bd; font-size:11px; font-weight:700; cursor:pointer;';
+    cancelBtn.addEventListener('click', () => this.closeResetConfirmPopover());
+
+    if (curCluster && clusterList.length > 1) {
+      const delCurBtn = doc.createElement('button');
+      delCurBtn.type = 'button';
+      delCurBtn.textContent = `仅删当前区 [${curCluster.code}·${curClusterNodes}N]`;
+      delCurBtn.style.cssText =
+        'padding:4px 9px; border:1px solid #ff881a; background:rgba(255,136,26,0.12); color:#ffb366; font-size:11px; font-weight:800; cursor:pointer;';
+      delCurBtn.addEventListener('click', () => {
+        const cid = curCluster.id;
+        this.closeResetConfirmPopover();
+        if (this.options.onDeleteSector) {
+          this.options.onDeleteSector(cid);
+        } else {
+          const removed = this.store.deleteSector(cid);
+          if (removed && removed.childSessionIds.length > 0) {
+            this.options.onArchiveSessions?.(removed.childSessionIds);
+          }
+        }
+        this.showToast(`DELETED // 已删除扇区 ${curCluster.code}`);
+      });
+      actions.appendChild(delCurBtn);
+    }
+
+    const confirmAllBtn = doc.createElement('button');
+    confirmAllBtn.type = 'button';
+    confirmAllBtn.textContent =
+      clusterList.length > 1 ? `确认清空全部(${clusterList.length}区)` : '确认清空';
+    confirmAllBtn.style.cssText =
+      'padding:4px 10px; border:1px solid #ff334b; background:#ff334b; color:#090507; font-size:11px; font-weight:900; cursor:pointer;';
+    confirmAllBtn.addEventListener('click', () => {
+      this.closeResetConfirmPopover();
+      this.options.onResetWorkspace?.();
+    });
+
+    actions.appendChild(cancelBtn);
+    actions.appendChild(confirmAllBtn);
+    pop.appendChild(head);
+    pop.appendChild(desc);
+    pop.appendChild(actions);
+    doc.body.appendChild(pop);
+    this.resetConfirmEl = pop;
+
+    const onOutside = (ev: MouseEvent) => {
+      const tgt = ev.target as Node | null;
+      if (tgt && (pop.contains(tgt) || anchorBtn.contains(tgt))) return;
+      this.closeResetConfirmPopover();
+    };
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') this.closeResetConfirmPopover();
+    };
+    doc.addEventListener('mousedown', onOutside, true);
+    doc.addEventListener('keydown', onKey, true);
+    this.resetConfirmCleanup = () => {
+      doc.removeEventListener('mousedown', onOutside, true);
+      doc.removeEventListener('keydown', onKey, true);
+    };
+  }
+
   private showToast(msg: string): void {
     this.toastEl.textContent = msg;
     this.toastEl.classList.add('show');
@@ -629,6 +771,7 @@ export class CortexApp {
   }
 
   destroy(): void {
+    this.closeResetConfirmPopover();
     if (this.toastTimer !== null) clearTimeout(this.toastTimer);
     if (this.persistTimer !== null) clearTimeout(this.persistTimer);
     this.unsubscribeStore?.();

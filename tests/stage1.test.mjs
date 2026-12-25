@@ -367,6 +367,16 @@ test('Stage 1: orphan side-child sweep archives stale CORTEX forks without touch
     // Unrelated workspace without .dsh-knowledge/graph.json must never have one created
     const unrelatedGraph = await loadWorkspaceGraph(tmpUnrelatedWs);
     assert.equal(unrelatedGraph, null);
+
+    // resetWorkspace must write a pre-reset graph.backup.json before clearing graph.json
+    const resetSnap = await controller.resetWorkspace();
+    assert.equal(resetSnap.graph.nodes.length, 0);
+    assert.equal(Object.keys(resetSnap.graph.clusters).length, 0);
+    const { graphBackupPath } = resolveKnowledgePaths(tmpCortexWs);
+    const backupRaw = await fs.readFile(graphBackupPath, 'utf8');
+    const backupGraph = assertValidWorkspaceGraph(JSON.parse(backupRaw));
+    assert.equal(backupGraph.nodes.length, 2);
+    assert.equal(Object.keys(backupGraph.clusters).length, 1);
   } finally {
     await fs.rm(tmpCortexWs, { recursive: true, force: true });
     await fs.rm(tmpUnrelatedWs, { recursive: true, force: true });

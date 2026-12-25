@@ -9,17 +9,20 @@ import {
 
 export const KNOWLEDGE_DIR_NAME = '.dsh-knowledge';
 export const GRAPH_FILE_NAME = 'graph.json';
+const GRAPH_BACKUP_FILE_NAME = 'graph.backup.json';
 export const SESSIONS_FILE_NAME = 'sessions.json';
 
 export function resolveKnowledgePaths(workspaceRoot: string): {
   readonly dirPath: string;
   readonly graphPath: string;
+  readonly graphBackupPath: string;
   readonly sessionsPath: string;
 } {
   const dirPath = path.join(workspaceRoot, KNOWLEDGE_DIR_NAME);
   return {
     dirPath,
     graphPath: path.join(dirPath, GRAPH_FILE_NAME),
+    graphBackupPath: path.join(dirPath, GRAPH_BACKUP_FILE_NAME),
     sessionsPath: path.join(dirPath, SESSIONS_FILE_NAME),
   };
 }
@@ -58,6 +61,16 @@ export async function saveWorkspaceGraph(
   const { graphPath } = resolveKnowledgePaths(workspaceRoot);
   await atomicWriteJson(graphPath, validated);
   return validated;
+}
+
+export async function backupWorkspaceGraph(
+  workspaceRoot: string,
+  graph: WorkspaceGraph,
+): Promise<void> {
+  if (graph.nodes.length === 0) return;
+  const validated = assertValidWorkspaceGraph(graph);
+  const { graphBackupPath } = resolveKnowledgePaths(workspaceRoot);
+  await atomicWriteJson(graphBackupPath, validated);
 }
 
 export async function loadSessionTranscripts(

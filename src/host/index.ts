@@ -36,7 +36,7 @@ import {
   loadSessionConceptCache,
   saveMessageConceptsToCache,
 } from './concept-cache-store.js';
-import { loadWorkspaceGraph } from './persistence.js';
+import { backupWorkspaceGraph, loadWorkspaceGraph } from './persistence.js';
 import { loadCortexSettings, saveCortexSettings } from './settings-store.js';
 
 export const CORTEX_API_ROUTE = '/api/cortex-cv';
@@ -336,11 +336,15 @@ export function createCortexHostController(
 
     async resetWorkspace(): Promise<HostGraphSnapshot> {
       const store = await ensureStore();
-      const wsId = store.getGraph().workspaceId;
+      const prevGraph = store.getGraph();
+      const wsId = prevGraph.workspaceId;
+      // Write a rolling backup before wiping so accidental clears can still be recovered
+      if (prevGraph.nodes.length > 0 && adapter.workspaceRoot) {
+        await backupWorkspaceGraph(adapter.workspaceRoot, prevGraph).catch(() => undefined);
+      }
       // Archive derived child sessions before clearing graph
-      const childSessionIds = store
-        .getGraph()
-        .nodes.filter((n) => !n.isRoot)
+      const childSessionIds = prevGraph.nodes
+        .filter((n) => !n.isRoot)
         .map((n) => n.sessionId);
       if (childSessionIds.length > 0) {
         await adapter.archiveSessions(childSessionIds);
