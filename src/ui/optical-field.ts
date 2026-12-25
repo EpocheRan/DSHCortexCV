@@ -345,8 +345,13 @@ export class OpticalFieldEngine {
       this.staticLayerKey = '';
     }
     if (this.staticLayerKey !== staticKey) {
-      this.staticLayerCanvas.width = cvs.width;
-      this.staticLayerCanvas.height = cvs.height;
+      if (
+        this.staticLayerCanvas.width !== cvs.width ||
+        this.staticLayerCanvas.height !== cvs.height
+      ) {
+        this.staticLayerCanvas.width = cvs.width;
+        this.staticLayerCanvas.height = cvs.height;
+      }
       const sctx = this.staticLayerCanvas.getContext('2d');
       if (sctx) {
         sctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -386,10 +391,12 @@ export class OpticalFieldEngine {
             sctx.strokeStyle = 'rgba(130, 160, 178, 0.075)';
             sctx.fillStyle = 'rgba(130, 160, 178, 0.045)';
             sctx.lineWidth = 0.8;
+            sctx.beginPath();
             for (const r of z1Rects) {
-              sctx.fillRect(r.x, r.y, r.w, r.h);
-              sctx.strokeRect(r.x, r.y, r.w, r.h);
+              sctx.rect(r.x, r.y, r.w, r.h);
             }
+            sctx.fill();
+            sctx.stroke();
             sctx.restore();
           }
         }
@@ -513,9 +520,10 @@ export class OpticalFieldEngine {
     }
     ctx.stroke();
 
-    // 5. Token-radius dot-matrix breathing field (skipped briefly during 160ms session-switch burst so DSH chat gets 99% CPU/GPU)
-    if (nowMs >= this.switchCooldownUntil) {
-      const pitch = 8;
+    // 5. Token-radius dot-matrix breathing field (skipped during session-switch burst or active pan/zoom so interaction stays locked at 60fps)
+    if (nowMs >= this.switchCooldownUntil && !this.localVisor.isViewportMoving(nowMs)) {
+      // Scale dot pitch with zoom and cap screen radius so high zoom (2x-2.8x) stays O(1) bounded instead of O(K^2) trig explosion
+      const pitch = Math.max(8, Math.round(8 * Math.max(1, effK)));
       const minDistS = 18 * Math.min(1.2, effK);
       const minDistS2 = minDistS * minDistS;
       const waveFactor = (Math.PI * 2) / ((effK > 1.45 ? 14 : 22) * effK);
@@ -525,7 +533,7 @@ export class OpticalFieldEngine {
       }
 
       let renderedDotNodes = 0;
-      const maxDotNodes = 36;
+      const maxDotNodes = 24;
       for (let nIdx = 0; nIdx < visibleNodes.length; nIdx++) {
         const n = visibleNodes[nIdx]!;
         const isAct = n.id === cur.id;
@@ -536,7 +544,7 @@ export class OpticalFieldEngine {
         const worldRadius = metrics.ephemeral
           ? 54
           : Math.min(165, 74 + metrics.tokenEstimate * 0.23);
-        const screenRadius = worldRadius * effK;
+        const screenRadius = Math.min(220, worldRadius * effK);
         if (
           sx + screenRadius < 0 ||
           sx - screenRadius > cssW ||

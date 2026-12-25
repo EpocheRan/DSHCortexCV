@@ -107,13 +107,28 @@ export class LocalVisorView {
   private cachedStageH = 500;
   private opticCanvasEl: HTMLCanvasElement | null = null;
   private stageElCache: HTMLElement | null = null;
+  private svgElCache: SVGSVGElement | null = null;
+  private vpElCache: SVGGElement | null = null;
+  private zoomLblCache: HTMLElement | null = null;
+  private topRulerSvgCache: SVGSVGElement | null = null;
+  private leftRulerSvgCache: SVGSVGElement | null = null;
+  private lodStampCache: HTMLElement | null = null;
   private vxElCache: HTMLElement | null = null;
   private vxLblCache: HTMLElement | null = null;
   private vyElCache: HTMLElement | null = null;
   private readoutElCache: HTMLElement | null = null;
+  private readoutLine1El: HTMLElement | null = null;
+  private readoutLine2El: HTMLElement | null = null;
+  private readoutLine3El: HTMLElement | null = null;
+  private lastSvgViewBox = '';
   private lastReadoutKey = '';
   private lastRulerKey = '';
   private lastRulerRedrawMs = 0;
+  private rulerTrailingTimerId: ReturnType<typeof setTimeout> | null = null;
+  private lastViewportMoveMs = 0;
+  private pendingTransformRafId: number | null = null;
+  private pendingHoverRafId: number | null = null;
+  private pendingHoverEvent: { clientX: number; clientY: number; target: Element | null } | null = null;
   private lastEdgeAnimRedrawMs = 0;
   private lastWaferKey = '';
   private lastSvgTopoSig = '';
@@ -156,7 +171,10 @@ export class LocalVisorView {
 
     this.onWindowMouseMoveBound = (ev) => this.handleWindowMouseMove(ev);
     this.onWindowMouseUpBound = () => {
-      this.dragging = false;
+      if (this.dragging) {
+        this.dragging = false;
+        this.scheduleTrailingRulerFlush();
+      }
     };
     this.onKeyDownBound = (ev) => {
       if (ev.key === 'Escape') {
@@ -216,6 +234,15 @@ export class LocalVisorView {
 
   isReticleAnimating(): boolean {
     return this.reticleRafId !== null;
+  }
+
+  isViewportMoving(nowMs = performance.now()): boolean {
+    return (
+      this.dragging ||
+      this.camTarget !== null ||
+      this.pendingTransformRafId !== null ||
+      nowMs - this.lastViewportMoveMs < 110
+    );
   }
 
   setMonitorEnabled(enabled: boolean): void {
@@ -453,6 +480,8 @@ export class LocalVisorView {
   }
 
   private rebuildSvgElementCaches(svg: SVGSVGElement): void {
+    this.svgElCache = svg;
+    this.vpElCache = svg.querySelector<SVGGElement>('.local-viewport-g');
     this.nodeGroupEls.clear();
     this.edgeGroupEls.clear();
     this.edgesLayerEl = svg.querySelector<SVGGElement>('.local-edges-layer');
@@ -951,10 +980,22 @@ export class LocalVisorView {
     `;
     this.opticCanvasEl = this.hostEl.querySelector<HTMLCanvasElement>('.local-optic-canvas');
     this.stageElCache = this.hostEl.querySelector<HTMLElement>('.bio-visor-stage');
+    this.svgElCache = this.hostEl.querySelector<SVGSVGElement>('.local-graph-svg');
+    this.zoomLblCache = this.hostEl.querySelector<HTMLElement>('.local-zoom-pct');
+    this.topRulerSvgCache = this.hostEl.querySelector<SVGSVGElement>('.ruler-top-svg');
+    this.leftRulerSvgCache = this.hostEl.querySelector<SVGSVGElement>('.ruler-left-svg');
+    this.lodStampCache = this.hostEl.querySelector<HTMLElement>('.stamp-lod');
     this.vxElCache = this.hostEl.querySelector<HTMLElement>('.vernier-x');
     this.vxLblCache = this.hostEl.querySelector<HTMLElement>('.vernier-x-lbl');
     this.vyElCache = this.hostEl.querySelector<HTMLElement>('.vernier-y');
     this.readoutElCache = this.hostEl.querySelector<HTMLElement>('.visor-chroma-readout');
+    if (this.readoutElCache) {
+      this.readoutElCache.innerHTML =
+        '<div class="vcr-line-1"></div><div class="vcr-line-2"></div><div class="vcr-line-3"></div>';
+      this.readoutLine1El = this.readoutElCache.querySelector<HTMLElement>('.vcr-line-1');
+      this.readoutLine2El = this.readoutElCache.querySelector<HTMLElement>('.vcr-line-2');
+      this.readoutLine3El = this.readoutElCache.querySelector<HTMLElement>('.vcr-line-3');
+    }
   }
 
   private bindEvents(): void {
@@ -1084,7 +1125,8 @@ export class LocalVisorView {
           this.vp.k = newK;
           this.pointer.wx = wx;
           this.pointer.wy = wy;
-          this.applyTransform();
+          this.lastViewportMoveMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+          this.scheduleTransformRaf();
         },
         { passive: false },
       );
@@ -1100,26 +1142,46 @@ export class LocalVisorView {
         this.dragLastY = ev.clientY;
       });
 
-      stageEl.addEventListener('mousemove', (ev) => {
-        this.callbacks.onInteract?.();
-        const rect = stageEl.getBoundingClientRect();
-        if (!rect.width) return;
-        this.pointer.insideLocal = true;
-        const { txEff, tyEff } = this.getCameraOffsets(rect.width, rect.height);
-        this.pointer.wx = (ev.clientX - rect.left - txEff) / this.vp.k;
-        this.pointer.wy = (ev.clientY - rect.top - tyEff) / this.vp.k;
+      stageEl.addEventListener(
+        'mousemove',
+        (ev) => {
+          this.callbacks.onInteract?.();
+          if (this.dragging) return;
+          this.pendingHoverEvent = {
+            clientX: ev.clientX,
+            clientY: ev.clientY,
+            target: ev.target as Element | null,
+          };
+          if (this.pendingHoverRafId !== null) return;
+          const raf =
+            this.hostEl.ownerDocument.defaultView?.requestAnimationFrame ?? requestAnimationFrame;
+          this.pendingHoverRafId = raf(() => {
+            this.pendingHoverRafId = null;
+            const pending = this.pendingHoverEvent;
+            this.pendingHoverEvent = null;
+            if (!pending || this.dragging) return;
+            const rect = stageEl.getBoundingClientRect();
+            if (!rect.width) return;
+            this.cachedStageW = Math.max(200, rect.width);
+            this.cachedStageH = Math.max(240, rect.height);
+            this.pointer.insideLocal = true;
+            const { txEff, tyEff } = this.getCameraOffsets(rect.width, rect.height);
+            this.pointer.wx = (pending.clientX - rect.left - txEff) / this.vp.k;
+            this.pointer.wy = (pending.clientY - rect.top - tyEff) / this.vp.k;
 
-        const target = ev.target as Element | null;
-        const nodeEl = target?.closest('.node-group[data-node-id]');
-        const extEl = target?.closest('.cross-stub-group[data-ext-target]');
-        const nextNodeHover = nodeEl?.getAttribute('data-node-id') ?? null;
-        const nextExtHover = extEl?.getAttribute('data-ext-target') ?? null;
-        if (nextNodeHover !== this.pointer.hoveredNodeId) {
-          this.applyHoverSpotlight(nextNodeHover);
-        }
-        this.pointer.hoveredExtTarget = nextExtHover;
-        this.syncVernierAndReadout();
-      });
+            const nodeEl = pending.target?.closest('.node-group[data-node-id]');
+            const extEl = pending.target?.closest('.cross-stub-group[data-ext-target]');
+            const nextNodeHover = nodeEl?.getAttribute('data-node-id') ?? null;
+            const nextExtHover = extEl?.getAttribute('data-ext-target') ?? null;
+            if (nextNodeHover !== this.pointer.hoveredNodeId) {
+              this.applyHoverSpotlight(nextNodeHover);
+            }
+            this.pointer.hoveredExtTarget = nextExtHover;
+            this.syncVernierAndReadout();
+          });
+        },
+        { passive: true },
+      );
 
       stageEl.addEventListener('mouseleave', () => {
         this.pointer.insideLocal = false;
@@ -1144,6 +1206,13 @@ export class LocalVisorView {
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver((entries) => {
         const w = entries[0]?.contentRect.width;
+        const stageElNow = this.getStageElement();
+        if (stageElNow) {
+          const sw = stageElNow.clientWidth;
+          const sh = stageElNow.clientHeight;
+          if (sw > 0) this.cachedStageW = Math.max(200, sw);
+          if (sh > 0) this.cachedStageH = Math.max(240, sh);
+        }
         if (typeof w === 'number' && w > 0) {
           const nextTier = resolveResponsiveTier(w);
           if (nextTier !== this.currentTier) {
@@ -1151,12 +1220,35 @@ export class LocalVisorView {
             this.hostEl.dataset.tier = nextTier;
             this.render(false);
           } else {
-            this.applyTransform();
+            this.applyTransform(true);
           }
         }
       });
       this.resizeObserver.observe(this.hostEl);
     }
+  }
+
+  private scheduleTransformRaf(): void {
+    if (this.pendingTransformRafId !== null) return;
+    const raf =
+      this.hostEl.ownerDocument.defaultView?.requestAnimationFrame ?? requestAnimationFrame;
+    this.pendingTransformRafId = raf(() => {
+      this.pendingTransformRafId = null;
+      this.applyTransform(false);
+    });
+  }
+
+  private scheduleTrailingRulerFlush(): void {
+    if (this.rulerTrailingTimerId !== null) {
+      clearTimeout(this.rulerTrailingTimerId);
+    }
+    this.rulerTrailingTimerId = setTimeout(() => {
+      this.rulerTrailingTimerId = null;
+      if (!this.dragging && this.camTarget === null) {
+        const { txEff, tyEff } = this.getCameraOffsets(this.cachedStageW, this.cachedStageH);
+        this.renderRulers(this.cachedStageW, this.cachedStageH, txEff, tyEff, true);
+      }
+    }, 95);
   }
 
   private handleWindowMouseMove(ev: MouseEvent): void {
@@ -1166,7 +1258,8 @@ export class LocalVisorView {
     this.vp.ty += ev.clientY - this.dragLastY;
     this.dragLastX = ev.clientX;
     this.dragLastY = ev.clientY;
-    this.applyTransform();
+    this.lastViewportMoveMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    this.scheduleTransformRaf();
   }
 
   private handleNodeClick(targetId: string): void {
@@ -1500,26 +1593,43 @@ export class LocalVisorView {
     }, 140);
   }
 
-  applyTransform(): void {
+  applyTransform(measureStage = false): void {
     if (!this.monitorOn || this.currentTier === 'spine') return;
     const stageEl = this.getStageElement();
-    const svg = this.hostEl.querySelector<SVGSVGElement>('.local-graph-svg');
-    const vpEl = this.hostEl.querySelector<SVGGElement>('.local-viewport-g');
+    const svg = this.svgElCache ?? this.hostEl.querySelector<SVGSVGElement>('.local-graph-svg');
+    const vpEl =
+      this.vpElCache && this.vpElCache.isConnected
+        ? this.vpElCache
+        : this.hostEl.querySelector<SVGGElement>('.local-viewport-g');
     if (!stageEl || !svg || !vpEl) return;
+    this.svgElCache = svg;
+    this.vpElCache = vpEl;
 
-    const cssW = Math.max(200, stageEl.clientWidth || this.cachedStageW);
-    const cssH = Math.max(240, stageEl.clientHeight || this.cachedStageH);
-    this.cachedStageW = cssW;
-    this.cachedStageH = cssH;
-    svg.setAttribute('viewBox', `0 0 ${cssW} ${cssH}`);
+    if (measureStage || this.cachedStageW <= 0 || this.cachedStageH <= 0) {
+      const sw = stageEl.clientWidth;
+      const sh = stageEl.clientHeight;
+      if (sw > 0) this.cachedStageW = Math.max(200, sw);
+      if (sh > 0) this.cachedStageH = Math.max(240, sh);
+    }
+    const cssW = this.cachedStageW;
+    const cssH = this.cachedStageH;
+    const nextViewBox = `0 0 ${cssW} ${cssH}`;
+    if (nextViewBox !== this.lastSvgViewBox) {
+      svg.setAttribute('viewBox', nextViewBox);
+      this.lastSvgViewBox = nextViewBox;
+    }
     const { txEff, tyEff } = this.getCameraOffsets(cssW, cssH);
     vpEl.setAttribute(
       'transform',
       `translate(${txEff.toFixed(1)}, ${tyEff.toFixed(1)}) scale(${this.vp.k.toFixed(3)})`,
     );
 
-    const zoomLbl = this.hostEl.querySelector('.local-zoom-pct');
-    if (zoomLbl) zoomLbl.textContent = `${Math.round(this.vp.k * 100)}%`;
+    const zoomLbl = this.zoomLblCache ?? this.hostEl.querySelector<HTMLElement>('.local-zoom-pct');
+    if (zoomLbl) {
+      this.zoomLblCache = zoomLbl;
+      const nextZoomTxt = `${Math.round(this.vp.k * 100)}%`;
+      if (zoomLbl.textContent !== nextZoomTxt) zoomLbl.textContent = nextZoomTxt;
+    }
 
     const active = this.store.getActiveNodeOrNull();
     if (active) {
@@ -1548,25 +1658,34 @@ export class LocalVisorView {
     }
   }
 
-  private renderRulers(cssW: number, cssH: number, txEff: number, tyEff: number): void {
+  private renderRulers(
+    cssW: number,
+    cssH: number,
+    txEff: number,
+    tyEff: number,
+    force = false,
+  ): void {
     const key = `${cssW}:${cssH}:${txEff.toFixed(1)}:${tyEff.toFixed(1)}:${this.vp.k.toFixed(3)}`;
     if (key === this.lastRulerKey) return;
-    if (this.camTarget !== null) {
-      const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      if (nowMs - this.lastRulerRedrawMs < 50) return;
-      this.lastRulerRedrawMs = nowMs;
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (!force && this.isViewportMoving(nowMs)) {
+      if (nowMs - this.lastRulerRedrawMs < 65) {
+        this.scheduleTrailingRulerFlush();
+        return;
+      }
     }
+    this.lastRulerRedrawMs = nowMs;
     this.lastRulerKey = key;
-    const topSvg = this.hostEl.querySelector<SVGSVGElement>('.ruler-top-svg');
-    const leftSvg = this.hostEl.querySelector<SVGSVGElement>('.ruler-left-svg');
+    const topSvg = this.topRulerSvgCache ?? this.hostEl.querySelector<SVGSVGElement>('.ruler-top-svg');
+    const leftSvg = this.leftRulerSvgCache ?? this.hostEl.querySelector<SVGSVGElement>('.ruler-left-svg');
     if (!topSvg || !leftSvg) return;
     const res = renderDynamicRulersMarkup(cssW, cssH, txEff, tyEff, this.vp.k);
     topSvg.setAttribute('viewBox', res.topViewBox);
     topSvg.innerHTML = res.topInner;
     leftSvg.setAttribute('viewBox', res.leftViewBox);
     leftSvg.innerHTML = res.leftInner;
-    const lodEl = this.hostEl.querySelector('.stamp-lod');
-    if (lodEl) lodEl.textContent = res.lodLabel;
+    const lodEl = this.lodStampCache ?? this.hostEl.querySelector<HTMLElement>('.stamp-lod');
+    if (lodEl && lodEl.textContent !== res.lodLabel) lodEl.textContent = res.lodLabel;
   }
 
   private syncVernierAndReadout(): void {
@@ -1582,11 +1701,30 @@ export class LocalVisorView {
     const cssH = this.cachedStageH;
     const { txEff, tyEff } = this.getCameraOffsets(cssW, cssH);
 
+    const setReadoutLines = (l1: string, l2: string, l3: string): void => {
+      if (!this.readoutLine1El || !this.readoutLine2El || !this.readoutLine3El) {
+        readoutEl.innerHTML =
+          '<div class="vcr-line-1"></div><div class="vcr-line-2"></div><div class="vcr-line-3"></div>';
+        this.readoutLine1El = readoutEl.querySelector<HTMLElement>('.vcr-line-1');
+        this.readoutLine2El = readoutEl.querySelector<HTMLElement>('.vcr-line-2');
+        this.readoutLine3El = readoutEl.querySelector<HTMLElement>('.vcr-line-3');
+      }
+      if (this.readoutLine1El && this.readoutLine1El.textContent !== l1) {
+        this.readoutLine1El.textContent = l1;
+      }
+      if (this.readoutLine2El && this.readoutLine2El.textContent !== l2) {
+        this.readoutLine2El.textContent = l2;
+      }
+      if (this.readoutLine3El && this.readoutLine3El.textContent !== l3) {
+        this.readoutLine3El.textContent = l3;
+      }
+    };
+
     const cur = this.store.getActiveNodeOrNull();
     if (!cur) {
       if (this.lastReadoutKey !== '__EMPTY__') {
         this.lastReadoutKey = '__EMPTY__';
-        readoutEl.innerHTML = `<div class="vcr-line-1">STANDBY // 0 SECTORS</div><div class="vcr-line-2">TARGET [NONE]</div><div class="vcr-line-3">STATE: UNBOUND</div>`;
+        setReadoutLines('STANDBY // 0 SECTORS', 'TARGET [NONE]', 'STATE: UNBOUND');
       }
       return;
     }
@@ -1614,11 +1752,11 @@ export class LocalVisorView {
 
     const line1 = `PROBE XY [${rWX}, ${rWY}] · K=${kPct}%`;
     const line2 = this.pointer.hoveredExtTarget
-      ? `BRIDGE_PORT ↗ [${escapeHtml(this.pointer.hoveredExtTarget)}]`
-      : `TARGET [${escapeHtml(focusNode.code)} ${escapeHtml(focusNode.id)}] · L${metrics.depth} · ~${metrics.tokenEstimate}TOK`;
+      ? `BRIDGE_PORT ↗ [${this.pointer.hoveredExtTarget}]`
+      : `TARGET [${focusNode.code} ${focusNode.id}] · L${metrics.depth} · ~${metrics.tokenEstimate}TOK`;
     const line3 = `STATE: ${focusNode.isRoot ? 'ORIGIN' : metrics.ephemeral ? '0T_PENDING' : `SOLID_${focusNode.userTurns}T`} · KIDS:${metrics.childrenCount} · CROSS:${metrics.crossCount}`;
 
-    readoutEl.innerHTML = `<div class="vcr-line-1">${line1}</div><div class="vcr-line-2">${line2}</div><div class="vcr-line-3">${line3}</div>`;
+    setReadoutLines(line1, line2, line3);
   }
 
   private renderTopologyOutline(cl: SectorCluster, curId: string): void {
@@ -1872,7 +2010,11 @@ export class LocalVisorView {
     const cssH = Math.max(240, stageEl.clientHeight || this.cachedStageH);
     this.cachedStageW = cssW;
     this.cachedStageH = cssH;
-    svg.setAttribute('viewBox', `0 0 ${cssW} ${cssH}`);
+    const nextViewBox = `0 0 ${cssW} ${cssH}`;
+    if (nextViewBox !== this.lastSvgViewBox) {
+      svg.setAttribute('viewBox', nextViewBox);
+      this.lastSvgViewBox = nextViewBox;
+    }
     svg.classList.remove('has-hover');
     const { txEff, tyEff } = this.getCameraOffsets(cssW, cssH);
 
@@ -2119,9 +2261,21 @@ export class LocalVisorView {
       clearTimeout(this.cullRenderTimerId);
       this.cullRenderTimerId = null;
     }
+    if (this.rulerTrailingTimerId !== null) {
+      clearTimeout(this.rulerTrailingTimerId);
+      this.rulerTrailingTimerId = null;
+    }
+    const caf =
+      this.hostEl.ownerDocument.defaultView?.cancelAnimationFrame ?? cancelAnimationFrame;
+    if (this.pendingTransformRafId !== null) {
+      caf(this.pendingTransformRafId);
+      this.pendingTransformRafId = null;
+    }
+    if (this.pendingHoverRafId !== null) {
+      caf(this.pendingHoverRafId);
+      this.pendingHoverRafId = null;
+    }
     if (this.reticleRafId !== null) {
-      const caf =
-        this.hostEl.ownerDocument.defaultView?.cancelAnimationFrame ?? cancelAnimationFrame;
       caf(this.reticleRafId);
       this.reticleRafId = null;
     }
