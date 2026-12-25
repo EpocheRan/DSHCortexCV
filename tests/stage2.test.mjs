@@ -328,6 +328,22 @@ test('Stage 2: dynamic topology optimizer reorders sibling subtrees to pull link
   const cNodes = store.getClusterNodes('c1');
   const edges = store.getGraph().edges;
   const routed = routeClusterEdges(cNodes, edges);
+
+  // Regression: 有机肥 (left) -> 土地承载力 (right) must NOT cross over 猪当量 -> 土地承载力 center tree trunk
+  const organicToLoad = routed.get('有机肥\0土地承载力');
+  assert.ok(organicToLoad);
+  assert.ok(
+    organicToLoad.pts.length <= 6,
+    `Expected clean <=2-bend route for 有机肥->土地承载力, got ${organicToLoad.pts.length} pts`,
+  );
+  const pigX = store.getNode('猪当量').lx;
+  for (const [px] of organicToLoad.pts) {
+    assert.ok(
+      px < pigX - 2,
+      `有机肥->土地承载力 crossed center tree trunk at x=${pigX} (point x=${px.toFixed(1)})`,
+    );
+  }
+
   const manualKeys = ['有机肥\0土地承载力', '腐熟\0土地承载力', '堆肥\0土地承载力', '以草定畜\0土地承载力'];
   const labelBoxes = manualKeys.map((k) => {
     const poly = routed.get(k);

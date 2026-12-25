@@ -50,6 +50,10 @@ export interface CVPolylineRouteOptions {
   readonly targetPortOffset?: number;
   /** Other visible nodes in the cluster to route around without crossing cards */
   readonly obstacles?: readonly CVPolylineObstacle[];
+  /** Existing primary tree segments to penalize crossing during candidate route search */
+  readonly primarySegments?: readonly (readonly [Point2D, Point2D])[];
+  /** Existing routed secondary segments to penalize crossing during candidate route search */
+  readonly secondarySegments?: readonly (readonly [Point2D, Point2D])[];
 }
 
 export interface CVPolyline {
@@ -207,6 +211,49 @@ function longestSegmentMidpoint(pts: readonly Point2D[]): Point2D {
   return bestMid;
 }
 
+function segmentsStrictlyCross(a1: Point2D, a2: Point2D, b1: Point2D, b2: Point2D): boolean {
+  // Fast bbox reject
+  if (
+    Math.max(a1[0], a2[0]) <= Math.min(b1[0], b2[0]) + 1 ||
+    Math.min(a1[0], a2[0]) >= Math.max(b1[0], b2[0]) - 1 ||
+    Math.max(a1[1], a2[1]) <= Math.min(b1[1], b2[1]) + 1 ||
+    Math.min(a1[1], a2[1]) >= Math.max(b1[1], b2[1]) - 1
+  ) {
+    return false;
+  }
+  const ccw = (p: Point2D, q: Point2D, r: Point2D) =>
+    (r[1] - p[1]) * (q[0] - p[0]) > (q[1] - p[1]) * (r[0] - p[0]);
+  return (
+    ccw(a1, b1, b2) !== ccw(a2, b1, b2) && ccw(a1, a2, b1) !== ccw(a1, a2, b2)
+  );
+}
+
+function scoreOrthogonalCandidate(
+  rawPts: readonly Point2D[],
+  primarySegments: readonly (readonly [Point2D, Point2D])[],
+  secondarySegments: readonly (readonly [Point2D, Point2D])[],
+): number {
+  let len = 0;
+  let bends = 0;
+  let treeCrossings = 0;
+  let secCrossings = 0;
+  for (let i = 0; i < rawPts.length - 1; i++) {
+    const a = rawPts[i]!;
+    const b = rawPts[i + 1]!;
+    const segLen = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    if (segLen < 0.5) continue;
+    len += segLen;
+    if (i > 0) bends += 1;
+    for (const [p1, p2] of primarySegments) {
+      if (segmentsStrictlyCross(a, b, p1, p2)) treeCrossings += 1;
+    }
+    for (const [s1, s2] of secondarySegments) {
+      if (segmentsStrictlyCross(a, b, s1, s2)) secCrossings += 1;
+    }
+  }
+  return len + bends * 68 + treeCrossings * 360 + secCrossings * 180;
+}
+
 export function buildCVPolyline(
   ax: number,
   ay: number,
@@ -288,7 +335,9 @@ export function buildCVPolyline(
   const laneDelta =
     laneIndex === 0 ? 0 : (laneIndex % 2 === 1 ? 1 : -1) * Math.ceil(laneIndex / 2) * 8;
 
-  // 2. Secondary / multi-level edges: prefer minimal-bend clean L-route (1 bend) -> side-gutter (2 bends) -> corridor fallback
+  // 2. Secondary / multi-level edges: score all obstacle-free orthogonal candidates
+  //    (1-bend L-routes, 2-bend horizontal bus, 2-bend side-gutter, 4-bend corridor fallback)
+  //    minimizing Manhattan length + bend count + primary tree trunk crossings + secondary crossings.
   if (isSecondary || verticalSpan > TREE_LEVEL_H + 34) {
     const dirX = Math.abs(dxCenter) >= 20 ? Math.sign(dxCenter) : laneIndex % 2 === 0 ? 1 : -1;
     const y0Edge = down ? ay + ah / 2 : ay - ah / 2;
@@ -298,69 +347,99 @@ export function buildCVPolyline(
     const midObstacles = otherObstacles.filter((o) => o.ly > yLo + 8 && o.ly < yHi - 8);
     const explicitSrc = options?.sourcePortOffset;
     const explicitTgt = options?.targetPortOffset;
+    const primarySegs = options?.primarySegments ?? [];
+    const secondarySegs = options?.secondarySegments ?? [];
 
-    // 2a. Clean 1-bend L-route: exit bottom/top of source straight into side port of target
-    //     (e.g., 土地承载力 -> 根瘤菌固氮 when space under source is open!)
+    interface CandidateSpec {
+      readonly raw: Point2D[];
+      readonly radius: number;
+      readonly labelPos?: Point2D;
+    }
+    const candidates: CandidateSpec[] = [];
+
+    const horizPortA =
+      explicitSrc !== undefined ? explicitSrc : Math.abs(dxCenter) < 20 ? dirX * 26 : dirX * 26;
+    const horizPortB =
+      explicitTgt !== undefined ? explicitTgt : Math.abs(dxCenter) < 20 ? dirX * 26 : -dirX * 26;
+    const vertPortA =
+      explicitSrc !== undefined ? explicitSrc : Math.max(-14, Math.min(14, laneDelta));
+    const vertPortB =
+      explicitTgt !== undefined ? explicitTgt : Math.max(-14, Math.min(14, laneDelta));
+
+    // Candidate A: 1-bend L-route (exit bottom/top of source -> straight into side port of target)
     if (Math.abs(dxCenter) > hwA * 0.8) {
-      const l1StartX =
-        ax + (explicitSrc !== undefined ? explicitSrc : laneIndex === 0 ? 0 : dirX * Math.min(28, laneIndex * 10));
+      const l1StartX = ax + (explicitSrc !== undefined ? explicitSrc : 0);
       const l1EndX = bx - dirX * hwB;
-      const l1EndY = by + (explicitTgt !== undefined ? explicitTgt : Math.max(-14, Math.min(14, laneDelta)));
-      const l1Raw: Point2D[] = [
-        [l1StartX, y0Edge],
-        [l1StartX, l1EndY],
-        [l1EndX, l1EndY],
-      ];
-      if (!polylineHitsObstacles(l1Raw, otherObstacles, 6)) {
-        const pts = chamferOrthogonalPoints(l1Raw, 14);
-        return buildPolylineResult(pts, longestSegmentMidpoint(pts));
-      }
+      const l1EndY = by + vertPortB;
+      candidates.push({
+        raw: [
+          [l1StartX, y0Edge],
+          [l1StartX, l1EndY],
+          [l1EndX, l1EndY],
+        ],
+        radius: 14,
+      });
 
-      // 2b. Clean 1-bend L-route mirror: exit side port of source straight across, then drop into top/bottom of target
+      // Candidate B: 1-bend L-route mirror (exit side port of source -> straight into top/bottom of target)
       const l2StartX = ax + dirX * hwA;
-      const l2StartY = ay + (explicitSrc !== undefined ? explicitSrc : Math.max(-14, Math.min(14, laneDelta)));
-      const l2EndX =
-        bx + (explicitTgt !== undefined ? explicitTgt : laneIndex === 0 ? 0 : -dirX * Math.min(28, laneIndex * 10));
-      const l2Raw: Point2D[] = [
-        [l2StartX, l2StartY],
-        [l2EndX, l2StartY],
-        [l2EndX, y3Edge],
-      ];
-      if (!polylineHitsObstacles(l2Raw, otherObstacles, 6)) {
-        const pts = chamferOrthogonalPoints(l2Raw, 14);
-        return buildPolylineResult(pts, longestSegmentMidpoint(pts));
-      }
+      const l2StartY = ay + vertPortA;
+      const l2EndX = bx + (explicitTgt !== undefined ? explicitTgt : 0);
+      candidates.push({
+        raw: [
+          [l2StartX, l2StartY],
+          [l2EndX, l2StartY],
+          [l2EndX, y3Edge],
+        ],
+        radius: 14,
+      });
     }
 
-    // 2c. Clean 2-bend side-gutter-side route when intermediate cards block both source & target columns
+    // Candidate C: 2-bend single horizontal bus (ideal for adjacent rows like 有机肥 -> 土地承载力!)
+    if (midObstacles.length === 0) {
+      const busLaneShift =
+        laneIndex === 0 ? 0 : (laneIndex % 2 === 1 ? 1 : -1) * Math.ceil(laneIndex / 2) * 8;
+      const busY = Math.max(yLo + 14, Math.min(yHi - 14, (y0Edge + y3Edge) * 0.5 + busLaneShift));
+      const bx0 = ax + horizPortA;
+      const bx3 = bx + horizPortB;
+      candidates.push({
+        raw: [
+          [bx0, y0Edge],
+          [bx0, busY],
+          [bx3, busY],
+          [bx3, y3Edge],
+        ],
+        radius: 12,
+        labelPos: [(bx0 + bx3) * 0.5, busY],
+      });
+    }
+
+    // Candidate D: 2-bend side-gutter-side route (clean vertical channel between columns)
     const sideStartX = ax + dirX * hwA;
     const sideEndX = Math.abs(dxCenter) < 20 ? bx + dirX * hwB : bx - dirX * hwB;
     const gutterX = chooseClearVerticalGutter(sideStartX, sideEndX, midObstacles, laneIndex);
-    const sideStartY = ay + (explicitSrc !== undefined ? explicitSrc : Math.max(-14, Math.min(14, laneDelta)));
-    const sideEndY = by + (explicitTgt !== undefined ? explicitTgt : Math.max(-14, Math.min(14, laneDelta)));
-    const cRouteRaw: Point2D[] = [
-      [sideStartX, sideStartY],
-      [gutterX, sideStartY],
-      [gutterX, sideEndY],
-      [sideEndX, sideEndY],
-    ];
-    if (!polylineHitsObstacles(cRouteRaw, otherObstacles, 6)) {
-      const pts = chamferOrthogonalPoints(cRouteRaw, 12);
-      return buildPolylineResult(pts, [gutterX, (sideStartY + sideEndY) * 0.5]);
-    }
+    const sideStartY = ay + vertPortA;
+    const sideEndY = by + vertPortB;
+    candidates.push({
+      raw: [
+        [sideStartX, sideStartY],
+        [gutterX, sideStartY],
+        [gutterX, sideEndY],
+        [sideEndX, sideEndY],
+      ],
+      radius: 12,
+      labelPos: [gutterX, (sideStartY + sideEndY) * 0.5],
+    });
 
-    // 2d. Fallback: horizontal corridor -> clear vertical gutter -> horizontal corridor
-    const portOffsetA = explicitSrc !== undefined ? explicitSrc : Math.abs(dxCenter) < 20 ? dirX * 30 : dirX * 26;
-    const portOffsetB = explicitTgt !== undefined ? explicitTgt : Math.abs(dxCenter) < 20 ? dirX * 30 : -dirX * 26;
-    const fx0 = ax + portOffsetA;
-    const fx3 = bx + portOffsetB;
+    // Candidate E: 4-bend corridor -> clear vertical gutter -> corridor fallback
+    const fx0 = ax + horizPortA;
+    const fx3 = bx + horizPortB;
     const fbGutterX = chooseClearVerticalGutter(fx0, fx3, midObstacles, laneIndex);
     const corridorGap = Math.min(26, Math.max(14, Math.abs(y3Edge - y0Edge) * 0.14));
     const laneShift = (laneIndex % 3) * 8;
     const exitY = y0Edge + dirY * (corridorGap + laneShift);
     const entryY = y3Edge - dirY * (corridorGap + laneShift);
-    const pts = chamferOrthogonalPoints(
-      [
+    const fallbackSpec: CandidateSpec = {
+      raw: [
         [fx0, y0Edge],
         [fx0, exitY],
         [fbGutterX, exitY],
@@ -368,9 +447,25 @@ export function buildCVPolyline(
         [fx3, entryY],
         [fx3, y3Edge],
       ],
-      11,
-    );
-    return buildPolylineResult(pts, [fbGutterX, (exitY + entryY) * 0.5]);
+      radius: 11,
+      labelPos: [fbGutterX, (exitY + entryY) * 0.5],
+    };
+    candidates.push(fallbackSpec);
+
+    let bestSpec: CandidateSpec | null = null;
+    let bestScore = Infinity;
+    for (const cand of candidates) {
+      if (polylineHitsObstacles(cand.raw, otherObstacles, 6)) continue;
+      const score = scoreOrthogonalCandidate(cand.raw, primarySegs, secondarySegs);
+      if (score < bestScore) {
+        bestScore = score;
+        bestSpec = cand;
+      }
+    }
+
+    const chosen = bestSpec ?? fallbackSpec;
+    const pts = chamferOrthogonalPoints(chosen.raw, chosen.radius);
+    return buildPolylineResult(pts, chosen.labelPos ?? longestSegmentMidpoint(pts));
   }
 
   // 3. Adjacent-row primary tree edges: crisp 45°-chamfered PCB Manhattan bus
@@ -504,19 +599,32 @@ function detectPortSide(pt: Point2D, node: Pick<GraphNode, 'lx' | 'ly' | 'isRoot
   return 'bottom';
 }
 
-function distributePortOffsets(count: number, maxHalfSpan: number, avoidZero: boolean): number[] {
+function distributePortOffsets(
+  count: number,
+  maxHalfSpan: number,
+  avoidZero: boolean,
+  preferredSide: -1 | 1 = 1,
+): number[] {
   if (count <= 0) return [];
-  if (count === 1) return [avoidZero ? Math.min(26, maxHalfSpan * 0.72) : 0];
+  if (count === 1) return [avoidZero ? preferredSide * Math.min(26, Math.round(maxHalfSpan * 0.72)) : 0];
   const step = (maxHalfSpan * 2) / (count + 1);
   const out: number[] = [];
   for (let i = 0; i < count; i++) {
     let val = -maxHalfSpan + step * (i + 1);
-    if (avoidZero && Math.abs(val) < 10) {
-      val = val >= 0 ? 14 : -14;
+    if (avoidZero && Math.abs(val) < 12) {
+      val = val >= 0 ? 16 : -16;
     }
     out.push(Math.round(val));
   }
   return out;
+}
+
+function collectSegmentsFromPoly(pts: readonly Point2D[]): (readonly [Point2D, Point2D])[] {
+  const segs: (readonly [Point2D, Point2D])[] = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    segs.push([pts[i]!, pts[i + 1]!]);
+  }
+  return segs;
 }
 
 interface Box2D {
@@ -569,7 +677,8 @@ export function routeClusterEdges(
     }
   }
 
-  // Pass 1: route primary tree edges cleanly
+  // Pass 1: route primary tree edges cleanly and collect their segments for crossing-avoidance search
+  const primarySegments: (readonly [Point2D, Point2D])[] = [];
   for (const e of primaryEdges) {
     const a = nodeMap.get(e.from)!;
     const b = nodeMap.get(e.to)!;
@@ -583,12 +692,14 @@ export function routeClusterEdges(
       { isSecondary: false, obstacles: nodes },
     );
     routed.set(`${e.from}\0${e.to}`, poly);
+    primarySegments.push(...collectSegmentsFromPoly(poly.pts));
   }
 
-  // Pass 2: initial probe of secondary edges to determine preferred exit/entry faces
+  // Pass 2: initial probe of secondary edges (crossing-aware against primary tree trunks!)
   interface PortSlotRef {
     readonly edgeKey: string;
     readonly end: 'source' | 'target';
+    readonly nodeX: number;
     readonly otherX: number;
     readonly otherY: number;
   }
@@ -607,23 +718,24 @@ export function routeClusterEdges(
       b.lx,
       b.ly,
       b.isRoot ? 52 : 46,
-      { isSecondary: true, laneIndex: idx, obstacles: nodes },
+      { isSecondary: true, laneIndex: idx, obstacles: nodes, primarySegments },
     );
     const srcSide = detectPortSide(probe.p0, a);
     const tgtSide = detectPortSide(probe.p3, b);
 
     const srcKey = `${a.id}:${srcSide}`;
     const srcList = faceBuckets.get(srcKey) ?? [];
-    srcList.push({ edgeKey: key, end: 'source', otherX: b.lx, otherY: b.ly });
+    srcList.push({ edgeKey: key, end: 'source', nodeX: a.lx, otherX: b.lx, otherY: b.ly });
     faceBuckets.set(srcKey, srcList);
 
     const tgtKey = `${b.id}:${tgtSide}`;
     const tgtList = faceBuckets.get(tgtKey) ?? [];
-    tgtList.push({ edgeKey: key, end: 'target', otherX: a.lx, otherY: a.ly });
+    tgtList.push({ edgeKey: key, end: 'target', nodeX: b.lx, otherX: a.lx, otherY: a.ly });
     faceBuckets.set(tgtKey, tgtList);
   });
 
   // Sort every face bucket geometrically so fan-in/fan-out links NEVER cross at the card face
+  // and NEVER cross over a center tree trunk to reach the opposite half of a top/bottom face!
   const assignedOffsets = new Map<string, { source?: number; target?: number }>();
   for (const [bucketKey, list] of faceBuckets.entries()) {
     const side = bucketKey.slice(bucketKey.lastIndexOf(':') + 1) as PortSide;
@@ -633,18 +745,40 @@ export function routeClusterEdges(
         ? u.otherY - v.otherY || u.otherX - v.otherX
         : u.otherX - v.otherX || u.otherY - v.otherY,
     );
-    const maxSpan = isVerticalFace ? 15 : 36;
+    const maxSpan = isVerticalFace ? 15 : 38;
     const avoidCenter = !isVerticalFace && treeOccupiedFace.has(bucketKey);
-    const offsets = distributePortOffsets(list.length, maxSpan, avoidCenter);
-    list.forEach((slot, i) => {
-      const rec = assignedOffsets.get(slot.edgeKey) ?? {};
-      if (slot.end === 'source') rec.source = offsets[i]!;
-      else rec.target = offsets[i]!;
-      assignedOffsets.set(slot.edgeKey, rec);
-    });
+
+    if (avoidCenter) {
+      // Strictly keep left-side counterparts on negative offsets and right-side counterparts on positive offsets
+      const leftSlots = list.filter((s) => s.otherX < s.nodeX);
+      const rightSlots = list.filter((s) => s.otherX >= s.nodeX);
+      const assignSideRange = (slots: PortSlotRef[], minOff: number, maxOff: number) => {
+        if (slots.length === 0) return;
+        const step = (maxOff - minOff) / (slots.length + 1);
+        slots.forEach((slot, i) => {
+          const val = Math.round(minOff + step * (i + 1));
+          const rec = assignedOffsets.get(slot.edgeKey) ?? {};
+          if (slot.end === 'source') rec.source = val;
+          else rec.target = val;
+          assignedOffsets.set(slot.edgeKey, rec);
+        });
+      };
+      assignSideRange(leftSlots, -maxSpan, -14);
+      assignSideRange(rightSlots, 14, maxSpan);
+    } else {
+      const preferredSide: -1 | 1 = list[0] && list[0].otherX < list[0].nodeX ? -1 : 1;
+      const offsets = distributePortOffsets(list.length, maxSpan, false, preferredSide);
+      list.forEach((slot, i) => {
+        const rec = assignedOffsets.get(slot.edgeKey) ?? {};
+        if (slot.end === 'source') rec.source = offsets[i]!;
+        else rec.target = offsets[i]!;
+        assignedOffsets.set(slot.edgeKey, rec);
+      });
+    }
   }
 
-  // Pass 3: re-route secondary edges with their globally coordinated sorted ports
+  // Pass 3: re-route secondary edges sequentially with crossing-aware search against primary + prior secondary segments
+  const secondarySegments: (readonly [Point2D, Point2D])[] = [];
   for (const e of secondaryEdges) {
     const key = `${e.from}\0${e.to}`;
     const a = nodeMap.get(e.from)!;
@@ -663,9 +797,12 @@ export function routeClusterEdges(
         ...(off?.source !== undefined ? { sourcePortOffset: off.source } : {}),
         ...(off?.target !== undefined ? { targetPortOffset: off.target } : {}),
         obstacles: nodes,
+        primarySegments,
+        secondarySegments,
       },
     );
     routed.set(key, poly);
+    secondarySegments.push(...collectSegmentsFromPoly(poly.pts));
   }
 
   // Pass 4: global label de-overlap against ALL node cards and previously placed edge labels
