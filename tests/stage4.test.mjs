@@ -7,6 +7,8 @@ import test from 'node:test';
 import {
   COLLAPSED_CLUSTER_H,
   COLLAPSED_CLUSTER_W,
+  COMPOSER_COMPACT_ENTER_PX,
+  COMPOSER_COMPACT_EXIT_PX,
   CortexStore,
   HOT_FRAME_INTERVAL_MS,
   IDLE_FRAME_INTERVAL_MS,
@@ -22,9 +24,12 @@ import {
   computeZ1SilhouetteRects,
   createCortexHostController,
   createSeedWorkspace,
+  findComposerMeasureTarget,
   isMacroBeaconMode,
+  observeComposerCompact,
   renderPhysicalCVEdgeSvg,
   renderPhysicalCVNodeSvg,
+  resolveComposerCompactState,
 } from '../dist/index.js';
 
 function assertZeroOverlap(clusters, targets) {
@@ -427,4 +432,70 @@ test('Stage 4: expanded macro cluster geometry guarantees strict zero node overl
   store.syncAllClusterMacroGeometry();
   assert.equal(c1.w, geom.w);
   assert.equal(c1.h, geom.h);
+});
+
+test('Stage 4: composer compact detector skips display:contents wrappers and measures enclosing editor card with hysteresis', () => {
+  const makeEl = ({ width, display = 'flex', hasEditor = false, parent = null, doc = null }) => ({
+    clientWidth: display === 'contents' ? 0 : width,
+    parentElement: parent,
+    ownerDocument: doc,
+    getBoundingClientRect: () => ({ width: display === 'contents' ? 0 : width }),
+    querySelector: (sel) => (hasEditor && sel.includes('textarea') ? {} : null),
+    __display: display,
+  });
+
+  const resizeListeners = new Set();
+  const observed = [];
+  class FakeRO {
+    constructor(cb) {
+      this.cb = cb;
+    }
+    observe(target) {
+      observed.push({ ro: this, target });
+    }
+    disconnect() {}
+  }
+
+  const win = {
+    innerWidth: 1400,
+    ResizeObserver: FakeRO,
+    getComputedStyle: (el) => ({ display: el.__display ?? 'block' }),
+    addEventListener: (type, fn) => {
+      if (type === 'resize') resizeListeners.add(fn);
+    },
+    removeEventListener: (type, fn) => {
+      if (type === 'resize') resizeListeners.delete(fn);
+    },
+  };
+  const doc = { defaultView: win, body: {}, documentElement: makeEl({ width: 1400 }) };
+  doc.documentElement.ownerDocument = doc;
+
+  // Wide outer form (1200px) -> narrow composer card (366px, contains textarea) -> toolbar -> display:contents slot wrapper -> btn
+  const outerForm = makeEl({ width: 1200, display: 'block', hasEditor: true, parent: doc.body, doc });
+  const composerCard = makeEl({ width: 366, display: 'flex', hasEditor: true, parent: outerForm, doc });
+  const toolbarLeft = makeEl({ width: 340, display: 'flex', hasEditor: false, parent: composerCard, doc });
+  const slotWrapper = makeEl({ width: 0, display: 'contents', hasEditor: false, parent: toolbarLeft, doc });
+  const btn = makeEl({ width: 110, display: 'inline-flex', hasEditor: false, parent: slotWrapper, doc });
+
+  assert.equal(findComposerMeasureTarget(btn), composerCard);
+
+  const states = [];
+  const dispose = observeComposerCompact(btn, (c) => states.push(c));
+  // Immediately detects narrow composer card (366 < 760)
+  assert.deepEqual(states, [true]);
+  assert.equal(observed[0]?.target, composerCard);
+
+  // Hysteresis: stays compact between ENTER (760) and EXIT (800), expands above EXIT
+  assert.equal(resolveComposerCompactState(COMPOSER_COMPACT_ENTER_PX + 10, true), true);
+  assert.equal(resolveComposerCompactState(COMPOSER_COMPACT_EXIT_PX + 10, true), false);
+  assert.equal(resolveComposerCompactState(COMPOSER_COMPACT_ENTER_PX - 1, false), true);
+
+  // Dynamic resize widens composer card to 920px -> expands back out of compact
+  composerCard.clientWidth = 920;
+  composerCard.getBoundingClientRect = () => ({ width: 920 });
+  observed[0].ro.cb([]);
+  assert.deepEqual(states, [true, false]);
+
+  dispose();
+  assert.equal(resizeListeners.size, 0);
 });

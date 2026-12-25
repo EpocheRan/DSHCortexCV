@@ -1155,41 +1155,6 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
   flex-shrink: 0;
   transition: background 0.14s ease, box-shadow 0.14s ease;
 }
-.cv-composer-btn.is-compact {
-  width: 22px;
-  height: 22px;
-  padding: 0;
-  gap: 0;
-  justify-content: center;
-  border-radius: 50%;
-  clip-path: none;
-}
-.cv-composer-btn.is-compact::before,
-.cv-composer-btn.is-compact::after {
-  display: none;
-}
-.cv-composer-btn.is-compact .cv-composer-dot {
-  display: block;
-}
-.cv-composer-btn.is-compact.is-active .cv-composer-dot {
-  background: #c8ff00;
-  box-shadow: 0 0 7px rgba(200, 255, 0, 0.75);
-}
-.cv-composer-btn.is-compact.is-picking .cv-composer-dot {
-  background: #c8ff00;
-  color: #c8ff00;
-  animation: cvLedPulse 0.9s infinite;
-}
-.cv-composer-btn.is-compact.is-lost .cv-composer-dot {
-  background: #ff334b;
-  color: #ff334b;
-  animation: cvLedPulse 1.1s infinite;
-}
-.cv-composer-btn.is-compact .cv-composer-code-pill,
-.cv-composer-btn.is-compact .cv-composer-sub,
-.cv-composer-btn.is-compact .cv-composer-full-txt {
-  display: none;
-}
 .cv-composer-btn::before {
   content: '';
   position: absolute;
@@ -1286,6 +1251,43 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
   font-weight: 700;
   opacity: 0.72;
 }
+.cv-composer-btn.is-compact {
+  width: 24px;
+  min-width: 24px;
+  max-width: 24px;
+  height: 24px;
+  padding: 0;
+  gap: 0;
+  justify-content: center;
+  border-radius: 50%;
+  clip-path: none;
+}
+.cv-composer-btn.is-compact::before,
+.cv-composer-btn.is-compact::after {
+  display: none;
+}
+.cv-composer-btn.is-compact .cv-composer-dot {
+  display: block;
+}
+.cv-composer-btn.is-compact.is-active .cv-composer-dot {
+  background: #c8ff00;
+  box-shadow: 0 0 7px rgba(200, 255, 0, 0.78);
+}
+.cv-composer-btn.is-compact.is-picking .cv-composer-dot {
+  background: #c8ff00;
+  color: #c8ff00;
+  animation: cvLedPulse 0.9s infinite;
+}
+.cv-composer-btn.is-compact.is-lost .cv-composer-dot {
+  background: #ff334b;
+  color: #ff334b;
+  animation: cvLedPulse 1.1s infinite;
+}
+.cv-composer-btn.is-compact .cv-composer-code-pill,
+.cv-composer-btn.is-compact .cv-composer-sub,
+.cv-composer-btn.is-compact .cv-composer-full-txt {
+  display: none;
+}
 .cv-scan-btn {
   position: relative;
   display: inline-flex;
@@ -1313,24 +1315,6 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
   overflow: hidden;
   clip-path: polygon(5px 0, 100% 0, 100% calc(100% - 5px), calc(100% - 5px) 100%, 0 100%, 0 5px);
   transition: border-color 0.14s ease, box-shadow 0.14s ease, color 0.14s ease, transform 0.12s ease;
-}
-.cv-scan-btn.is-compact {
-  width: 22px;
-  height: 22px;
-  padding: 0;
-  gap: 0;
-  justify-content: center;
-  border-radius: 50%;
-  clip-path: none;
-}
-.cv-scan-btn.is-compact .cv-scan-lbl,
-.cv-scan-btn.is-compact .cv-scan-state {
-  display: none;
-}
-.cv-scan-btn.is-compact .cv-scan-led {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
 }
 .cv-scan-btn:hover {
   border-color: #2ce6a8;
@@ -1394,6 +1378,30 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
 .cv-scan-btn.is-on .cv-scan-state {
   background: rgba(44, 230, 168, 0.22);
   color: #7affd2;
+}
+.cv-scan-btn.is-compact {
+  width: 24px;
+  min-width: 24px;
+  max-width: 24px;
+  height: 24px;
+  padding: 0;
+  gap: 0;
+  justify-content: center;
+  border-radius: 50%;
+  clip-path: none;
+}
+.cv-scan-btn.is-compact .cv-scan-lbl,
+.cv-scan-btn.is-compact .cv-scan-state {
+  display: none;
+}
+.cv-scan-btn.is-compact .cv-scan-led {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+.cv-scan-btn.is-compact .cv-scan-spinner {
+  width: 11px;
+  height: 11px;
 }
 .cv-hud-popover {
   position: fixed;

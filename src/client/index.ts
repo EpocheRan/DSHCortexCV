@@ -24,6 +24,7 @@ import {
   SidebarWidthSyncController,
   type SidebarRightWidthApiLike,
 } from '../ui/sidebar-width-sync.js';
+import { observeComposerCompact } from '../ui/composer-compact.js';
 import { ensureCortexStylesInjected } from '../ui/styles.js';
 
 const CORTEX_API_ROUTE = '/api/cortex-cv';
@@ -1616,7 +1617,12 @@ export function apply(ctx: DshClientContextLike): void {
     if (!React) return null;
     const [compact, setCompact] = React.useState(false);
     const [checkedSid, setCheckedSid] = React.useState<string | null>(null);
+    const [btnEl, setBtnEl] = React.useState<HTMLButtonElement | null>(null);
     const btnRef = React.useRef<HTMLButtonElement | null>(null);
+    const attachBtnRef = React.useRef((el: HTMLButtonElement | null) => {
+      btnRef.current = el;
+      setBtnEl((prev) => (prev === el ? prev : el));
+    });
     const sid = props.sessionId;
 
     let liveTitle: string | undefined;
@@ -1672,29 +1678,11 @@ export function apply(ctx: DshClientContextLike): void {
     }, [sid]);
 
     React.useEffect(() => {
-      const btn = btnRef.current;
-      if (!btn) return;
-      hostDoc = btn.ownerDocument;
+      if (!btnEl) return;
+      hostDoc = btnEl.ownerDocument;
       ensureCortexStylesInjected(hostDoc);
-
-      const measureTarget =
-        (btn.closest('form') as HTMLElement | null) ??
-        btn.parentElement?.parentElement ??
-        btn.parentElement;
-      if (!measureTarget) return;
-      const RO = hostDoc.defaultView?.ResizeObserver ?? globalThis.ResizeObserver;
-      if (typeof RO === 'function') {
-        const ro = new RO((entries) => {
-          const w = entries[0]?.contentRect?.width ?? measureTarget.clientWidth;
-          if (w > 0) setCompact(w < 820);
-        });
-        ro.observe(measureTarget);
-        return () => ro.disconnect();
-      }
-      const w = measureTarget.clientWidth;
-      if (w > 0) setCompact(w < 820);
-      return undefined;
-    }, [sid]);
+      return observeComposerCompact(btnEl, setCompact);
+    }, [btnEl]);
 
     React.useEffect(() => {
       if (btnRef.current) {
@@ -1797,7 +1785,7 @@ export function apply(ctx: DshClientContextLike): void {
     return React.createElement(
       'button',
       {
-        ref: btnRef,
+        ref: attachBtnRef.current,
         type: 'button',
         className: btnClass,
         title:
@@ -1857,41 +1845,22 @@ export function apply(ctx: DshClientContextLike): void {
       `${isHighlightEnabledForSession(sid) ? 1 : 0}:${isSessionExtracting(sid) ? 1 : 0}`;
     const [, setToggleSig] = React.useState(readToggleSig);
     const [compact, setCompact] = React.useState(false);
-    const btnRef = React.useRef<HTMLButtonElement | null>(null);
+    const [btnEl, setBtnEl] = React.useState<HTMLButtonElement | null>(null);
+    const attachBtnRef = React.useRef((el: HTMLButtonElement | null) => {
+      setBtnEl((prev) => (prev === el ? prev : el));
+    });
 
     React.useEffect(() => {
-      const btn = btnRef.current;
-      let disconnectRo: (() => void) | undefined;
-      if (btn) {
-        const doc = btn.ownerDocument;
-        ensureCortexStylesInjected(doc);
-        const measureTarget =
-          (btn.closest('form') as HTMLElement | null) ??
-          btn.parentElement?.parentElement ??
-          btn.parentElement;
-        if (measureTarget) {
-          const RO = doc.defaultView?.ResizeObserver ?? globalThis.ResizeObserver;
-          if (typeof RO === 'function') {
-            const ro = new RO((entries) => {
-              const w = entries[0]?.contentRect?.width ?? measureTarget.clientWidth;
-              if (w > 0) setCompact(w < 820);
-            });
-            ro.observe(measureTarget);
-            disconnectRo = () => ro.disconnect();
-          } else {
-            const w = measureTarget.clientWidth;
-            if (w > 0) setCompact(w < 820);
-          }
-        }
-      }
-      const unsub = subscribeUi(() => {
+      if (!btnEl) return;
+      ensureCortexStylesInjected(btnEl.ownerDocument);
+      return observeComposerCompact(btnEl, setCompact);
+    }, [btnEl]);
+
+    React.useEffect(() => {
+      return subscribeUi(() => {
         const next = readToggleSig();
         setToggleSig((prev) => (prev === next ? prev : next));
       });
-      return () => {
-        unsub();
-        disconnectRo?.();
-      };
     }, [sid]);
 
     const on = isHighlightEnabledForSession(sid);
@@ -1899,7 +1868,7 @@ export function apply(ctx: DshClientContextLike): void {
     return React.createElement(
       'button',
       {
-        ref: btnRef,
+        ref: attachBtnRef.current,
         type: 'button',
         className: `cv-scan-btn ${on ? 'is-on' : ''} ${busy ? 'is-busy' : ''} ${compact ? 'is-compact' : ''}`,
         title: busy

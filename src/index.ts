@@ -269,6 +269,14 @@ export {
 export { CortexApp, type CortexAppOptions } from './ui/cortex-app.js';
 
 export {
+  COMPOSER_COMPACT_ENTER_PX,
+  COMPOSER_COMPACT_EXIT_PX,
+  findComposerMeasureTarget,
+  observeComposerCompact,
+  resolveComposerCompactState,
+} from './ui/composer-compact.js';
+
+export {
   PromptDefinitionSchema,
   PromptModelTierSchema,
   PromptOutputContractSchema,
