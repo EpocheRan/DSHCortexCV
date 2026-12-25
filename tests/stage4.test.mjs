@@ -1,19 +1,25 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
 import {
   COLLAPSED_CLUSTER_H,
   COLLAPSED_CLUSTER_W,
+  CortexStore,
   HOT_FRAME_INTERVAL_MS,
   IDLE_FRAME_INTERVAL_MS,
+  LocalFallbackHostAdapter,
   computeAutoFitCamera,
   computeFractalLOD,
   computeGlobalLayoutTargets,
   computeOpticFrameIntervalMs,
+  createCortexHostController,
   createSeedWorkspace,
   isMacroBeaconMode,
+  renderPhysicalCVEdgeSvg,
+  renderPhysicalCVNodeSvg,
 } from '../dist/index.js';
 
 function assertZeroOverlap(clusters, targets) {
@@ -170,4 +176,73 @@ test('Stage 4: DSH plugin client bundle and standalone workbench bundle build ar
 
   const workbenchCode = await fs.readFile(path.resolve('dist/workbench.js'), 'utf8');
   assert.ok(workbenchCode.length > 5000);
+});
+
+test('Stage 4: large-graph O(1) store indexes, compact zoom LOD SVG reduction, and graphOnly persistence', async () => {
+  const { graph, transcripts } = createSeedWorkspace('scale-ws');
+  const store = new CortexStore(graph, transcripts);
+
+  // Spawn 300 additional nodes inside c1 to simulate a large dense sector
+  const t0 = performance.now();
+  for (let i = 0; i < 300; i++) {
+    const parentId = i === 0 ? '黑洞' : `概念节点_${Math.floor((i - 1) / 3)}`;
+    store.spawnOrTeleport({
+      term: `概念节点_${i}`,
+      spawnKind: '点词分化',
+      parentNodeId: store.getNode(parentId) ? parentId : '黑洞',
+      skipPersist: true,
+    });
+  }
+  const c1Nodes = store.getClusterNodes('c1');
+  assert.ok(c1Nodes.length >= 300);
+  // O(1) metrics computation across all 300+ nodes must stay blazing fast
+  for (const n of c1Nodes) {
+    const m = store.getNodeMetrics(n.id);
+    assert.ok(m.depth >= 0);
+  }
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 2000, `Expected 300-node build+metrics < 2000ms, got ${elapsedMs.toFixed(1)}ms`);
+
+  // Bridge partner index matches cross-sector edges in O(1)
+  const partners = store.getBridgePartnerClusterIds('c1');
+  assert.ok(partners.has('c7'));
+
+  // Compact LOD cuts node/edge SVG element markup dramatically while keeping interactive identifiers
+  const sampleChild = store.getNode('概念节点_10');
+  const sampleParent = store.getNode(sampleChild.parent);
+  const sampleMetrics = store.getNodeMetrics(sampleChild.id);
+  const fullNodeSvg = renderPhysicalCVNodeSvg(sampleChild, sampleMetrics, '黑洞', false, 'full');
+  const compactNodeSvg = renderPhysicalCVNodeSvg(sampleChild, sampleMetrics, '黑洞', false, 'compact');
+  assert.match(compactNodeSvg, /data-node-id="概念节点_10"/);
+  assert.ok(
+    compactNodeSvg.length < fullNodeSvg.length * 0.45,
+    `Expected compact node SVG < 45% of full (${compactNodeSvg.length} vs ${fullNodeSvg.length})`,
+  );
+
+  const sampleEdge = store.getGraph().edges.find((e) => e.to === sampleChild.id);
+  const fullEdgeSvg = renderPhysicalCVEdgeSvg(sampleEdge, sampleParent, sampleChild, '黑洞', true, 'full');
+  const compactEdgeSvg = renderPhysicalCVEdgeSvg(sampleEdge, sampleParent, sampleChild, '黑洞', true, 'compact');
+  assert.match(compactEdgeSvg, /data-to="概念节点_10"/);
+  assert.ok(
+    compactEdgeSvg.length < fullEdgeSvg.length * 0.35,
+    `Expected compact edge SVG < 35% of full (${compactEdgeSvg.length} vs ${fullEdgeSvg.length})`,
+  );
+
+  // saveGraphOnly writes graph.json without wiping existing host transcripts
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cortex-cv-graphonly-'));
+  try {
+    const adapter = new LocalFallbackHostAdapter(tmpDir, { persistToDisk: true, seedMode: 'demo' });
+    const ctrl = createCortexHostController(adapter);
+    const snapBefore = await ctrl.getSnapshot();
+    const transcriptCountBefore = Object.keys(snapBefore.transcripts).length;
+    assert.ok(transcriptCountBefore > 0);
+
+    const updatedGraph = store.getGraphSnapshot();
+    await ctrl.saveGraphOnly(updatedGraph);
+    const snapAfter = await ctrl.getSnapshot();
+    assert.equal(snapAfter.graph.nodes.length, updatedGraph.nodes.length);
+    assert.equal(Object.keys(snapAfter.transcripts).length, transcriptCountBefore);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });

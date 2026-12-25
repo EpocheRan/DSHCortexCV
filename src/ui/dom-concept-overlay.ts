@@ -98,6 +98,16 @@ export function collectConceptRangesInElement(
   if (terms.length === 0) return [];
   terms.sort((a, b) => b.length - a.length);
 
+  const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const asciiTermSet = new Set<string>();
+  for (const term of terms) {
+    if (/^[A-Za-z0-9._-]+$/.test(term)) {
+      asciiTermSet.add(term);
+    }
+  }
+  // Single-pass compiled alternation regex (longest terms first) replaces O(textNodes * terms) indexOf loops
+  const combinedRe = new RegExp(terms.map(escapeRe).join('|'), 'g');
+
   const walker = ownerDoc.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT);
   const entries: HighlightHitEntry[] = [];
   let current: Node | null = walker.nextNode();
@@ -106,44 +116,29 @@ export function collectConceptRangesInElement(
     const textNode = current as Text;
     const raw = textNode.nodeValue ?? '';
     if (raw.trim().length >= 2 && !shouldSkipTextNode(textNode, rootEl)) {
-      const occupied = new Uint8Array(raw.length);
-      for (const term of terms) {
-        const isAsciiTerm = /^[A-Za-z0-9._-]+$/.test(term);
-        let searchFrom = 0;
-        while (searchFrom < raw.length) {
-          const idx = raw.indexOf(term, searchFrom);
-          if (idx === -1) break;
-          const end = idx + term.length;
-          if (isAsciiTerm) {
-            const leftChar = idx > 0 ? raw[idx - 1] ?? '' : '';
-            const rightChar = end < raw.length ? raw[end] ?? '' : '';
-            if (/[A-Za-z0-9_]/.test(leftChar) || /[A-Za-z0-9_]/.test(rightChar)) {
-              searchFrom = end;
-              continue;
-            }
+      combinedRe.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = combinedRe.exec(raw)) !== null) {
+        const term = match[0];
+        const idx = match.index;
+        const end = idx + term.length;
+        if (asciiTermSet.has(term)) {
+          const leftChar = idx > 0 ? (raw[idx - 1] ?? '') : '';
+          const rightChar = end < raw.length ? (raw[end] ?? '') : '';
+          if (/[A-Za-z0-9_]/.test(leftChar) || /[A-Za-z0-9_]/.test(rightChar)) {
+            continue;
           }
-          let overlaps = false;
-          for (let i = idx; i < end; i++) {
-            if (occupied[i] === 1) {
-              overlaps = true;
-              break;
-            }
-          }
-          if (!overlaps) {
-            for (let i = idx; i < end; i++) occupied[i] = 1;
-            const range = ownerDoc.createRange();
-            range.setStart(textNode, idx);
-            range.setEnd(textNode, end);
-            entries.push({
-              term,
-              reason: reasonMap.get(term) ?? '',
-              exists: existingNodeIds.has(term),
-              range,
-              containerEl: rootEl,
-            });
-          }
-          searchFrom = end;
         }
+        const range = ownerDoc.createRange();
+        range.setStart(textNode, idx);
+        range.setEnd(textNode, end);
+        entries.push({
+          term,
+          reason: reasonMap.get(term) ?? '',
+          exists: existingNodeIds.has(term),
+          range,
+          containerEl: rootEl,
+        });
       }
     }
     current = walker.nextNode();
@@ -358,8 +353,22 @@ export class DomConceptHighlightManager {
       }
     }
 
-    const existingNodeIds = new Set(this.store.getGraph().nodes.map((n) => n.id));
-    const activeNodeId = this.store.getActiveNodeOrNull()?.id;
+    const activeNode =
+      (this.activeSessionId ? this.store.getNodeBySessionId(this.activeSessionId) : undefined) ??
+      this.store.getActiveNodeOrNull();
+    const activeNodeId = activeNode?.id;
+    // Scope existing-node cyan highlights to the active sector + directly bridged partner sectors
+    const existingNodeIds = new Set<string>();
+    if (activeNode) {
+      for (const n of this.store.getClusterNodes(activeNode.cluster)) {
+        existingNodeIds.add(n.id);
+      }
+      for (const partnerId of this.store.getBridgePartnerClusterIds(activeNode.cluster)) {
+        for (const n of this.store.getClusterNodes(partnerId)) {
+          existingNodeIds.add(n.id);
+        }
+      }
+    }
     const allEntries: HighlightHitEntry[] = [];
     const hasRealLayout =
       (this.targetDoc?.body?.clientWidth ?? 0) > 0 &&

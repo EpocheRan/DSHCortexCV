@@ -73,12 +73,15 @@ export function buildSemanticMatrix3x3Svg(
   return svg;
 }
 
+export type LocalSvgLodDetail = 'full' | 'compact';
+
 export function renderPhysicalCVEdgeSvg(
   edge: GraphEdge,
   fromNode: GraphNode,
   toNode: GraphNode,
   activeNodeId: string,
   toNodeIsEphemeral: boolean,
+  lodDetail: LocalSvgLodDetail = 'full',
 ): string {
   const ah = fromNode.isRoot ? 52 : 46;
   const bh = toNode.isRoot ? 52 : 46;
@@ -93,13 +96,18 @@ export function renderPhysicalCVEdgeSvg(
   );
 
   const col = toNodeIsEphemeral ? '#ff334b' : touchesCur ? '#c8ff00' : '#2ce6a8';
-  const hotCore = touchesCur ? '#ffffff' : toNodeIsEphemeral ? '#ffb3bc' : '#d6fff0';
   const baseOp = touchesCur ? 0.98 : toNodeIsEphemeral ? 0.86 : 0.64;
+  const fullPoly = `M ${p0[0].toFixed(1)} ${p0[1].toFixed(1)} L ${p1[0].toFixed(1)} ${p1[1].toFixed(1)} L ${pk[0].toFixed(1)} ${pk[1].toFixed(1)} L ${p2[0].toFixed(1)} ${p2[1].toFixed(1)} L ${p3[0].toFixed(1)} ${p3[1].toFixed(1)}`;
+
+  if (lodDetail === 'compact' && !touchesCur) {
+    return `<g class="edge-group" data-from="${escapeHtml(edge.from)}" data-to="${escapeHtml(edge.to)}" opacity="${baseOp}"><path class="cv-trace-hi" d="${fullPoly}" fill="none" stroke="${col}" stroke-width="${toNodeIsEphemeral ? 1.5 : 1.7}" ${toNodeIsEphemeral ? 'stroke-dasharray="6 3"' : ''}/></g>`;
+  }
+
+  const hotCore = touchesCur ? '#ffffff' : toNodeIsEphemeral ? '#ffb3bc' : '#d6fff0';
   const drop1X = p1[0] + (pk[0] - p1[0]) * 0.48;
   const drop1Y = p1[1] + (pk[1] - p1[1]) * 0.48;
   const knot2X = pk[0] + (p2[0] - pk[0]) * 0.64;
   const knot2Y = pk[1] + (p2[1] - pk[1]) * 0.64;
-  const fullPoly = `M ${p0[0].toFixed(1)} ${p0[1].toFixed(1)} L ${p1[0].toFixed(1)} ${p1[1].toFixed(1)} L ${pk[0].toFixed(1)} ${pk[1].toFixed(1)} L ${p2[0].toFixed(1)} ${p2[1].toFixed(1)} L ${p3[0].toFixed(1)} ${p3[1].toFixed(1)}`;
   const safeLabel = escapeHtml(edge.label);
   const tagW = Math.max(46, edge.label.length * 8.5 + 14);
 
@@ -160,6 +168,7 @@ export function renderPhysicalCVNodeSvg(
   metrics: NodeRenderMetrics,
   activeNodeId: string,
   withLockFlash: boolean,
+  lodDetail: LocalSvgLodDetail = 'full',
 ): string {
   const isAct = node.id === activeNodeId;
   const ephem = metrics.ephemeral;
@@ -206,14 +215,20 @@ export function renderPhysicalCVNodeSvg(
     roiTag = `${node.code} // L${metrics.depth} · 0轮待定 · ~${metrics.tokenEstimate}tok`;
   }
 
-  const badTopX = x0 + 36 + (hSeed % 44);
-  const badBotX = x0 + 24 + ((hSeed >>> 4) % 56);
   const displayName = node.id.length > 8 ? `${node.id.slice(0, 8)}…` : node.id;
   const statusLine = node.isRoot
     ? '◆ ORIGIN'
     : node.pinned && node.userTurns === 0
       ? `${node.code} · PINNED`
       : `${node.code} · ${ephem ? '0T_PENDING' : `${node.userTurns}T`}`;
+
+  // Compact zoomed-out LOD (<62% zoom): ~75% fewer SVG elements while preserving crisp tactical readability
+  if (lodDetail === 'compact' && !isAct && !node.isRoot) {
+    return `<g class="node-group" data-node-id="${escapeHtml(node.id)}" data-interactive="1" style="cursor:pointer;"><rect x="${x0}" y="${y0}" width="${w}" height="${h}" fill="${baseFill}" stroke="${chCol}" stroke-width="${ephem ? 1.3 : 1.5}" ${ephem ? 'stroke-dasharray="5 3"' : ''}/><rect x="${x0}" y="${y0}" width="3.5" height="${h}" fill="${chCol}"/><text x="${x0 + 10}" y="${y0 + 15}" font-family="JetBrains Mono, monospace" font-size="8" font-weight="900" fill="${metaCol}">${escapeHtml(statusLine)}</text><text x="${x0 + 10}" y="${y0 + 35}" font-family="Bahnschrift, PingFang SC, Microsoft YaHei" font-size="14.2" font-weight="900" fill="${titleCol}">${escapeHtml(displayName)}</text>${hiddenKids > 0 ? `<rect x="${x1 - 42}" y="${y1 - 8}" width="42" height="14" fill="#080d12" stroke="${chCol}" stroke-width="1.1"/><text x="${x1 - 21}" y="${y1 + 2}" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="7.5" font-weight="900" fill="${chCol}">+${hiddenKids}</text>` : ''}</g>`;
+  }
+
+  const badTopX = x0 + 36 + (hSeed % 44);
+  const badBotX = x0 + 24 + ((hSeed >>> 4) % 56);
 
   return `
     <g class="node-group ${isAct ? 'is-active-node' : ''} ${isAct && withLockFlash ? 'node-lock-flash' : ''}"

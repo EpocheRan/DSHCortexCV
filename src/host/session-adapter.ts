@@ -43,6 +43,7 @@ export interface DshSessionHostAdapter {
     graph: WorkspaceGraph,
     transcripts: Readonly<Record<string, SessionTranscript>>,
   ): Promise<void>;
+  persistGraphOnly(graph: WorkspaceGraph): Promise<void>;
   createChildSession(params: CreateChildSessionParams): Promise<{ sessionId: string }>;
   switchSession(sessionId: string): Promise<void>;
   archiveSessions(sessionIds: readonly string[]): Promise<string[]>;
@@ -260,6 +261,13 @@ export class LocalFallbackHostAdapter implements DshSessionHostAdapter {
     if (this.persistToDisk) {
       await saveWorkspaceGraph(this.workspaceRoot, graph);
       await saveSessionTranscripts(this.workspaceRoot, transcripts);
+    }
+  }
+
+  async persistGraphOnly(graph: WorkspaceGraph): Promise<void> {
+    this.memoryGraph = graph;
+    if (this.persistToDisk) {
+      await saveWorkspaceGraph(this.workspaceRoot, graph);
     }
   }
 

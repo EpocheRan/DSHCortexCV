@@ -3,7 +3,6 @@ import {
   computeNodeDepth,
   estimateTranscriptTokens,
   getNodeChildrenCount,
-  getNodeCrossCount,
   isEphemeralNode,
   isHiddenByFold,
   type ChatMessage,
@@ -131,6 +130,12 @@ export class CortexStore {
 
   private nodeMapCache: Map<string, GraphNode> | null = null;
   private sessionMapCache: Map<string, GraphNode> | null = null;
+  private topologyIndexCache: {
+    readonly clusterNodes: Map<string, GraphNode[]>;
+    readonly childrenCount: Map<string, number>;
+    readonly crossCount: Map<string, number>;
+    readonly bridgePartners: Map<string, Set<string>>;
+  } | null = null;
   private readonly metricsCache = new Map<
     string,
     {
@@ -147,7 +152,54 @@ export class CortexStore {
   private invalidateDerivedCaches(): void {
     this.nodeMapCache = null;
     this.sessionMapCache = null;
+    this.topologyIndexCache = null;
     this.metricsCache.clear();
+  }
+
+  private ensureTopologyIndexes(): NonNullable<CortexStore['topologyIndexCache']> {
+    if (this.topologyIndexCache) return this.topologyIndexCache;
+    const nodeMap = this.getNodeMap();
+    const clusterNodes = new Map<string, GraphNode[]>();
+    const childrenCount = new Map<string, number>();
+    const crossCount = new Map<string, number>();
+    const bridgePartners = new Map<string, Set<string>>();
+
+    for (const n of this.graph.nodes) {
+      let bucket = clusterNodes.get(n.cluster);
+      if (!bucket) {
+        bucket = [];
+        clusterNodes.set(n.cluster, bucket);
+      }
+      bucket.push(n);
+      if (n.parent) {
+        childrenCount.set(n.parent, (childrenCount.get(n.parent) ?? 0) + 1);
+      }
+    }
+
+    for (const e of this.graph.edges) {
+      if (!e.cross) continue;
+      crossCount.set(e.from, (crossCount.get(e.from) ?? 0) + 1);
+      crossCount.set(e.to, (crossCount.get(e.to) ?? 0) + 1);
+      const fromNode = nodeMap.get(e.from);
+      const toNode = nodeMap.get(e.to);
+      if (fromNode && toNode && fromNode.cluster !== toNode.cluster) {
+        let sFrom = bridgePartners.get(fromNode.cluster);
+        if (!sFrom) {
+          sFrom = new Set<string>();
+          bridgePartners.set(fromNode.cluster, sFrom);
+        }
+        sFrom.add(toNode.cluster);
+        let sTo = bridgePartners.get(toNode.cluster);
+        if (!sTo) {
+          sTo = new Set<string>();
+          bridgePartners.set(toNode.cluster, sTo);
+        }
+        sTo.add(fromNode.cluster);
+      }
+    }
+
+    this.topologyIndexCache = { clusterNodes, childrenCount, crossCount, bridgePartners };
+    return this.topologyIndexCache;
   }
 
   private emit(event: CortexStoreChangeEvent): void {
@@ -191,6 +243,10 @@ export class CortexStore {
     this.savedLocalViewport = { clusterId, tx, ty, k };
   }
 
+  getGraphSnapshot(): WorkspaceGraph {
+    return assertValidWorkspaceGraph(cloneJson(this.graph));
+  }
+
   getSnapshot(): { graph: WorkspaceGraph; transcripts: Record<string, SessionTranscript> } {
     const transcriptsObj: Record<string, SessionTranscript> = {};
     for (const [sid, tr] of this.transcripts.entries()) {
@@ -200,6 +256,13 @@ export class CortexStore {
       graph: assertValidWorkspaceGraph(cloneJson(this.graph)),
       transcripts: transcriptsObj,
     };
+  }
+
+  hydrateGraphOnly(graph: WorkspaceGraph): void {
+    this.graph = assertValidWorkspaceGraph(cloneJson(graph));
+    this.prevVisitedNodeId = null;
+    this.invalidateDerivedCaches();
+    this.emit({ kind: 'hydrate', activeNodeId: this.graph.activeNodeId });
   }
 
   hydrate(
@@ -515,7 +578,11 @@ export class CortexStore {
   }
 
   getClusterNodes(clusterId: string): GraphNode[] {
-    return this.graph.nodes.filter((n) => n.cluster === clusterId);
+    return this.ensureTopologyIndexes().clusterNodes.get(clusterId) ?? [];
+  }
+
+  getBridgePartnerClusterIds(clusterId: string): ReadonlySet<string> {
+    return this.ensureTopologyIndexes().bridgePartners.get(clusterId) ?? new Set<string>();
   }
 
   getAncestorPath(nodeId: string): string[] {
@@ -584,13 +651,17 @@ export class CortexStore {
         messageCount: 0,
       };
     }
+    const indexes = this.ensureTopologyIndexes();
+    const childrenCount = indexes.childrenCount.get(node.id) ?? 0;
+    const crossCount = indexes.crossCount.get(node.id) ?? 0;
+    const ephemeral = !node.isRoot && !node.pinned && node.userTurns === 0 && childrenCount === 0;
     const transcript = this.transcripts.get(node.sessionId);
     const computed = {
       depth: computeNodeDepth(node, nodeMap),
-      ephemeral: isEphemeralNode(node, this.graph.nodes),
+      ephemeral,
       hiddenByFold: isHiddenByFold(node, nodeMap),
-      childrenCount: getNodeChildrenCount(node.id, this.graph.nodes),
-      crossCount: getNodeCrossCount(node.id, this.graph.edges),
+      childrenCount,
+      crossCount,
       tokenEstimate: estimateTranscriptTokens(transcript),
       messageCount: transcript?.messages.length ?? 0,
     };

@@ -13,6 +13,7 @@ import {
   renderPhysicalCVEdgeSvg,
   renderPhysicalCVNodeSvg,
   renderReticleSvgMarkup,
+  type LocalSvgLodDetail,
   type ReticleState,
 } from './local-svg.js';
 import { evalPolyline } from '../core/layout.js';
@@ -113,6 +114,11 @@ export class LocalVisorView {
   private lastWaferKey = '';
   private lastSvgTopoSig = '';
   private lastActiveNodeId: string | null = null;
+  private currentSvgLod: LocalSvgLodDetail = 'full';
+  private isViewportCulled = false;
+  private lastCullSafeBounds: { minX: number; maxX: number; minY: number; maxY: number } | null =
+    null;
+  private cullRenderQueued = false;
   private readonly nodeGroupEls = new Map<string, SVGGElement>();
   private readonly edgeGroupEls = new Map<string, SVGGElement>();
   private edgesLayerEl: SVGGElement | null = null;
@@ -532,6 +538,7 @@ export class LocalVisorView {
         virtualTo,
         cur.id,
         this.store.getNodeMetrics(toNode.id).ephemeral,
+        this.currentSvgLod,
       );
       const replacement = tmp.firstElementChild as SVGGElement | null;
       if (replacement) {
@@ -1438,6 +1445,23 @@ export class LocalVisorView {
     });
   }
 
+  private resolveSvgLod(k: number): LocalSvgLodDetail {
+    if (k < 0.62) return 'compact';
+    if (k > 0.68) return 'full';
+    return this.currentSvgLod;
+  }
+
+  private scheduleViewportCullRender(): void {
+    if (this.cullRenderQueued) return;
+    this.cullRenderQueued = true;
+    const raf =
+      this.hostEl.ownerDocument.defaultView?.requestAnimationFrame ?? requestAnimationFrame;
+    raf(() => {
+      this.cullRenderQueued = false;
+      this.render(false);
+    });
+  }
+
   applyTransform(): void {
     if (!this.monitorOn || this.currentTier === 'spine') return;
     const stageEl = this.getStageElement();
@@ -1466,6 +1490,24 @@ export class LocalVisorView {
 
     this.renderRulers(cssW, cssH, txEff, tyEff);
     this.syncVernierAndReadout();
+
+    // Refresh SVG when zoom crosses LOD threshold or pan approaches edge of culled viewport buffer
+    const nextLod = this.resolveSvgLod(this.vp.k);
+    let needsRefresh = nextLod !== this.currentSvgLod;
+    if (!needsRefresh && this.isViewportCulled && this.lastCullSafeBounds) {
+      const effK = Math.max(0.1, this.vp.k);
+      const wxMin = -txEff / effK;
+      const wxMax = (cssW - txEff) / effK;
+      const wyMin = -tyEff / effK;
+      const wyMax = (cssH - tyEff) / effK;
+      const b = this.lastCullSafeBounds;
+      if (wxMin < b.minX || wxMax > b.maxX || wyMin < b.minY || wyMax > b.maxY) {
+        needsRefresh = true;
+      }
+    }
+    if (needsRefresh) {
+      this.scheduleViewportCullRender();
+    }
   }
 
   private renderRulers(cssW: number, cssH: number, txEff: number, tyEff: number): void {
@@ -1828,9 +1870,59 @@ export class LocalVisorView {
       }
     }
 
+    const lodDetail = this.resolveSvgLod(this.vp.k);
+    this.currentSvgLod = lodDetail;
+
+    // Viewport culling for large clusters (>24 nodes): only mount on-screen + padded-buffer nodes & edges in SVG
+    let renderedNodes = visibleNodes;
+    let renderedIds = visIds;
+    if (visibleNodes.length > 24) {
+      const effK = Math.max(0.1, this.vp.k);
+      const wxMin = -txEff / effK;
+      const wxMax = (cssW - txEff) / effK;
+      const wyMin = -tyEff / effK;
+      const wyMax = (cssH - tyEff) / effK;
+      const pad = Math.max(260, 220 / Math.max(0.25, effK));
+      const cullMinX = wxMin - pad;
+      const cullMaxX = wxMax + pad;
+      const cullMinY = wyMin - pad;
+      const cullMaxY = wyMax + pad;
+      this.lastCullSafeBounds = {
+        minX: wxMin - pad * 0.55,
+        maxX: wxMax + pad * 0.55,
+        minY: wyMin - pad * 0.55,
+        maxY: wyMax + pad * 0.55,
+      };
+
+      const keptIds = new Set<string>([cur.id]);
+      if (cur.parent && visIds.has(cur.parent)) keptIds.add(cur.parent);
+      for (const n of visibleNodes) {
+        if (
+          n.parent === cur.id ||
+          (n.lx >= cullMinX && n.lx <= cullMaxX && n.ly >= cullMinY && n.ly <= cullMaxY)
+        ) {
+          keptIds.add(n.id);
+        }
+      }
+      // Keep both endpoints of any intra-cluster edge crossing into the padded viewport
+      for (const e of graph.edges) {
+        if (e.cross || !visIds.has(e.from) || !visIds.has(e.to)) continue;
+        if (keptIds.has(e.from) || keptIds.has(e.to)) {
+          keptIds.add(e.from);
+          keptIds.add(e.to);
+        }
+      }
+      renderedNodes = visibleNodes.filter((n) => keptIds.has(n.id));
+      renderedIds = keptIds;
+      this.isViewportCulled = renderedNodes.length < visibleNodes.length;
+    } else {
+      this.isViewportCulled = false;
+      this.lastCullSafeBounds = null;
+    }
+
     const edgesMarkup: string[] = [];
     for (const e of graph.edges) {
-      if (e.cross || !visIds.has(e.from) || !visIds.has(e.to)) continue;
+      if (e.cross || !renderedIds.has(e.from) || !renderedIds.has(e.to)) continue;
       const fromNode = this.store.getNode(e.from);
       const toNode = this.store.getNode(e.to);
       if (!fromNode || !toNode) continue;
@@ -1845,6 +1937,7 @@ export class LocalVisorView {
           virtualTo,
           cur.id,
           this.store.getNodeMetrics(toNode.id).ephemeral,
+          lodDetail,
         ),
       );
     }
@@ -1853,6 +1946,7 @@ export class LocalVisorView {
     const stubsMarkup: string[] = [];
     crossLocal.forEach((e, idx) => {
       const insideId = visIds.has(e.from) ? e.from : e.to;
+      if (!renderedIds.has(insideId)) return;
       const outsideId = insideId === e.from ? e.to : e.from;
       const insideNode = this.store.getNode(insideId);
       const outsideNode = this.store.getNode(outsideId);
@@ -1869,7 +1963,7 @@ export class LocalVisorView {
       );
     });
 
-    const topoSig = `${cl.id}|${this.currentTier}|${cssW}x${cssH}|${visibleNodes.map((n) => `${n.id}@${n.lx},${n.ly}:${n.userTurns}:${n.pinned ? 1 : 0}:${n.folded ? 1 : 0}`).join(';')}|${graph.edges.length}|${crossLocal.length}`;
+    const topoSig = `${cl.id}|${this.currentTier}|${lodDetail}|${cssW}x${cssH}|${renderedNodes.map((n) => `${n.id}@${n.lx},${n.ly}:${n.userTurns}:${n.pinned ? 1 : 0}:${n.folded ? 1 : 0}`).join(';')}|${graph.edges.length}|${stubsMarkup.length}`;
     const existingVpG = svg.querySelector<SVGGElement>('.local-viewport-g');
     const existingEdgesLayer = svg.querySelector<SVGGElement>('.local-edges-layer');
 
@@ -1885,7 +1979,7 @@ export class LocalVisorView {
       if (this.lastActiveNodeId) idsToPatch.add(this.lastActiveNodeId);
       const ns = 'http://www.w3.org/2000/svg';
       for (const nid of idsToPatch) {
-        const nodeObj = visibleNodes.find((n) => n.id === nid);
+        const nodeObj = renderedNodes.find((n) => n.id === nid);
         if (!nodeObj) continue;
         const escapedId =
           typeof globalThis.CSS !== 'undefined' && typeof globalThis.CSS.escape === 'function'
@@ -1901,6 +1995,7 @@ export class LocalVisorView {
           this.store.getNodeMetrics(nodeObj.id),
           cur.id,
           withLockFlash,
+          lodDetail,
         );
         const replacement = tmp.firstElementChild as SVGGElement | null;
         if (replacement) {
@@ -1918,8 +2013,8 @@ export class LocalVisorView {
       this.lastActiveNodeId = cur.id;
       this.updateReticleDom(Math.hypot(this.reticle.tx - this.reticle.x, this.reticle.ty - this.reticle.y));
     } else {
-      const nodesMarkup = visibleNodes.map((n) =>
-        renderPhysicalCVNodeSvg(n, this.store.getNodeMetrics(n.id), cur.id, withLockFlash),
+      const nodesMarkup = renderedNodes.map((n) =>
+        renderPhysicalCVNodeSvg(n, this.store.getNodeMetrics(n.id), cur.id, withLockFlash, lodDetail),
       );
 
       this.reticleDom = null;

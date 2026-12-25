@@ -99,6 +99,7 @@ export interface CortexHostController {
     graph: WorkspaceGraph,
     transcripts: Readonly<Record<string, SessionTranscript>>,
   ): Promise<void>;
+  saveGraphOnly(graph: WorkspaceGraph): Promise<void>;
   spawnChildNode(params: {
     term: string;
     spawnKind: string;
@@ -419,6 +420,12 @@ export function createCortexHostController(
       const store = await ensureStore();
       store.hydrate(graph, transcripts);
       await adapter.persistSnapshot(graph, transcripts);
+    },
+
+    async saveGraphOnly(graph): Promise<void> {
+      const store = await ensureStore();
+      store.hydrateGraphOnly(graph);
+      await adapter.persistGraphOnly(graph);
     },
 
     async spawnChildNode({ term, spawnKind, parentNodeId, sourceExcerpt, childSessionId }) {
@@ -757,6 +764,10 @@ export function apply(
           const meta = await resolveSessionMeta(ctx, sessionId, defaultWorkspaceRoot, clientTitle);
           const ctrl = getControllerForRoot(meta.root);
 
+          const lightweight = body.lightweight === true;
+          const shapeSnap = (snap: HostGraphSnapshot): HostGraphSnapshot =>
+            lightweight ? { ...snap, transcripts: {} } : snap;
+
           try {
             switch (body.action) {
               case 'state': {
@@ -773,7 +784,7 @@ export function apply(
                   ok: true,
                   workspaceRoot: meta.root,
                   isChildSession: meta.isChildSession,
-                  snapshot,
+                  snapshot: shapeSnap(snapshot),
                   cachedConcepts,
                 });
               }
@@ -791,7 +802,7 @@ export function apply(
               }
               case 'reset': {
                 const snapshot = await ctrl.resetWorkspace();
-                return jsonResponse({ ok: true, workspaceRoot: meta.root, snapshot });
+                return jsonResponse({ ok: true, workspaceRoot: meta.root, snapshot: shapeSnap(snapshot) });
               }
               case 'cortexify': {
                 if (!sessionId) {
@@ -803,7 +814,11 @@ export function apply(
                   rootTerm,
                   ...(meta.title ? { title: meta.title } : {}),
                 });
-                return jsonResponse({ ok: true, workspaceRoot: meta.root, result });
+                return jsonResponse({
+                  ok: true,
+                  workspaceRoot: meta.root,
+                  result: { ...result, snapshot: shapeSnap(result.snapshot) },
+                });
               }
               case 'delete-sector': {
                 const clusterId = typeof body.clusterId === 'string' ? body.clusterId : '';
@@ -811,7 +826,11 @@ export function apply(
                   return jsonResponse({ ok: false, error: 'Missing clusterId' }, 400);
                 }
                 const result = await ctrl.deleteSector(clusterId);
-                return jsonResponse({ ok: true, workspaceRoot: meta.root, result });
+                return jsonResponse({
+                  ok: true,
+                  workspaceRoot: meta.root,
+                  result: { ...result, snapshot: shapeSnap(result.snapshot) },
+                });
               }
               case 'archive-sessions': {
                 const rawIds = Array.isArray(body.sessionIds) ? body.sessionIds : [];
@@ -821,6 +840,10 @@ export function apply(
               }
               case 'save': {
                 const graph = assertValidWorkspaceGraph(body.graph);
+                if (body.graphOnly === true) {
+                  await ctrl.saveGraphOnly(graph);
+                  return jsonResponse({ ok: true });
+                }
                 const rawTr =
                   typeof body.transcripts === 'object' && body.transcripts !== null
                     ? (body.transcripts as Record<string, unknown>)
@@ -856,7 +879,10 @@ export function apply(
                   ...(sourceExcerpt ? { sourceExcerpt } : {}),
                   ...(childSessionId ? { childSessionId } : {}),
                 });
-                return jsonResponse({ ok: true, result });
+                return jsonResponse({
+                  ok: true,
+                  result: { ...result, snapshot: shapeSnap(result.snapshot) },
+                });
               }
               case 'prompt': {
                 const targetSessionId =

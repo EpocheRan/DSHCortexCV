@@ -155,7 +155,12 @@ async function fetchHostState(
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ action: 'state', sessionId, ...(title ? { title } : {}) }),
+      body: JSON.stringify({
+        action: 'state',
+        sessionId,
+        lightweight: true,
+        ...(title ? { title } : {}),
+      }),
     });
     if (!res.ok) return null;
     const data = (await res.json()) as {
@@ -241,6 +246,7 @@ async function cortexifyHostSession(
         action: 'cortexify',
         sessionId,
         rootTerm,
+        lightweight: true,
         ...(title ? { title } : {}),
       }),
     });
@@ -271,6 +277,7 @@ async function spawnHostChildNode(params: {
         sessionId: params.sessionId,
         term: params.term,
         spawnKind: params.spawnKind,
+        lightweight: true,
         ...(params.parentNodeId ? { parentNodeId: params.parentNodeId } : {}),
         ...(params.sourceExcerpt ? { sourceExcerpt: params.sourceExcerpt } : {}),
         ...(params.childSessionId ? { childSessionId: params.childSessionId } : {}),
@@ -294,7 +301,7 @@ async function deleteHostSector(
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ action: 'delete-sector', sessionId, clusterId }),
+      body: JSON.stringify({ action: 'delete-sector', sessionId, clusterId, lightweight: true }),
     });
     if (!res.ok) return null;
     const data = (await res.json()) as { ok?: boolean; result?: { snapshot?: unknown } };
@@ -350,7 +357,7 @@ async function resetHostState(sessionId: string | undefined): Promise<HostGraphS
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ action: 'reset', sessionId }),
+      body: JSON.stringify({ action: 'reset', sessionId, lightweight: true }),
     });
     if (!res.ok) return null;
     const data = (await res.json()) as { ok?: boolean; snapshot?: unknown };
@@ -364,14 +371,14 @@ async function resetHostState(sessionId: string | undefined): Promise<HostGraphS
 async function saveHostState(
   sessionId: string | undefined,
   graph: WorkspaceGraph,
-  transcripts: Record<string, SessionTranscript>,
+  _transcripts?: Record<string, SessionTranscript>,
 ): Promise<void> {
   try {
     await fetch(CORTEX_API_ROUTE, {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ action: 'save', sessionId, graph, transcripts }),
+      body: JSON.stringify({ action: 'save', sessionId, graph, graphOnly: true }),
     });
   } catch {
     // Non-fatal offline fallback

@@ -248,15 +248,21 @@ export class CortexApp {
       // Never deep-clone/serialize or persist back to host during hydrate, pure teleport, or host-persisted spawn
       if (this.options.onPersist && !ev.skipPersist && ev.kind !== 'hydrate' && ev.kind !== 'teleport') {
         if (this.persistTimer !== null) clearTimeout(this.persistTimer);
+        const flushPersist = () => {
+          if (this.mode === 'sidebar-panel') {
+            this.options.onPersist?.(this.store.getGraphSnapshot(), {});
+          } else {
+            const snap = this.store.getSnapshot();
+            this.options.onPersist?.(snap.graph, snap.transcripts);
+          }
+        };
         if (ev.kind === 'prune' || ev.kind === 'gc') {
           this.persistTimer = null;
-          const snap = this.store.getSnapshot();
-          this.options.onPersist(snap.graph, snap.transcripts);
+          flushPersist();
         } else {
           this.persistTimer = setTimeout(() => {
             this.persistTimer = null;
-            const snap = this.store.getSnapshot();
-            this.options.onPersist?.(snap.graph, snap.transcripts);
+            flushPersist();
           }, 450);
         }
       }

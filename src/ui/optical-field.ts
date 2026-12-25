@@ -421,12 +421,15 @@ export class OpticalFieldEngine {
         this.dotBuckets[b]!.length = 0;
       }
 
+      let renderedDotNodes = 0;
+      const maxDotNodes = 36;
       for (let nIdx = 0; nIdx < visibleNodes.length; nIdx++) {
         const n = visibleNodes[nIdx]!;
+        const isAct = n.id === cur.id;
+        if (!isAct && renderedDotNodes >= maxDotNodes) continue;
         const metrics = metricsMap.get(n.id)!;
         const sx = toSX(n.lx);
         const sy = toSY(n.ly);
-        const isAct = n.id === cur.id;
         const worldRadius = metrics.ephemeral
           ? 54
           : Math.min(165, 74 + metrics.tokenEstimate * 0.23);
@@ -439,6 +442,7 @@ export class OpticalFieldEngine {
         ) {
           continue;
         }
+        renderedDotNodes += 1;
 
         const maxR2 = screenRadius * screenRadius;
         const invScreenR = 1 / screenRadius;
