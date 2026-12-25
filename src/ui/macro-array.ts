@@ -73,6 +73,11 @@ export class MacroArrayView implements GlobalOpticSource {
     };
     this.onKeyDownBound = (ev) => {
       if (ev.key === 'Escape' && this.isOpen()) {
+        if (this.pendingDeleteClusterId) {
+          this.pendingDeleteClusterId = null;
+          this.renderDeleteModal();
+          return;
+        }
         this.close();
       }
     };
@@ -182,21 +187,18 @@ export class MacroArrayView implements GlobalOpticSource {
           <canvas class="optic-canvas global-optic-canvas"></canvas>
           <svg class="global-graph-svg"></svg>
           <div class="gl-cursor-probe mono">GLOBAL_XY [0000, 0000] · SCALE 72%</div>
-        </div>
 
-        <div class="gl-inspector-bar">
-          <div class="gl-insp-left">
-            <div class="mono gl-insp-code" style="font-size:8.5px; color:var(--ch-acid); font-weight:900;"></div>
-            <div class="gl-insp-card"></div>
-          </div>
-          <div class="gl-insp-right">
-            <div class="mono" style="display:flex; justify-content:space-between; font-size:8.5px; color:var(--cv-ink-muted); margin-bottom:5px;">
-              <span>SESSION_TRANSCRIPT_PREVIEW</span>
-              <span class="gl-turns-lbl" style="color:var(--ch-bio);"></span>
+          <div class="gl-inspector-dock" data-interactive="1">
+            <div class="gl-insp-head mono">
+              <span class="gl-insp-code"></span>
+              <span class="gl-turns-lbl"></span>
             </div>
+            <div class="gl-insp-card"></div>
             <div class="gl-insp-msg-scroll"></div>
           </div>
         </div>
+
+        <div class="gl-del-modal-backdrop" hidden></div>
       </div>
     `;
   }
@@ -251,9 +253,8 @@ export class MacroArrayView implements GlobalOpticSource {
         if (cid) {
           const cl = this.store.getCluster(cid);
           if (cl) {
-            this.selectedNodeId = cl.rootId;
             this.pendingDeleteClusterId = cid;
-            this.render();
+            this.renderDeleteModal();
           }
         }
         return;
@@ -265,6 +266,7 @@ export class MacroArrayView implements GlobalOpticSource {
         if (cid) {
           const cl = this.store.getCluster(cid);
           this.pendingDeleteClusterId = null;
+          this.renderDeleteModal();
           if (this.callbacks.onDeleteSector) {
             this.callbacks.onDeleteSector(cid);
           } else {
@@ -280,9 +282,9 @@ export class MacroArrayView implements GlobalOpticSource {
       }
 
       const delCancelEl = target.closest<Element>('[data-gl-del-cancel]');
-      if (delCancelEl) {
+      if (delCancelEl || target.classList.contains('gl-del-modal-backdrop')) {
         this.pendingDeleteClusterId = null;
-        this.renderInspector();
+        this.renderDeleteModal();
         return;
       }
 
@@ -344,6 +346,10 @@ export class MacroArrayView implements GlobalOpticSource {
       stageEl.addEventListener(
         'wheel',
         (ev) => {
+          if ((ev.target as Element | null)?.closest('.gl-inspector-dock')) {
+            ev.stopPropagation();
+            return;
+          }
           ev.preventDefault();
           this.callbacks.onInteract();
           this.vp.animating = false;
@@ -950,10 +956,10 @@ export class MacroArrayView implements GlobalOpticSource {
 
   private renderInspector(): void {
     const node = this.store.getNode(this.selectedNodeId) ?? this.store.getActiveNodeOrNull();
-    const codeEl = this.overlayEl.querySelector('.gl-insp-code');
-    const cardEl = this.overlayEl.querySelector('.gl-insp-card');
-    const turnsEl = this.overlayEl.querySelector('.gl-turns-lbl');
-    const scrollEl = this.overlayEl.querySelector('.gl-insp-msg-scroll');
+    const codeEl = this.overlayEl.querySelector<HTMLElement>('.gl-insp-code');
+    const cardEl = this.overlayEl.querySelector<HTMLElement>('.gl-insp-card');
+    const turnsEl = this.overlayEl.querySelector<HTMLElement>('.gl-turns-lbl');
+    const scrollEl = this.overlayEl.querySelector<HTMLElement>('.gl-insp-msg-scroll');
 
     if (!node) {
       if (codeEl) codeEl.textContent = 'STANDBY // 0 SECTORS';
@@ -970,45 +976,90 @@ export class MacroArrayView implements GlobalOpticSource {
     const m = this.store.getNodeMetrics(node.id);
     const tr = this.store.getTranscript(node.sessionId);
     const isSignalLost = cl.signalLost === true;
-    const confirmingDelete = this.pendingDeleteClusterId === cl.id;
+    const noteText = (node.note ?? '').trim();
 
     if (codeEl) {
       codeEl.textContent = `${cl.code} (${cl.idx}/${this.store.getClusters().length}) // ${node.code}${isSignalLost ? ' · SIGNAL LOST' : ''}`;
+    }
+    if (turnsEl) {
+      turnsEl.textContent = noteText ? 'NOTE' : `${node.userTurns}T`;
+      turnsEl.classList.toggle('is-note', Boolean(noteText));
     }
     if (cardEl) {
       const primaryBtn = isSignalLost
         ? `<span class="gls-signal-lost-pill mono">SIGNAL LOST · 根会话已删，无法返回</span>`
         : `<button type="button" class="gls-teleport-btn mono" data-gl-act="teleport">迁入此独立会话 ↗</button>`;
-      const deleteControls = confirmingDelete
-        ? `<button type="button" class="gls-del-confirm mono" data-gl-del-confirm="${escapeHtml(cl.id)}">确认删除 ${escapeHtml(cl.code)}</button><button type="button" class="gls-del-cancel mono" data-gl-del-cancel="1">取消</button>`
-        : `<button type="button" class="gls-del-btn mono" data-gl-del-req="${escapeHtml(cl.id)}">× 删除此区</button>`;
+      const deleteBtn = `<button type="button" class="gls-del-btn mono" data-gl-del-req="${escapeHtml(cl.id)}">删除此区</button>`;
 
       cardEl.innerHTML = `
-        <div class="disp" style="font-size:17px; font-weight:900; color:${isSignalLost ? '#ffd0d6' : 'var(--ch-bone)'};">${escapeHtml(node.id)}</div>
-        <div class="mono" style="font-size:8.5px; color:${isSignalLost || m.ephemeral ? 'var(--ch-decay)' : 'var(--ch-bio)'}; margin:2px 0 4px;">
+        <div class="gl-insp-title disp" style="color:${isSignalLost ? '#ffd0d6' : 'var(--ch-bone)'};">${escapeHtml(node.id)}</div>
+        <div class="gl-insp-meta mono" style="color:${isSignalLost || m.ephemeral ? 'var(--ch-decay)' : 'var(--ch-bio)'};">
           ${escapeHtml(cl.code)} ${escapeHtml(cl.shortName)} · ${node.isRoot ? 'ORIGIN (L0)' : `L${m.depth}`} · 下级:${m.childrenCount} · 跨区:${m.crossCount}${isSignalLost ? ' · 丢失信号' : ''}
         </div>
         <div class="gls-insp-actions">
           ${primaryBtn}
-          ${deleteControls}
+          ${deleteBtn}
         </div>
       `;
     }
 
-    if (turnsEl) turnsEl.textContent = `${tr.messages.length} MSGS · ~${m.tokenEstimate} TOK`;
-
     if (scrollEl) {
-      scrollEl.innerHTML = tr.messages
-        .map(
-          (msg) => `
-          <div style="margin-bottom:6px; padding-bottom:6px; border-bottom:1px dashed #1d2a36;">
-            <span class="mono" style="font-size:8px; color:${msg.role === 'user' ? 'var(--ch-acid)' : 'var(--ch-bio)'}; margin-right:6px;">${msg.role.toUpperCase()}</span>
-            <span>${escapeHtml(msg.text)}</span>
-          </div>
-        `,
-        )
-        .join('');
+      if (noteText) {
+        scrollEl.hidden = false;
+        scrollEl.innerHTML = `<div class="gl-insp-note-preview"><span class="gl-insp-note-tag mono">NOTE</span><span>${escapeHtml(noteText)}</span></div>`;
+      } else if (tr.messages.length > 0) {
+        scrollEl.hidden = false;
+        scrollEl.innerHTML = tr.messages
+          .slice(-2)
+          .map(
+            (msg) => `
+            <div class="gl-insp-msg-row">
+              <span class="mono" style="font-size:8px; color:${msg.role === 'user' ? 'var(--ch-acid)' : 'var(--ch-bio)'}; margin-right:6px;">${msg.role.toUpperCase()}</span>
+              <span>${escapeHtml(msg.text)}</span>
+            </div>
+          `,
+          )
+          .join('');
+      } else {
+        scrollEl.hidden = true;
+        scrollEl.innerHTML = '';
+      }
     }
+
+    this.renderDeleteModal();
+  }
+
+  private renderDeleteModal(): void {
+    const backdrop = this.overlayEl.querySelector<HTMLElement>('.gl-del-modal-backdrop');
+    if (!backdrop) return;
+    const cid = this.pendingDeleteClusterId;
+    if (!cid) {
+      backdrop.hidden = true;
+      backdrop.innerHTML = '';
+      return;
+    }
+    const cl = this.store.getCluster(cid);
+    if (!cl) {
+      this.pendingDeleteClusterId = null;
+      backdrop.hidden = true;
+      backdrop.innerHTML = '';
+      return;
+    }
+    const cNodes = this.store.getClusterNodes(cl.id);
+    const childCount = cNodes.filter((n) => !n.isRoot).length;
+    backdrop.hidden = false;
+    backdrop.innerHTML = `
+      <div class="gl-del-modal" role="dialog" aria-modal="true" data-interactive="1">
+        <div class="gl-del-modal-title mono">! CONFIRM_DELETE // 删除当前分区确认</div>
+        <div class="gl-del-modal-body">
+          确定删除分区「<strong>${escapeHtml(cl.code)} ${escapeHtml(cl.shortName)}</strong>」（共 ${cNodes.length} 个节点）吗？将仅移除本分区并归档其 ${childCount} 个衍生子会话，不影响其他分区（删除前自动备份至 graph.backup.json）。
+        </div>
+        <div class="gl-del-modal-actions">
+          <button type="button" class="gl-del-modal-cancel mono" data-gl-del-cancel="1">取消</button>
+          <button type="button" class="gl-del-modal-confirm mono" data-gl-del-confirm="${escapeHtml(cl.id)}">确认删除 [${escapeHtml(cl.code)}]</button>
+        </div>
+      </div>
+    `;
   }
 
   destroy(): void {

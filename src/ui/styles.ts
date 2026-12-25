@@ -850,25 +850,113 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
   padding: 3px 8px; font-size: 8.2px; color: var(--cv-ink-sec);
 }
 
-.gl-inspector-bar {
-  height: 118px; flex-shrink: 0; display: grid; grid-template-columns: 310px minmax(0, 1fr);
-  border-top: 1px solid var(--cv-line-mid); background: var(--cv-bezel);
+/* Floating Bottom-Right Inspector HUD inside Macro Array */
+.gl-inspector-dock {
+  position: absolute; right: 16px; bottom: 16px; z-index: 18;
+  width: 332px; max-width: calc(100% - 32px);
+  background: rgba(8, 13, 19, 0.95);
+  border: 1px solid #223444; border-top: 2px solid var(--ch-acid);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.62);
+  padding: 10px 13px 12px;
+  cursor: default; user-select: text;
 }
-.gl-insp-left {
-  padding: 9px 12px; border-right: 1px solid var(--cv-line-dim);
-  display: flex; flex-direction: column; justify-content: space-between;
+.gl-insp-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-size: 8.2px; font-weight: 900; margin-bottom: 4px;
 }
-.gl-insp-right {
-  padding: 8px 12px; display: flex; flex-direction: column; min-width: 0; overflow: hidden;
+.gl-insp-code { color: var(--ch-acid); }
+.gl-turns-lbl { color: #6e8699; font-size: 7.8px; }
+.gl-turns-lbl.is-note {
+  color: var(--ch-bio); padding: 0 4px; border: 1px solid rgba(44, 230, 168, 0.4);
+  background: rgba(44, 230, 168, 0.1);
 }
-.gl-insp-msg-scroll {
-  flex: 1; overflow-y: auto; font-size: 11.5px; color: var(--cv-ink-sec); line-height: 1.5;
+.gl-insp-title {
+  font-size: 17px; font-weight: 900; line-height: 1.18;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.gl-insp-meta {
+  font-size: 8.5px; margin-top: 3px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.gls-insp-actions {
+  display: flex; align-items: stretch; gap: 8px; margin-top: 10px;
+}
+.gls-teleport-btn,
+.gls-del-btn {
+  height: 30px; box-sizing: border-box; border-radius: 2px;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 10px; font-weight: 900; line-height: 1; white-space: nowrap;
+  cursor: pointer; transition: filter 0.08s, background 0.08s, color 0.08s, border-color 0.08s;
 }
 .gls-teleport-btn {
-  margin-top: 6px; padding: 5px 10px; background: var(--ch-acid); color: var(--ch-acid-ink);
-  border: none; font-size: 9px; font-weight: 900; cursor: pointer; align-self: flex-start;
+  flex: 1 1 auto; padding: 0 12px;
+  background: var(--ch-acid); color: var(--ch-acid-ink);
+  border: 1px solid var(--ch-acid);
 }
-.gls-teleport-btn:hover { filter: brightness(1.1); }
+.gls-teleport-btn:hover { filter: brightness(1.08); }
+.gls-del-btn {
+  flex: 0 0 auto; padding: 0 12px;
+  border: 1px solid rgba(255, 51, 75, 0.58); background: rgba(255, 51, 75, 0.1);
+  color: #ff6b7c;
+}
+.gls-del-btn:hover { background: var(--ch-decay); border-color: var(--ch-decay); color: #ffffff; }
+.gl-insp-msg-scroll {
+  margin-top: 9px; padding-top: 8px; border-top: 1px solid #16232e;
+  max-height: 82px; overflow-y: auto;
+  font-size: 11px; color: var(--cv-ink-sec); line-height: 1.48;
+}
+.gl-insp-note-preview {
+  display: flex; align-items: flex-start; gap: 6px;
+  white-space: pre-wrap; word-break: break-word; color: #cfdce6;
+}
+.gl-insp-note-tag {
+  flex-shrink: 0; font-size: 7.5px; font-weight: 900; color: var(--ch-bio);
+  border: 1px solid rgba(44, 230, 168, 0.4); padding: 1px 4px; margin-top: 1px;
+}
+.gl-insp-msg-row {
+  margin-bottom: 5px; padding-bottom: 5px; border-bottom: 1px dashed #1d2a36;
+}
+.gl-insp-msg-row:last-child { margin-bottom: 0; padding-bottom: 0; border-bottom: none; }
+
+/* Macro Array Delete Confirmation Dialog */
+.gl-del-modal-backdrop {
+  position: absolute; inset: 0; z-index: 40;
+  background: rgba(3, 6, 10, 0.72);
+  display: flex; align-items: center; justify-content: center;
+  padding: 20px;
+}
+.gl-del-modal-backdrop[hidden] { display: none; }
+.gl-del-modal {
+  width: 396px; max-width: 100%;
+  background: #080d12; border: 1.5px solid var(--ch-decay);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.78);
+  padding: 14px 16px 15px;
+  animation: cvHudPopIn 0.13s ease-out;
+}
+.gl-del-modal-title {
+  color: var(--ch-decay); font-size: 10.5px; font-weight: 900; margin-bottom: 8px;
+}
+.gl-del-modal-body {
+  font-size: 12.2px; line-height: 1.62; color: #d6e1ea; margin-bottom: 14px;
+}
+.gl-del-modal-body strong { color: #ffffff; font-weight: 800; }
+.gl-del-modal-actions {
+  display: flex; align-items: center; justify-content: flex-end; gap: 8px;
+}
+.gl-del-modal-cancel,
+.gl-del-modal-confirm {
+  height: 30px; box-sizing: border-box; padding: 0 13px; border-radius: 2px;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 10.5px; font-weight: 900; cursor: pointer;
+}
+.gl-del-modal-cancel {
+  border: 1px solid #2b3c4b; background: #0d141c; color: #b5c6d4;
+}
+.gl-del-modal-cancel:hover { border-color: var(--ch-bone); color: var(--ch-bone); }
+.gl-del-modal-confirm {
+  border: 1px solid var(--ch-decay); background: var(--ch-decay); color: #05080b;
+}
+.gl-del-modal-confirm:hover { filter: brightness(1.08); }
 
 /* Non-destructive CSS Custom Highlight API styles for live DSH chat messages */
 ::highlight(cortex-term-exists) {
@@ -909,29 +997,11 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
 .bio-visor-stage.signal-lost svg.local-graph-svg {
   filter: saturate(0.45) contrast(1.04);
 }
-.gls-insp-actions {
-  display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 4px;
-}
-.gls-del-btn {
-  border: 1px solid var(--ch-decay); background: rgba(255, 51, 75, 0.1);
-  color: var(--ch-decay); font-size: 8.5px; font-weight: 900;
-  padding: 4px 9px; cursor: pointer;
-}
-.gls-del-btn:hover { background: var(--ch-decay); color: #05080b; }
-.gls-del-confirm {
-  border: 1px solid var(--ch-decay); background: var(--ch-decay);
-  color: #05080b; font-size: 8.5px; font-weight: 900;
-  padding: 4px 10px; cursor: pointer;
-}
-.gls-del-cancel {
-  border: 1px solid var(--cv-line-mid); background: #0a1016;
-  color: var(--cv-ink-sec); font-size: 8.5px; font-weight: 800;
-  padding: 4px 8px; cursor: pointer;
-}
 .gls-signal-lost-pill {
-  display: inline-flex; align-items: center; gap: 5px;
+  flex: 1 1 auto; height: 30px; box-sizing: border-box;
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
   border: 1px solid var(--ch-decay); background: rgba(255, 51, 75, 0.14);
-  color: #ffb3bc; font-size: 8.5px; font-weight: 900; padding: 4px 9px;
+  color: #ffb3bc; font-size: 8.8px; font-weight: 900; padding: 0 9px;
 }
 
 /* Composer Twin-Module Tactical Controls & HUD Overlays */
