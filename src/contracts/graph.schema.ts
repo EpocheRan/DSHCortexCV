@@ -36,6 +36,7 @@ export const GraphNodeSchema = Type.Object(
     folded: Type.Boolean(),
     spawnKind: Type.Optional(Type.String({ minLength: 1 })),
     sourceExcerpt: Type.Optional(Type.String({ maxLength: 600 })),
+    note: Type.Optional(Type.String({ maxLength: 8000 })),
     createdAt: Type.Integer({ minimum: 0 }),
     updatedAt: Type.Integer({ minimum: 0 }),
   },

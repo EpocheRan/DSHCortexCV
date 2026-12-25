@@ -121,6 +121,7 @@ export class CortexApp {
               <div class="sel-pill">
                 <button type="button" class="sel-native" data-sel-act="quote">引用</button>
                 <button type="button" class="sel-crt-cell mono" data-sel-act="branch">[+ 划词分化新节点 ↗]</button>
+                <button type="button" class="sel-crt-note mono" data-sel-act="note">[+ 添加笔记]</button>
               </div>
               <div class="chat-stream">
                 <div class="stream-inner"></div>
@@ -257,7 +258,7 @@ export class CortexApp {
             this.options.onPersist?.(snap.graph, snap.transcripts);
           }
         };
-        if (ev.kind === 'prune' || ev.kind === 'gc') {
+        if (ev.kind === 'prune' || ev.kind === 'gc' || ev.kind === 'note') {
           this.persistTimer = null;
           flushPersist();
         } else {
@@ -397,8 +398,22 @@ export class CortexApp {
           onBranch: (term, excerpt) => {
             void this.handleTermBranchOrTeleport(term, '划词分化', excerpt);
           },
+          onAddNote: (txt) => {
+            const cur = this.store.getActiveNodeOrNull();
+            if (!cur) return;
+            if (this.store.appendNodeNote(cur.id, txt)) {
+              this.revealActiveNodeNote(`NOTE_ADDED // 已添加笔记到【${cur.id}】`);
+            }
+          },
         });
       }
+    }
+  }
+
+  revealActiveNodeNote(toastMessage?: string): void {
+    this.localVisor.revealActiveNodeNote(false);
+    if (toastMessage) {
+      this.showToast(toastMessage);
     }
   }
 

@@ -300,11 +300,13 @@ export function renderPhysicalCVNodeSvg(
   }
 
   const displayName = node.id.length > 8 ? `${node.id.slice(0, 8)}…` : node.id;
+  const hasNote = Boolean(node.note && node.note.trim().length > 0);
+  const noteSuffix = hasNote ? ' · NOTE' : '';
   const statusLine = node.isRoot
-    ? '◆ ORIGIN'
+    ? `◆ ORIGIN${noteSuffix}`
     : node.pinned && node.userTurns === 0
-      ? `${node.code} · PINNED`
-      : `${node.code} · ${ephem ? '0T_PENDING' : `${node.userTurns}T`}`;
+      ? `${node.code} · PINNED${noteSuffix}`
+      : `${node.code} · ${ephem ? '0T_PENDING' : `${node.userTurns}T`}${noteSuffix}`;
 
   // Compact zoomed-out LOD (<62% zoom): ~75% fewer SVG elements while preserving crisp tactical readability
   if (lodDetail === 'compact' && !isAct && !node.isRoot) {

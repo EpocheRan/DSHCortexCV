@@ -3,5 +3,6 @@
   "sidebar.guideDescription": "Graph-based conversation optical topology monitor with isolated session branching, 8x8 wafer addressing, and macro array.",
   "power.on": "ON",
   "power.off": "OFF",
-  "action.spawnSelection": "+ Branch New Node ↗"
+  "action.spawnSelection": "+ Branch New Node ↗",
+  "action.selectionNote": "+ Add Note"
 }

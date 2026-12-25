@@ -3,5 +3,6 @@
   "sidebar.guideDescription": "图状会话光学拓扑监视器：分支深挖、上下文隔离、8×8 晶圆寻址与全屏星域阵列。",
   "power.on": "ON",
   "power.off": "OFF",
-  "action.spawnSelection": "+ 划词分化新节点 ↗"
+  "action.spawnSelection": "+ 划词分化新节点 ↗",
+  "action.selectionNote": "+ 添加笔记"
 }

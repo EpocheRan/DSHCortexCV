@@ -103,6 +103,7 @@ const LOCALES: Record<string, Record<string, string>> = {
     'action.highlight': '画词',
     'action.selectionBranch': '+ 划词分化新节点 ↗',
     'action.selectionRoot': '+ 设为 ORIGIN 根节点',
+    'action.selectionNote': '+ 添加笔记',
   },
   en: {
     'panel.tab': 'CORTEX.CV',
@@ -111,6 +112,7 @@ const LOCALES: Record<string, Record<string, string>> = {
     'action.highlight': 'Highlight',
     'action.selectionBranch': '+ Branch Node ↗',
     'action.selectionRoot': '+ Set as ORIGIN Root',
+    'action.selectionNote': '+ Add Note',
   },
 };
 
@@ -2258,6 +2260,94 @@ export function apply(ctx: DshClientContextLike): void {
     );
   };
 
+  const handleSelectionAddNote = (selectedText: string, sourceSessionId?: string) => {
+    const cleaned = selectedText.replace(/\r\n/g, '\n').trim();
+    if (!cleaned) return;
+    const targetSid = sourceSessionId ?? activeSessionId;
+    const targetNode =
+      (targetSid ? store.getNodeBySessionId(targetSid) : undefined) ??
+      store.getActiveNodeOrNull();
+    if (!targetNode) return;
+
+    const updated = store.appendNodeNote(targetNode.id, cleaned);
+    if (!updated) return;
+
+    if (singletonApp) {
+      if (store.getActiveNodeOrNull()?.id !== targetNode.id) {
+        store.teleportTo(targetNode.id);
+      }
+      singletonApp.revealActiveNodeNote(`NOTE_ADDED // 已添加笔记到【${targetNode.id}】`);
+    } else {
+      // Sidebar not yet mounted: persist directly to host so the note is safely written to disk
+      const reqSid =
+        targetNode.sessionId && !targetNode.sessionId.startsWith('sess-')
+          ? targetNode.sessionId
+          : targetSid;
+      const saveP = saveHostState(reqSid, store.getGraphSnapshot());
+      inFlightSavePromise = saveP;
+      void saveP;
+    }
+    notifyUi();
+  };
+
+  const SelectionNoteButton = (props: SlotRenderProps) => {
+    if (!React) return null;
+    const sid = props.sessionId ?? activeSessionId;
+    const readNoteKey = () => {
+      const node = sid ? store.getNodeBySessionId(sid) : undefined;
+      const cl = node ? store.getCluster(node.cluster) : undefined;
+      const picking = Boolean(sid && pendingRootPickSessionId === sid);
+      return `${node && !cl?.signalLost ? node.id : ''}:${picking ? 1 : 0}`;
+    };
+    const [, setNoteKey] = React.useState(readNoteKey);
+
+    React.useEffect(() => {
+      const unsubUi = subscribeUi(() => {
+        const next = readNoteKey();
+        setNoteKey((prev) => (prev === next ? prev : next));
+      });
+      const unsubStore = store.subscribe(() => {
+        const next = readNoteKey();
+        setNoteKey((prev) => (prev === next ? prev : next));
+      });
+      return () => {
+        unsubUi();
+        unsubStore();
+      };
+    }, [sid]);
+
+    const isPickingRoot = Boolean(sid && pendingRootPickSessionId === sid);
+    const node = sid ? store.getNodeBySessionId(sid) : undefined;
+    const cl = node ? store.getCluster(node.cluster) : undefined;
+    if (!node || cl?.signalLost || isPickingRoot) return null;
+
+    return React.createElement(
+      'button',
+      {
+        type: 'button',
+        onClick: () => {
+          const raw = props.readText?.()?.trim() ?? '';
+          props.clearSelection?.();
+          props.dismiss?.();
+          if (raw.length < 1) return;
+          handleSelectionAddNote(raw, sid);
+        },
+        style: {
+          border: 'none',
+          borderLeft: '1px solid #2e333d',
+          background: '#0c1116',
+          color: '#2ce6a8',
+          fontSize: '11px',
+          fontWeight: 800,
+          padding: '4px 10px',
+          cursor: 'pointer',
+          whiteSpace: 'nowrap',
+        },
+      },
+      t('action.selectionNote'),
+    );
+  };
+
   const SIDEBAR_TAB_ID = 'dsh-explore';
   const SIDEBAR_TAB_KIND = 'dsh-cortex-cv';
 
@@ -2456,6 +2546,27 @@ export function apply(ctx: DshClientContextLike): void {
       (props) =>
         React
           ? React.createElement(SelectionBranchButton, {
+              sessionId: props?.sessionId,
+              readText: props?.readText,
+              clearSelection: props?.clearSelection,
+              dismiss: props?.dismiss,
+            })
+          : null,
+    ),
+  );
+
+  // Native DSH floating selection pill action: append highlighted text as a node note
+  safeInjectSlot('conversation.chat.selection-actions', () =>
+    ctx.slots?.register?.(
+      {
+        name: 'conversation.chat.selection-actions',
+        id: 'cortex-cv-selection-note',
+        order: 21,
+        locale: 'dsh-cortex-cv',
+      },
+      (props) =>
+        React
+          ? React.createElement(SelectionNoteButton, {
               sessionId: props?.sessionId,
               readText: props?.readText,
               clearSelection: props?.clearSelection,

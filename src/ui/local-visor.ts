@@ -133,6 +133,9 @@ export class LocalVisorView {
   private lastWaferKey = '';
   private lastSvgTopoSig = '';
   private lastActiveNodeId: string | null = null;
+  private noteBoundNodeId: string | null = null;
+  private noteExpanded = false;
+  private noteEditing = false;
   private currentSvgLod: LocalSvgLodDetail = 'full';
   private isViewportCulled = false;
   private lastCullSafeBounds: { minX: number; maxX: number; minY: number; maxY: number } | null =
@@ -178,6 +181,10 @@ export class LocalVisorView {
     };
     this.onKeyDownBound = (ev) => {
       if (ev.key === 'Escape') {
+        if (this.noteEditing) {
+          this.cancelNoteEdit();
+          return;
+        }
         if (this.drawerOpen) this.toggleDrawer(false);
         if (this.linkFromId) {
           this.cancelLinkMode();
@@ -258,6 +265,22 @@ export class LocalVisorView {
     this.cachedStageW = nextW;
     this.cachedStageH = nextH;
     this.applyTransform(false);
+  }
+
+  /**
+   * Expands the bottom Consciousness Dock note drawer for the currently active node
+   * (used when a user appends a note via text selection or opens note editing).
+   */
+  revealActiveNodeNote(startEditing = false): void {
+    const cur = this.store.getActiveNodeOrNull();
+    if (!cur) return;
+    this.noteBoundNodeId = cur.id;
+    this.noteExpanded = true;
+    this.noteEditing = startEditing;
+    this.renderDock(true);
+    if (startEditing) {
+      this.focusNoteTextarea();
+    }
   }
 
   setMonitorEnabled(enabled: boolean): void {
@@ -993,6 +1016,8 @@ export class LocalVisorView {
             <div class="dock-badge root mono"></div>
           </div>
 
+          <div class="dock-note-panel" hidden></div>
+
           <div class="editorial-keys mono"></div>
         </div>
       </div>
@@ -1051,6 +1076,11 @@ export class LocalVisorView {
         else if (act === 'link') this.handleToggleLinkMode();
         else if (act === 'gc') this.handleAutoGC();
         else if (act === 'prune') this.handlePruneBranch();
+        else if (act === 'note-toggle') this.handleToggleNotePanel();
+        else if (act === 'note-edit') this.handleStartNoteEdit();
+        else if (act === 'note-save') this.handleSaveNoteEdit();
+        else if (act === 'note-cancel') this.cancelNoteEdit();
+        else if (act === 'note-clear') this.handleClearNote();
         return;
       }
 
@@ -1222,6 +1252,26 @@ export class LocalVisorView {
     win.addEventListener('mousemove', this.onWindowMouseMoveBound);
     win.addEventListener('mouseup', this.onWindowMouseUpBound);
     doc.addEventListener('keydown', this.onKeyDownBound);
+
+    this.hostEl.addEventListener('dblclick', (ev) => {
+      const target = ev.target as HTMLElement | null;
+      if (target?.closest('.dock-note-body')) {
+        this.handleStartNoteEdit();
+      }
+    });
+
+    this.hostEl.addEventListener('keydown', (ev) => {
+      const target = ev.target as HTMLElement | null;
+      if (!target?.classList.contains('dock-note-textarea')) return;
+      if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
+        ev.preventDefault();
+        this.handleSaveNoteEdit();
+      } else if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.cancelNoteEdit();
+      }
+    });
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
@@ -1829,7 +1879,78 @@ export class LocalVisorView {
       .join('');
   }
 
-  private renderDock(): void {
+  private focusNoteTextarea(): void {
+    const ta = this.hostEl.querySelector<HTMLTextAreaElement>('.dock-note-textarea');
+    if (!ta) return;
+    ta.focus();
+    const len = ta.value.length;
+    ta.setSelectionRange(len, len);
+  }
+
+  private handleToggleNotePanel(): void {
+    const cur = this.store.getActiveNodeOrNull();
+    if (!cur) return;
+    const hasNote = Boolean(cur.note && cur.note.trim().length > 0);
+    if (!this.noteExpanded && !hasNote) {
+      this.noteBoundNodeId = cur.id;
+      this.noteExpanded = true;
+      this.noteEditing = true;
+      this.renderDock(true);
+      this.focusNoteTextarea();
+      return;
+    }
+    this.noteExpanded = !this.noteExpanded;
+    if (!this.noteExpanded) {
+      this.noteEditing = false;
+    }
+    this.renderDock(true);
+  }
+
+  private handleStartNoteEdit(): void {
+    const cur = this.store.getActiveNodeOrNull();
+    if (!cur) return;
+    this.noteBoundNodeId = cur.id;
+    this.noteExpanded = true;
+    this.noteEditing = true;
+    this.renderDock(true);
+    this.focusNoteTextarea();
+  }
+
+  private handleSaveNoteEdit(): void {
+    const cur = this.store.getActiveNodeOrNull();
+    if (!cur) return;
+    const ta = this.hostEl.querySelector<HTMLTextAreaElement>('.dock-note-textarea');
+    const raw = ta ? ta.value : (cur.note ?? '');
+    const trimmed = raw.trim();
+    this.noteEditing = false;
+    this.noteExpanded = trimmed.length > 0;
+    this.store.setNodeNote(cur.id, raw);
+    this.renderDock(true);
+    this.callbacks.onToast(
+      trimmed.length > 0
+        ? `NOTE_SAVED // 已保存【${cur.id}】笔记`
+        : `NOTE_CLEARED // 已清空【${cur.id}】笔记`,
+    );
+  }
+
+  private cancelNoteEdit(): void {
+    const cur = this.store.getActiveNodeOrNull();
+    this.noteEditing = false;
+    this.noteExpanded = Boolean(cur?.note && cur.note.trim().length > 0);
+    this.renderDock(true);
+  }
+
+  private handleClearNote(): void {
+    const cur = this.store.getActiveNodeOrNull();
+    if (!cur) return;
+    this.noteEditing = false;
+    this.noteExpanded = false;
+    this.store.setNodeNote(cur.id, '');
+    this.renderDock(true);
+    this.callbacks.onToast(`NOTE_CLEARED // 已清空【${cur.id}】笔记`);
+  }
+
+  private renderDock(forceNoteRedraw = false): void {
     const cur = this.store.getActiveNodeOrNull();
     const prevBtn = this.hostEl.querySelector<HTMLButtonElement>('.prev-shell-btn');
     const prevLbl = this.hostEl.querySelector('.prev-shell-lbl');
@@ -1839,6 +1960,7 @@ export class LocalVisorView {
     const codeEl = this.hostEl.querySelector('.dock-code');
     const subEl = this.hostEl.querySelector('.dock-sub');
     const badgeEl = this.hostEl.querySelector('.dock-badge');
+    const noteEl = this.hostEl.querySelector<HTMLElement>('.dock-note-panel');
     const keysEl = this.hostEl.querySelector('.editorial-keys');
 
     if (!cur) {
@@ -1853,6 +1975,13 @@ export class LocalVisorView {
         badgeEl.textContent = 'STANDBY';
         badgeEl.className = 'dock-badge mono';
       }
+      if (noteEl) {
+        noteEl.hidden = true;
+        noteEl.innerHTML = '';
+      }
+      this.noteBoundNodeId = null;
+      this.noteExpanded = false;
+      this.noteEditing = false;
       if (keysEl) keysEl.innerHTML = '';
       return;
     }
@@ -1898,6 +2027,75 @@ export class LocalVisorView {
             ? '0轮待定'
             : `存活·${cur.userTurns}T`;
       badgeEl.className = `dock-badge mono ${cl?.signalLost ? 'ephem' : cur.isRoot ? 'root' : metrics.ephemeral ? 'ephem' : 'solid'}`;
+    }
+
+    if (noteEl) {
+      const noteText = (cur.note ?? '').trim();
+      const hasNote = noteText.length > 0;
+      const switchedNode = cur.id !== this.noteBoundNodeId;
+      if (switchedNode) {
+        this.noteBoundNodeId = cur.id;
+        this.noteEditing = false;
+        this.noteExpanded = hasNote;
+      }
+
+      const preserveActiveEditor =
+        !forceNoteRedraw &&
+        !switchedNode &&
+        this.noteEditing &&
+        noteEl.dataset.noteNodeId === cur.id &&
+        Boolean(noteEl.querySelector('.dock-note-textarea'));
+
+      noteEl.hidden = false;
+      noteEl.dataset.noteNodeId = cur.id;
+      noteEl.classList.toggle('is-expanded', this.noteExpanded);
+      noteEl.classList.toggle('has-note', hasNote);
+
+      if (!preserveActiveEditor) {
+        const caret = this.noteExpanded ? '▾' : '▸';
+        const statusChip = hasNote
+          ? `<span class="dock-note-count">${noteText.length}字</span>`
+          : '<span class="dock-note-empty-tag">暂无</span>';
+        const rightControls = this.noteEditing
+          ? [
+              hasNote
+                ? '<button type="button" class="dock-note-btn is-danger mono" data-act="note-clear">清空</button>'
+                : '',
+              '<button type="button" class="dock-note-btn mono" data-act="note-cancel">取消</button>',
+              '<button type="button" class="dock-note-btn is-primary mono" data-act="note-save">保存</button>',
+            ].join('')
+          : hasNote
+            ? [
+                '<button type="button" class="dock-note-btn mono" data-act="note-edit">编辑</button>',
+                `<button type="button" class="dock-note-btn mono" data-act="note-toggle">${this.noteExpanded ? '收起' : '展开'}</button>`,
+              ].join('')
+            : '<button type="button" class="dock-note-btn is-primary mono" data-act="note-edit">+ 写笔记</button>';
+
+        const bodyHtml = this.noteEditing
+          ? `
+            <div class="dock-note-edit-wrap">
+              <textarea class="dock-note-textarea" rows="4" placeholder="记录对此节点的理解、要点或划词摘录（Ctrl+Enter 保存，Esc 取消）…">${escapeHtml(cur.note ?? '')}</textarea>
+              <div class="dock-note-hint mono">CTRL+ENTER 保存 · ESC 取消 · 划词可随时追加</div>
+            </div>
+          `
+          : this.noteExpanded && hasNote
+            ? `
+              <div class="dock-note-body" title="双击编辑节点笔记">${escapeHtml(noteText)}</div>
+            `
+            : '';
+
+        noteEl.innerHTML = `
+          <div class="dock-note-head">
+            <button type="button" class="dock-note-toggle mono" data-act="note-toggle" title="${this.noteExpanded ? '收起笔记' : hasNote ? '展开笔记' : '写一条笔记'}">
+              <span class="dock-note-caret">${caret}</span>
+              <span class="dock-note-lbl">NOTE // 节点笔记</span>
+              ${statusChip}
+            </button>
+            <div class="dock-note-actions">${rightControls}</div>
+          </div>
+          ${bodyHtml}
+        `;
+      }
     }
 
     if (keysEl) {
@@ -2185,7 +2383,7 @@ export class LocalVisorView {
       );
     });
 
-    const topoSig = `${cl.id}|${this.currentTier}|${lodDetail}|${cssW}x${cssH}|${renderedNodes.map((n) => `${n.id}@${n.lx},${n.ly}:${n.userTurns}:${n.pinned ? 1 : 0}:${n.folded ? 1 : 0}`).join(';')}|${graph.edges.length}|${stubsMarkup.length}`;
+    const topoSig = `${cl.id}|${this.currentTier}|${lodDetail}|${cssW}x${cssH}|${renderedNodes.map((n) => `${n.id}@${n.lx},${n.ly}:${n.userTurns}:${n.pinned ? 1 : 0}:${n.folded ? 1 : 0}:${n.note ? 1 : 0}`).join(';')}|${graph.edges.length}|${stubsMarkup.length}`;
     const existingVpG = svg.querySelector<SVGGElement>('.local-viewport-g');
     const existingEdgesLayer = svg.querySelector<SVGGElement>('.local-edges-layer');
 

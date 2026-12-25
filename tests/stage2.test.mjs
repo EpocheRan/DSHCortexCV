@@ -491,3 +491,66 @@ test('Stage 2: multi-gutter river routing eliminates card self-slicing, bus ridi
     }
   }
 });
+
+test('Stage 2: node notes support highlight append, manual edit/clear, TypeBox validation, and card NOTE indicator', () => {
+  const { graph, transcripts } = createSeedWorkspace('stage2-notes-ws');
+  const store = new CortexStore(graph, transcripts);
+  const events = [];
+  const unsub = store.subscribe((ev) => events.push(ev));
+
+  const target = store.getNode('测地线');
+  assert.ok(target);
+  assert.equal(target.note, undefined);
+
+  // Card without note has no NOTE badge
+  const svgBefore = renderPhysicalCVNodeSvg(target, store.getNodeMetrics(target.id), target.id, false);
+  assert.doesNotMatch(svgBefore, /· NOTE/);
+
+  // 1. Highlight-append first snippet
+  const appended1 = store.appendNodeNote('测地线', '  测地线是弯曲时空中自由落体物体的自然轨迹。  ');
+  assert.ok(appended1);
+  assert.equal(appended1.note, '测地线是弯曲时空中自由落体物体的自然轨迹。');
+
+  // 2. Highlight-append second snippet joins cleanly with blank line
+  const appended2 = store.appendNodeNote('测地线', '爱因斯坦等效原理将引力几何化。');
+  assert.ok(appended2);
+  assert.equal(
+    appended2.note,
+    '测地线是弯曲时空中自由落体物体的自然轨迹。\n\n爱因斯坦等效原理将引力几何化。',
+  );
+
+  // Card with note shows monospace NOTE indicator
+  const svgWithNote = renderPhysicalCVNodeSvg(
+    appended2,
+    store.getNodeMetrics(appended2.id),
+    appended2.id,
+    false,
+  );
+  assert.match(svgWithNote, /· NOTE/);
+
+  // 3. Direct manual edit works even on a node that never used highlight-append
+  const editedRoot = store.setNodeNote('黑洞', '手动录入的核心总结：史瓦西半径决定事件视界边界。');
+  assert.ok(editedRoot);
+  assert.equal(editedRoot.note, '手动录入的核心总结：史瓦西半径决定事件视界边界。');
+  const rootSvgWithNote = renderPhysicalCVNodeSvg(
+    editedRoot,
+    store.getNodeMetrics(editedRoot.id),
+    editedRoot.id,
+    false,
+  );
+  assert.match(rootSvgWithNote, /◆ ORIGIN · NOTE/);
+
+  // 4. Clearing a note with whitespace cleanly deletes the optional property
+  const cleared = store.setNodeNote('黑洞', '   \n  ');
+  assert.ok(cleared);
+  assert.equal(cleared.note, undefined);
+
+  // 5. Emitted store events carry kind === 'note' and snapshot passes TypeBox validation
+  const noteEvents = events.filter((e) => e.kind === 'note');
+  assert.equal(noteEvents.length, 4);
+  const snap = store.getGraphSnapshot();
+  assert.equal(snap.nodes.find((n) => n.id === '测地线')?.note, appended2.note);
+  assert.equal(snap.nodes.find((n) => n.id === '黑洞')?.note, undefined);
+
+  unsub();
+});

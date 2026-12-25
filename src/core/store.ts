@@ -26,6 +26,7 @@ export interface CortexStoreChangeEvent {
     | 'concepts'
     | 'pin'
     | 'fold'
+    | 'note'
     | 'edge'
     | 'gc'
     | 'prune'
@@ -928,6 +929,33 @@ export class CortexStore {
     this.relayoutCluster(node.cluster);
     this.emit({ kind: 'fold', activeNodeId: this.graph.activeNodeId, affectedIds: [node.id] });
     return node.folded;
+  }
+
+  appendNodeNote(nodeId: string, snippet: string): GraphNode | null {
+    const node = this.getNode(nodeId);
+    const cleaned = snippet.replace(/\r\n/g, '\n').trim();
+    if (!node || !cleaned) return null;
+    const prev = (node.note ?? '').trim();
+    const merged = prev ? `${prev}\n\n${cleaned}` : cleaned;
+    node.note = merged.length > 8000 ? merged.slice(0, 8000) : merged;
+    node.updatedAt = Date.now();
+    this.emit({ kind: 'note', activeNodeId: this.graph.activeNodeId, affectedIds: [node.id] });
+    return node;
+  }
+
+  setNodeNote(nodeId: string, rawNote: string): GraphNode | null {
+    const node = this.getNode(nodeId);
+    if (!node) return null;
+    const cleaned = rawNote.replace(/\r\n/g, '\n').trim();
+    if (!cleaned) {
+      if (node.note === undefined) return node;
+      delete node.note;
+    } else {
+      node.note = cleaned.length > 8000 ? cleaned.slice(0, 8000) : cleaned;
+    }
+    node.updatedAt = Date.now();
+    this.emit({ kind: 'note', activeNodeId: this.graph.activeNodeId, affectedIds: [node.id] });
+    return node;
   }
 
   addManualEdge(fromId: string, toId: string, label = '手动连线'): GraphEdge | null {

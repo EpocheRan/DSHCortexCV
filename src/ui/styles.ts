@@ -248,7 +248,12 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
   color: var(--ch-acid); padding: 6px 11px; font-size: 11px; font-weight: 800; cursor: pointer;
 }
 .sel-crt-cell:hover { background: var(--ch-acid); color: var(--ch-acid-ink); }
-.kb-off .sel-crt-cell { display: none; }
+.sel-crt-note {
+  border: none; border-left: 1px solid #2e333d; background: #0c1116;
+  color: var(--ch-bio); padding: 6px 11px; font-size: 11px; font-weight: 800; cursor: pointer;
+}
+.sel-crt-note:hover { background: var(--ch-bio); color: #04120c; }
+.kb-off .sel-crt-cell, .kb-off .sel-crt-note { display: none; }
 
 .dsh-composer-wrap { flex-shrink: 0; padding: 8px 24px 12px; background: var(--dsh-bg); }
 .dsh-composer-inner { max-width: 740px; margin: 0 auto; }
@@ -611,6 +616,73 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
 .dock-badge.root { background: var(--ch-bone); color: #05080b; }
 .dock-badge.solid { background: rgba(44, 230, 168, 0.12); color: var(--ch-bio); border-color: rgba(44, 230, 168, 0.55); }
 .dock-badge.ephem { background: rgba(255, 51, 75, 0.13); color: var(--ch-decay); border-color: rgba(255, 51, 75, 0.65); }
+
+/* Node Note Drawer inside Consciousness Dock */
+.dock-note-panel {
+  border-bottom: 1px solid var(--cv-line-dim);
+  background: #060b10;
+}
+.dock-note-panel.has-note {
+  border-left: 2px solid var(--ch-bio);
+}
+.dock-note-panel.is-expanded.has-note {
+  border-left-color: var(--ch-acid);
+}
+.dock-note-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 4px 10px; background: #070d13;
+}
+.dock-note-toggle {
+  display: inline-flex; align-items: center; gap: 5px; min-width: 0;
+  border: none; background: transparent; padding: 1px 0; cursor: pointer;
+  color: #8fa5b6; font-size: 8.2px; font-weight: 800; text-align: left;
+}
+.dock-note-toggle:hover { color: var(--ch-bone); }
+.dock-note-panel.has-note .dock-note-toggle { color: var(--ch-bio); }
+.dock-note-panel.is-expanded.has-note .dock-note-toggle { color: var(--ch-acid); }
+.dock-note-caret { width: 9px; display: inline-block; text-align: center; }
+.dock-note-lbl { white-space: nowrap; }
+.dock-note-count {
+  padding: 0 4px; border: 1px solid rgba(44, 230, 168, 0.35);
+  background: rgba(44, 230, 168, 0.1); color: var(--ch-bio); font-size: 7.4px;
+}
+.dock-note-panel.is-expanded .dock-note-count {
+  border-color: rgba(200, 255, 0, 0.42); background: rgba(200, 255, 0, 0.1); color: var(--ch-acid);
+}
+.dock-note-empty-tag { color: #566876; font-size: 7.4px; font-weight: 700; }
+.dock-note-actions { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.dock-note-btn {
+  border: 1px solid #22313f; background: #0b1219; color: #9db2c2;
+  padding: 1.5px 6px; font-size: 7.8px; font-weight: 800; cursor: pointer;
+  white-space: nowrap; transition: background 0.08s, border-color 0.08s, color 0.08s;
+}
+.dock-note-btn:hover { border-color: var(--ch-bone); color: var(--ch-bone); }
+.dock-note-btn.is-primary {
+  border-color: rgba(200, 255, 0, 0.48); background: rgba(200, 255, 0, 0.1); color: var(--ch-acid);
+}
+.dock-note-btn.is-primary:hover { background: var(--ch-acid); color: var(--ch-acid-ink); }
+.dock-note-btn.is-danger {
+  border-color: rgba(255, 51, 75, 0.42); color: #ff6b7c;
+}
+.dock-note-btn.is-danger:hover { background: var(--ch-decay); border-color: var(--ch-decay); color: #fff; }
+.dock-note-body {
+  padding: 7px 11px 8px; border-top: 1px solid #121c25;
+  max-height: 148px; overflow-y: auto;
+  font-size: 11.5px; line-height: 1.56; color: #d6e1ea;
+  white-space: pre-wrap; word-break: break-word; user-select: text; cursor: text;
+}
+.dock-note-edit-wrap {
+  padding: 6px 10px 7px; border-top: 1px solid #121c25;
+  display: flex; flex-direction: column; gap: 4px;
+}
+.dock-note-textarea {
+  width: 100%; min-height: 76px; max-height: 180px; resize: vertical;
+  border: 1px solid rgba(200, 255, 0, 0.42); background: #04080c; color: #eaf1f6;
+  padding: 6px 8px; font-family: inherit; font-size: 11.5px; line-height: 1.5;
+  outline: none; box-sizing: border-box;
+}
+.dock-note-textarea:focus { border-color: var(--ch-acid); }
+.dock-note-hint { font-size: 7.4px; color: #677b8b; }
 
 .editorial-keys { display: flex; flex-wrap: wrap; background: #040709; }
 .ed-key {

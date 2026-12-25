@@ -256,6 +256,7 @@ export function bindSelectionActionPill(options: {
   readonly isPluginEnabled: () => boolean;
   readonly onQuote: (selectedText: string) => void;
   readonly onBranch: (term: string, excerpt: string) => void;
+  readonly onAddNote?: (selectedText: string) => void;
 }): SelectionPillController {
   let cachedText = '';
 
@@ -267,12 +268,12 @@ export function bindSelectionActionPill(options: {
     const sel = window.getSelection();
     const txt = sel ? sel.toString().trim() : '';
     if (txt.length >= 2 && sel && sel.rangeCount > 0) {
-      cachedText = txt.slice(0, 80);
+      cachedText = txt.slice(0, 1200);
       const rect = sel.getRangeAt(0).getBoundingClientRect();
       const mRect = options.containerEl.getBoundingClientRect();
       const left = Math.max(
         14,
-        Math.min(mRect.width - 260, rect.left - mRect.left + rect.width / 2 - 110),
+        Math.min(mRect.width - 340, rect.left - mRect.left + rect.width / 2 - 145),
       );
       const top = Math.max(54, rect.top - mRect.top - 42);
       options.pillEl.style.left = `${left.toFixed(0)}px`;
@@ -294,7 +295,9 @@ export function bindSelectionActionPill(options: {
       options.onQuote(full.slice(0, 40));
     } else if (act === 'branch' && options.isPluginEnabled()) {
       const shortTerm = full.length > 10 ? full.slice(0, 10) : full;
-      options.onBranch(shortTerm, full);
+      options.onBranch(shortTerm, full.slice(0, 220));
+    } else if (act === 'note' && options.isPluginEnabled()) {
+      options.onAddNote?.(full);
     }
   };
 
