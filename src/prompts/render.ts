@@ -32,7 +32,7 @@ function interpolateTemplate(
 ): string {
   return template.replace(/\{\{\s*([a-zA-Z][a-zA-Z0-9_]*)\s*\}\}/g, (_full, key: string) => {
     const val = vars[key];
-    return val ?? '';
+    return val ? val.replace(/\{\{/g, '{ {').replace(/\}\}/g, '} }') : '';
   });
 }
 

@@ -14,6 +14,7 @@ export interface OriginAnchorInput {
   readonly parentNodeTitle: string;
   readonly sectorSlogan: string;
   readonly conceptTerm: string;
+  readonly ancestorPath?: string;
   readonly sourceExcerpt?: string;
 }
 
@@ -283,18 +284,42 @@ export function fallbackExtractConcepts(input: ConceptExtractInput): ExtractedCo
   return assertValidExtractedConcepts(found.slice(0, maxConcepts));
 }
 
+function sanitizePromptVar(raw: string, maxLen: number): string {
+  return raw.replace(/\s+/g, ' ').trim().slice(0, maxLen);
+}
+
+function buildOriginAnchorVars(input: OriginAnchorInput): Record<string, string | undefined> {
+  const parentNodeTitle = sanitizePromptVar(input.parentNodeTitle, 160) || '父节点';
+  const sectorSlogan = sanitizePromptVar(input.sectorSlogan, 120) || '主题扇区';
+  const conceptTerm = sanitizePromptVar(input.conceptTerm, 120) || '概念';
+  const ancestorPath = sanitizePromptVar(
+    input.ancestorPath?.trim() || `${parentNodeTitle} -> ${conceptTerm}`,
+    400,
+  );
+  const sourceExcerpt = sanitizePromptVar(
+    input.sourceExcerpt?.trim() || '（无摘录，请严格按所属扇区与概念演进路径所属领域作答）',
+    600,
+  );
+  return {
+    parentNodeTitle,
+    sectorSlogan,
+    conceptTerm,
+    ancestorPath,
+    sourceExcerpt,
+  };
+}
+
+export function renderOriginAnchorSystemContext(input: OriginAnchorInput): string {
+  const def = getPromptById('cortex.origin-anchor');
+  return renderPrompt(def, buildOriginAnchorVars(input)).system;
+}
+
 export async function runOriginAnchorPrompt(
   input: OriginAnchorInput,
   invokeLlm?: LlmInvokeFn,
 ): Promise<OriginAnchorOutput> {
   const def = getPromptById('cortex.origin-anchor');
-  const vars: Record<string, string | undefined> = {
-    parentNodeTitle: input.parentNodeTitle.slice(0, 160),
-    sectorSlogan: input.sectorSlogan.slice(0, 120),
-    conceptTerm: input.conceptTerm.slice(0, 120),
-    ...(input.sourceExcerpt ? { sourceExcerpt: input.sourceExcerpt.slice(0, 600) } : {}),
-  };
-  const rendered = renderPrompt(def, vars);
+  const rendered = renderPrompt(def, buildOriginAnchorVars(input));
 
   if (invokeLlm) {
     try {

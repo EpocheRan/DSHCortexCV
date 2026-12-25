@@ -1309,12 +1309,13 @@ export function apply(ctx: DshClientContextLike): void {
       const clientChildId = await forkChildSessionViaClient(forkRootId);
 
       if (clientChildId) {
-        // Optimistic instant jump + auto-question without waiting for HTTP persistence round-trip
+        // Optimistic instant jump without waiting for HTTP persistence round-trip
         const spawned = store.spawnOrTeleport({
           term: cleanTerm,
           spawnKind,
           parentNodeId: sourceParent.id,
           sessionId: clientChildId,
+          ...(excerpt ? { sourceExcerpt: excerpt } : {}),
           skipPersist: true,
         });
         if (spawned.node.sessionId !== clientChildId) {
@@ -1325,8 +1326,9 @@ export function apply(ctx: DshClientContextLike): void {
         }
         knownChildSessionIds.add(clientChildId);
         switchHostSession(clientChildId);
-        void sendInitialQuestionToSession(clientChildId, cleanTerm);
 
+        // Register child node + sourceExcerpt on host BEFORE sending initial question so
+        // host `systemPrompt` / `system-prompt/assemble` injects the domain anchor on turn 1.
         const hostSnap = await spawnHostChildNode({
           sessionId: sid,
           term: cleanTerm,
@@ -1343,7 +1345,9 @@ export function apply(ctx: DshClientContextLike): void {
             void archiveHostSessions(sid, [clientChildId]);
             store.hydrate(hostSnap.graph, hostSnap.transcripts);
             switchHostSession(persistedNode.sessionId);
-          } else if (!isSameGraphStructure(store.getGraph(), hostSnap.graph)) {
+            return;
+          }
+          if (!isSameGraphStructure(store.getGraph(), hostSnap.graph)) {
             const prevActive = store.getActiveNodeOrNull()?.id;
             store.hydrate(hostSnap.graph, hostSnap.transcripts);
             if (prevActive && store.getNode(prevActive)) {
@@ -1351,6 +1355,7 @@ export function apply(ctx: DshClientContextLike): void {
             }
           }
         }
+        void sendInitialQuestionToSession(clientChildId, cleanTerm);
         return;
       }
 
@@ -2229,11 +2234,33 @@ export function apply(ctx: DshClientContextLike): void {
         type: 'button',
         onClick: () => {
           const raw = props.readText?.()?.trim() ?? '';
+          let excerpt = raw.slice(0, 220);
+          try {
+            const sel = hostDoc?.defaultView?.getSelection?.();
+            if (sel && sel.rangeCount > 0) {
+              const anchor = sel.getRangeAt(0).startContainer;
+              const anchorEl = anchor.nodeType === 1 ? (anchor as HTMLElement) : anchor.parentElement;
+              const blockEl = anchorEl?.closest?.('li, p, blockquote, td, dd, div') as HTMLElement | null;
+              const blockText = (blockEl?.textContent ?? '').replace(/\s+/g, ' ').trim();
+              if (blockText.length > raw.length) {
+                const idx = blockText.indexOf(raw);
+                if (idx >= 0) {
+                  const s = Math.max(0, idx - 80);
+                  const e = Math.min(blockText.length, idx + raw.length + 120);
+                  excerpt = `${s > 0 ? '…' : ''}${blockText.slice(s, e)}${e < blockText.length ? '…' : ''}`;
+                } else {
+                  excerpt = blockText.slice(0, 220);
+                }
+              }
+            }
+          } catch {
+            // Fall back to selected text
+          }
           props.clearSelection?.();
           props.dismiss?.();
           if (raw.length < 2) return;
           const term = raw.length > 10 ? raw.slice(0, 10) : raw;
-          void handleTermAction(term, '划词分化', raw.slice(0, 120), sid);
+          void handleTermAction(term, '划词分化', excerpt, sid);
         },
         style: {
           border: 'none',

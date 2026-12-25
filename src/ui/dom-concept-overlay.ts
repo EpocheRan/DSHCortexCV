@@ -26,6 +26,35 @@ const SKIP_TAGS = new Set([
   'CANVAS',
 ]);
 
+function extractSurroundingExcerpt(range: Range, term: string, boundEl: HTMLElement): string {
+  const directText = (range.startContainer.nodeValue ?? '').replace(/\s+/g, ' ').trim();
+  let sourceText = directText;
+
+  // Bold/inline tags like <strong>定根</strong> only contain the 2-char term itself;
+  // climb to the nearest paragraph/list-item block inside boundEl for real sentence context.
+  if (sourceText.length < 28) {
+    const startEl =
+      range.startContainer.nodeType === 1
+        ? (range.startContainer as HTMLElement)
+        : range.startContainer.parentElement;
+    const blockEl = startEl?.closest?.('li, p, blockquote, td, dd, h1, h2, h3, h4, div') as HTMLElement | null;
+    const candidate =
+      blockEl && (blockEl === boundEl || boundEl.contains(blockEl)) ? blockEl : boundEl;
+    const blockText = (candidate.textContent ?? '').replace(/\s+/g, ' ').trim();
+    if (blockText.length > sourceText.length) {
+      sourceText = blockText;
+    }
+  }
+
+  if (!sourceText) return term;
+  if (sourceText.length <= 220) return sourceText;
+  const idx = sourceText.indexOf(term);
+  if (idx === -1) return sourceText.slice(0, 220);
+  const start = Math.max(0, idx - 80);
+  const end = Math.min(sourceText.length, idx + term.length + 120);
+  return `${start > 0 ? '…' : ''}${sourceText.slice(start, end)}${end < sourceText.length ? '…' : ''}`;
+}
+
 function shouldSkipTextNode(node: Text, stopAt: HTMLElement): boolean {
   let el = node.parentElement;
   while (el) {
@@ -485,7 +514,7 @@ export class DomConceptHighlightManager {
 
     ev.preventDefault();
     ev.stopPropagation();
-    const excerpt = (hit.range.startContainer.nodeValue ?? hit.term).trim().slice(0, 140);
+    const excerpt = extractSurroundingExcerpt(hit.range, hit.term, hit.containerEl);
     this.hideTooltip();
     this.onTermClick(hit.term, excerpt, hit.sessionId);
   }

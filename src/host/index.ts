@@ -16,6 +16,7 @@ import {
 import { createBlankWorkspace } from '../core/seed.js';
 import { CortexStore } from '../core/store.js';
 import {
+  renderOriginAnchorSystemContext,
   runConceptExtractPrompt,
   runCrossSectorBridgePrompt,
   runOriginAnchorPrompt,
@@ -120,6 +121,8 @@ export interface CortexHostController {
   clearConceptCache(
     sessionId?: string,
   ): Promise<{ clearedSessions: number; clearedMessages: number }>;
+  getRuntimeAnchorSync(sessionId: string): string | null;
+  getRuntimeAnchorForSession(sessionId: string): Promise<string | null>;
   suggestCrossSectorBridges(nodeId: string): Promise<CrossSectorBridgeOutput>;
 }
 
@@ -128,7 +131,25 @@ export function createCortexHostController(
   options: { readonly dataDir?: string; readonly settingsPath?: string } = {},
 ): CortexHostController {
   let storePromise: Promise<CortexStore> | null = null;
+  let loadedStore: CortexStore | null = null;
   let startupSweepStarted = false;
+
+  const renderAnchorForStoreSession = (store: CortexStore, sessionId: string): string | null => {
+    if (!sessionId || sessionId.startsWith('sess-')) return null;
+    const node = store.getNodeBySessionId(sessionId);
+    if (!node || node.isRoot) return null;
+    const cluster = store.getCluster(node.cluster);
+    const parent = node.parent ? store.getNode(node.parent) : undefined;
+    const ancestorChain = store.getAncestorPath(node.id);
+    const ancestorPath = ancestorChain.length > 0 ? ancestorChain.join(' -> ') : node.id;
+    return renderOriginAnchorSystemContext({
+      parentNodeTitle: parent?.title ?? parent?.id ?? cluster?.rootId ?? '起源节点',
+      sectorSlogan: cluster?.slogan ?? cluster?.shortName ?? node.cluster,
+      conceptTerm: node.id,
+      ancestorPath,
+      ...(node.sourceExcerpt ? { sourceExcerpt: node.sourceExcerpt } : {}),
+    });
+  };
 
   const runOrphanSweep = async (store: CortexStore): Promise<string[]> => {
     const graph = store.getGraph();
@@ -157,6 +178,7 @@ export function createCortexHostController(
       storePromise = adapter.loadSnapshot().then((snap) => {
         const validated = assertValidHostGraphSnapshot(snap);
         const store = new CortexStore(validated.graph, validated.transcripts);
+        loadedStore = store;
         if (!startupSweepStarted) {
           startupSweepStarted = true;
           void runOrphanSweep(store).catch(() => undefined);
@@ -429,11 +451,13 @@ export function createCortexHostController(
       }
 
       const rootNode = cluster ? store.getNode(cluster.rootId) : undefined;
+      const ancestorChain = [...store.getAncestorPath(parent.id), cleanTerm].join(' -> ');
       // Use deterministic governed origin-anchor so interactive spawn jumps instantly without waiting on a 12s background LLM stream
       const anchor = await runOriginAnchorPrompt({
         parentNodeTitle: parent.title,
         sectorSlogan: cluster?.slogan ?? parent.cluster,
         conceptTerm: cleanTerm,
+        ancestorPath: ancestorChain,
         ...(sourceExcerpt ? { sourceExcerpt } : {}),
       });
 
@@ -459,6 +483,7 @@ export function createCortexHostController(
         spawnKind,
         parentNodeId: parent.id,
         sessionId,
+        ...(sourceExcerpt ? { sourceExcerpt } : {}),
         initialAssistantText: anchor.responseText,
       });
       if (sessionId && result.node.sessionId !== sessionId) {
@@ -528,6 +553,16 @@ export function createCortexHostController(
         };
       }
       return clearAllConceptCaches(options.dataDir);
+    },
+
+    getRuntimeAnchorSync(sessionId) {
+      if (!loadedStore) return null;
+      return renderAnchorForStoreSession(loadedStore, sessionId);
+    },
+
+    async getRuntimeAnchorForSession(sessionId) {
+      const store = await ensureStore();
+      return renderAnchorForStoreSession(store, sessionId);
     },
 
     async suggestCrossSectorBridges(nodeId) {
@@ -983,6 +1018,139 @@ export function apply(
       triggerRegistrySweep(reg);
     });
   }
+
+  // Runtime implicit domain anchoring for CORTEX child sessions:
+  // Injects sector, full ancestor concept chain, parent sentence excerpt, and anti-workspace-pollution
+  // guardrails into DSH's native `systemPrompt` without cluttering the user's chat bubble or touching
+  // unrelated workspaces/root sessions.
+  const CORTEX_ANCHOR_CONTEXT_NAME = 'cortex-cv-origin-anchor';
+  const workspaceHasGraphCache = new Map<string, boolean>();
+
+  const resolveAnchorSyncForSession = (sessionId: string, cwd?: string): string => {
+    if (!sessionId || sessionId.startsWith('sess-')) return '';
+    if (cwd) {
+      const ctrl = controllersByRoot.get(cwd);
+      const hit = ctrl?.getRuntimeAnchorSync(sessionId);
+      if (hit) return hit;
+    }
+    for (const ctrl of controllersByRoot.values()) {
+      const hit = ctrl.getRuntimeAnchorSync(sessionId);
+      if (hit) return hit;
+    }
+    return '';
+  };
+
+  const resolveAnchorAsyncForSession = async (sessionId: string, cwd?: string): Promise<string> => {
+    const syncHit = resolveAnchorSyncForSession(sessionId, cwd);
+    if (syncHit) return syncHit;
+    if (!cwd || controllersByRoot.has(cwd)) return '';
+
+    let hasGraph = workspaceHasGraphCache.get(cwd);
+    if (hasGraph === undefined) {
+      try {
+        const diskGraph = await loadWorkspaceGraph(cwd);
+        hasGraph = Boolean(diskGraph && diskGraph.nodes.length > 0);
+      } catch {
+        hasGraph = false;
+      }
+      workspaceHasGraphCache.set(cwd, hasGraph);
+    }
+    if (!hasGraph) return '';
+    const ctrl = getControllerForRoot(cwd);
+    return (await ctrl.getRuntimeAnchorForSession(sessionId)) ?? '';
+  };
+
+  interface PromptContextRegistrar {
+    context?(entry: {
+      readonly name: string;
+      readonly order: number;
+      readonly text: string | ((assembleCtx: { session?: { id?: string; header?: { cwd?: string } } }) => string);
+      readonly interpolate?: boolean;
+    }): (() => void) | void;
+  }
+
+  interface PromptPresentationLike {
+    contexts?: { name: string; text: string; interpolate?: boolean }[];
+  }
+
+  let promptContextRegistered = false;
+  const registerRuntimePromptContext = (
+    hostCtx: CordisFetchRouteContext,
+    rawPromptSvc: unknown,
+  ) => {
+    if (promptContextRegistered || typeof rawPromptSvc !== 'object' || rawPromptSvc === null) {
+      return;
+    }
+    const svc = rawPromptSvc as PromptContextRegistrar;
+    if (typeof svc.context !== 'function') return;
+    promptContextRegistered = true;
+    const attach = () =>
+      svc.context?.({
+        name: CORTEX_ANCHOR_CONTEXT_NAME,
+        order: 920,
+        interpolate: false,
+        text: (assembleCtx) => {
+          const sid = assembleCtx?.session?.id;
+          if (!sid) return '';
+          return resolveAnchorSyncForSession(sid, assembleCtx?.session?.header?.cwd);
+        },
+      });
+    if (typeof hostCtx.effect === 'function') {
+      hostCtx.effect(() => {
+        const dispose = attach();
+        return typeof dispose === 'function' ? dispose : undefined;
+      }, 'dsh-cortex-cv: runtime domain anchor');
+    } else {
+      attach();
+    }
+  };
+
+  const immediatePromptSvc = ctx.get?.('systemPrompt');
+  if (immediatePromptSvc) {
+    registerRuntimePromptContext(ctx as unknown as CordisFetchRouteContext, immediatePromptSvc);
+  } else {
+    ctx.inject?.(['systemPrompt'], (child) => {
+      const svc =
+        (child as unknown as CordisHostContextLike).get?.('systemPrompt') ??
+        ctx.get?.('systemPrompt');
+      registerRuntimePromptContext(child, svc);
+    });
+  }
+
+  ctx.on?.('system-prompt/assemble', async (rawAssembly: unknown, rawCtx: unknown, nextRaw: unknown) => {
+    const next =
+      typeof nextRaw === 'function'
+        ? (nextRaw as () => Promise<PromptPresentationLike>)
+        : async () => rawAssembly as PromptPresentationLike;
+    const presentation = await next();
+    const assembleCtx = rawCtx as { session?: { id?: string; header?: { cwd?: string } } } | undefined;
+    const sid = assembleCtx?.session?.id;
+    if (!sid || !presentation || !Array.isArray(presentation.contexts)) {
+      return presentation;
+    }
+    const anchorText = await resolveAnchorAsyncForSession(
+      sid,
+      assembleCtx?.session?.header?.cwd,
+    ).catch(() => '');
+    const existingIdx = presentation.contexts.findIndex(
+      (c) => c?.name === CORTEX_ANCHOR_CONTEXT_NAME,
+    );
+    if (!anchorText) {
+      if (existingIdx !== -1) presentation.contexts.splice(existingIdx, 1);
+      return presentation;
+    }
+    const nextEntry = {
+      name: CORTEX_ANCHOR_CONTEXT_NAME,
+      text: anchorText,
+      interpolate: false,
+    };
+    if (existingIdx !== -1) {
+      presentation.contexts[existingIdx] = nextEntry;
+    } else {
+      presentation.contexts.push(nextEntry);
+    }
+    return presentation;
+  });
 
   ctx.logger?.info?.(`dsh-cortex-cv: host plugin ready (route ${CORTEX_API_ROUTE})`);
   return defaultController;

@@ -47,6 +47,7 @@ export interface SpawnNodeOptions {
   readonly initialAssistantText?: string;
   readonly quickAsk?: string;
   readonly sessionId?: string;
+  readonly sourceExcerpt?: string;
   readonly concepts?: readonly ExtractedConcept[];
   readonly skipPersist?: boolean;
 }
@@ -517,6 +518,19 @@ export class CortexStore {
     return this.graph.nodes.filter((n) => n.cluster === clusterId);
   }
 
+  getAncestorPath(nodeId: string): string[] {
+    const nodeMap = this.getNodeMap();
+    const chain: string[] = [];
+    const seen = new Set<string>();
+    let cur = nodeMap.get(nodeId);
+    while (cur && !seen.has(cur.id)) {
+      seen.add(cur.id);
+      chain.unshift(cur.id);
+      cur = cur.parent ? nodeMap.get(cur.parent) : undefined;
+    }
+    return chain;
+  }
+
   getRootNodes(query = ''): GraphNode[] {
     const q = query.trim().toLowerCase();
     return this.graph.nodes
@@ -697,6 +711,9 @@ export class CortexStore {
       pinned: false,
       folded: false,
       spawnKind: options.spawnKind,
+      ...(options.sourceExcerpt?.trim()
+        ? { sourceExcerpt: options.sourceExcerpt.trim().slice(0, 600) }
+        : {}),
       createdAt: now,
       updatedAt: now,
     };

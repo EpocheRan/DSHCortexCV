@@ -10,6 +10,7 @@ import {
   CortexStore,
   TREE_LEVEL_H,
   TREE_SLOT_W,
+  applyHostPlugin,
   clearAllConceptCaches,
   clearSessionConceptCache,
   computeTidyClusterLayout,
@@ -20,6 +21,7 @@ import {
   isValidDomainTerm,
   loadCortexSettings,
   loadSessionConceptCache,
+  loadWorkspaceGraph,
   renderHighlightedTextHtml,
   resolveSessionConceptCachePath,
   runConceptExtractPrompt,
@@ -557,5 +559,125 @@ test('Stage 3: ~/.dsh/cortex-cv/ directory auto-migrates legacy settings and sha
     assert.deepEqual(await ctrl.getSessionCachedConcepts('session-gamma'), {});
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('Stage 3: host implicitly injects sector, ancestor path, and sourceExcerpt domain anchor for CORTEX child sessions only', async () => {
+  const tmpCortexWs = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-cv-anchor-ws-'));
+  const tmpPlainWs = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-cv-plain-anchor-'));
+  try {
+    const registeredContexts = [];
+    const assembleListeners = [];
+    const mockCtx = {
+      get(serviceName) {
+        if (serviceName === 'systemPrompt') {
+          return {
+            context(entry) {
+              registeredContexts.push(entry);
+              return () => {};
+            },
+          };
+        }
+        return undefined;
+      },
+      on(eventName, listener) {
+        if (eventName === 'system-prompt/assemble') {
+          assembleListeners.push(listener);
+        }
+        return () => {};
+      },
+    };
+
+    const ctrl = applyHostPlugin(mockCtx, { workspaceRoot: tmpCortexWs });
+    assert.equal(registeredContexts.length, 1);
+    assert.equal(registeredContexts[0].name, 'cortex-cv-origin-anchor');
+    assert.equal(registeredContexts[0].interpolate, false);
+    assert.equal(assembleListeners.length, 1);
+
+    // Build botany lineage: 大型青贮牧场 -> 主根 -> 不定根 -> 定根 (with {{brace}} sanitization check)
+    await ctrl.cortexifySession({
+      sessionId: 'dsh-root-agri',
+      rootTerm: '大型青贮牧场',
+      title: '什么是大型青贮牧场？',
+    });
+    await ctrl.spawnChildNode({
+      term: '主根',
+      spawnKind: '点词分化',
+      parentNodeId: '大型青贮牧场',
+      childSessionId: 'dsh-child-zhugen',
+      sourceExcerpt: '双子叶牧草通常具有发达的主根与侧根。',
+    });
+    await ctrl.spawnChildNode({
+      term: '不定根',
+      spawnKind: '点词分化',
+      parentNodeId: '主根',
+      childSessionId: 'dsh-child-budinggen',
+      sourceExcerpt: '与主根相对，从茎、叶节间生出的根称为不定根。',
+    });
+    await ctrl.spawnChildNode({
+      term: '定根',
+      spawnKind: '点词分化',
+      parentNodeId: '不定根',
+      childSessionId: 'dsh-child-dinggen',
+      sourceExcerpt: '植物学中由胚根发育而来的定根（含示例 {{raw_tag}}）与不定根相对。',
+    });
+
+    // 1. Synchronous systemPrompt.context provider returns full lineage + excerpt + anti-repo guardrail for child session
+    const syncText = registeredContexts[0].text({
+      session: { id: 'dsh-child-dinggen', header: { cwd: tmpCortexWs, origin: 'side' } },
+    });
+    assert.match(syncText, /定根/);
+    assert.match(syncText, /大型青贮牧场 -> 主根 -> 不定根 -> 定根/);
+    assert.match(syncText, /植物学中由胚根发育而来的定根/);
+    assert.match(syncText, /AGENTS\.md/);
+    assert.equal(syncText.includes('{{raw_tag}}'), false);
+
+    // 2. Root session and non-CORTEX sessions receive empty string and zero injected context
+    assert.equal(
+      registeredContexts[0].text({
+        session: { id: 'dsh-root-agri', header: { cwd: tmpCortexWs } },
+      }),
+      '',
+    );
+    const rootPres = await assembleListeners[0](
+      { contexts: [{ name: 'cortex-cv-origin-anchor', text: '' }] },
+      { session: { id: 'dsh-root-agri', header: { cwd: tmpCortexWs } } },
+      async () => ({ contexts: [{ name: 'cortex-cv-origin-anchor', text: '' }] }),
+    );
+    assert.equal(rootPres.contexts.length, 0);
+
+    // 3. Cold-start async system-prompt/assemble loads persisted graph.json on demand for child session
+    const coldAssembleListeners = [];
+    const coldCtx = {
+      get: () => undefined,
+      on(eventName, listener) {
+        if (eventName === 'system-prompt/assemble') {
+          coldAssembleListeners.push(listener);
+        }
+        return () => {};
+      },
+    };
+    applyHostPlugin(coldCtx, { workspaceRoot: tmpPlainWs });
+    const coldPres = await coldAssembleListeners[0](
+      { contexts: [] },
+      { session: { id: 'dsh-child-dinggen', header: { cwd: tmpCortexWs, origin: 'side' } } },
+      async () => ({ contexts: [] }),
+    );
+    assert.equal(coldPres.contexts.length, 1);
+    assert.equal(coldPres.contexts[0].name, 'cortex-cv-origin-anchor');
+    assert.equal(coldPres.contexts[0].interpolate, false);
+    assert.match(coldPres.contexts[0].text, /大型青贮牧场 -> 主根 -> 不定根 -> 定根/);
+
+    // 4. Unrelated workspace without graph.json is never polluted with .dsh-knowledge/
+    const plainPres = await coldAssembleListeners[0](
+      { contexts: [] },
+      { session: { id: 'dsh-plain-sess', header: { cwd: tmpPlainWs } } },
+      async () => ({ contexts: [] }),
+    );
+    assert.equal(plainPres.contexts.length, 0);
+    assert.equal(await loadWorkspaceGraph(tmpPlainWs), null);
+  } finally {
+    fs.rmSync(tmpCortexWs, { recursive: true, force: true });
+    fs.rmSync(tmpPlainWs, { recursive: true, force: true });
   }
 });
