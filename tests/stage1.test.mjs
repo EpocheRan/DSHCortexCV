@@ -287,6 +287,7 @@ test('Stage 1: orphan side-child sweep archives stale CORTEX forks without touch
   const tmpUnrelatedWs = await fs.mkdtemp(path.join(os.tmpdir(), 'cortex-cv-plain-ws-'));
   try {
     const archivedIds = [];
+    const unarchivedIds = [];
     const workspaceEntity = {
       id: 'ws-1',
       path: tmpCortexWs,
@@ -327,6 +328,9 @@ test('Stage 1: orphan side-child sweep archives stale CORTEX forks without touch
       async archiveSession(sid) {
         archivedIds.push(sid);
       },
+      async unarchiveSession(sid) {
+        unarchivedIds.push(sid);
+      },
     };
     const mockCtx = {
       get(serviceName) {
@@ -358,9 +362,11 @@ test('Stage 1: orphan side-child sweep archives stale CORTEX forks without touch
     assert.equal(dupRes.sessionId, 'dsh-live-child-1');
     assert.deepEqual(archivedIds, ['dsh-unused-dup-fork']);
 
-    // Explicit sweep must archive ONLY unarchived orphan side children of CORTEX roots
+    // Explicit sweep must unarchive live graph children and archive ONLY unarchived orphan side children
     archivedIds.length = 0;
+    unarchivedIds.length = 0;
     const swept = await controller.sweepOrphanedChildSessions();
+    assert.deepEqual(unarchivedIds, ['dsh-live-child-1']);
     assert.deepEqual(swept, ['dsh-orphan-side-1', 'dsh-orphan-side-2']);
     assert.deepEqual(archivedIds, ['dsh-orphan-side-1', 'dsh-orphan-side-2']);
 

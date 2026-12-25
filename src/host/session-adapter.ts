@@ -47,6 +47,7 @@ export interface DshSessionHostAdapter {
   createChildSession(params: CreateChildSessionParams): Promise<{ sessionId: string }>;
   switchSession(sessionId: string): Promise<void>;
   archiveSessions(sessionIds: readonly string[]): Promise<string[]>;
+  unarchiveSessions(sessionIds: readonly string[]): Promise<string[]>;
   sweepOrphanedChildSessions(
     cortexRootSessionIds: ReadonlySet<string>,
     liveGraphSessionIds: ReadonlySet<string>,
@@ -88,6 +89,7 @@ interface DshWorkspaceRegistryLike {
     sessionId: string,
     options?: { stopActivity?: boolean },
   ): Promise<void>;
+  unarchiveSession?(sessionId: string): Promise<void>;
   resolveByPath?(path: string): Promise<DshWorkspaceEntityLike | undefined>;
   list?(): readonly DshWorkspaceEntityLike[];
 }
@@ -285,6 +287,10 @@ export class LocalFallbackHostAdapter implements DshSessionHostAdapter {
     return [];
   }
 
+  async unarchiveSessions(_sessionIds: readonly string[]): Promise<string[]> {
+    return [];
+  }
+
   async sweepOrphanedChildSessions(
     _cortexRootSessionIds: ReadonlySet<string>,
     _liveGraphSessionIds: ReadonlySet<string>,
@@ -450,6 +456,24 @@ export class CordisDshHostAdapter extends LocalFallbackHostAdapter {
       }
     }
     return archived;
+  }
+
+  override async unarchiveSessions(sessionIds: readonly string[]): Promise<string[]> {
+    const registry = this.getWorkspaceRegistry();
+    if (!registry || typeof registry.unarchiveSession !== 'function') {
+      return [];
+    }
+    const unarchived: string[] = [];
+    for (const sid of sessionIds) {
+      if (!sid || sid.startsWith('sess-')) continue;
+      try {
+        await registry.unarchiveSession(sid);
+        unarchived.push(sid);
+      } catch {
+        // Ignore nonexistent or already-unarchived session
+      }
+    }
+    return unarchived;
   }
 
   override async sweepOrphanedChildSessions(

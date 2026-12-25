@@ -156,14 +156,22 @@ export function createCortexHostController(
     const graph = store.getGraph();
     const cortexRootSessionIds = new Set<string>();
     const liveGraphSessionIds = new Set<string>();
+    const liveActiveChildSessionIds: string[] = [];
     for (const node of graph.nodes) {
       if (!node.sessionId || node.sessionId.startsWith('sess-')) continue;
       liveGraphSessionIds.add(node.sessionId);
       if (node.isRoot) {
         cortexRootSessionIds.add(node.sessionId);
+      } else if (!graph.clusters[node.cluster]?.signalLost) {
+        liveActiveChildSessionIds.push(node.sessionId);
       }
     }
     if (cortexRootSessionIds.size === 0) return [];
+    // Ensure all live non-signalLost child sessions in graph.json are unarchived in DSH
+    // (idempotent no-op when already unarchived; repairs restored/reconstructed graphs).
+    if (liveActiveChildSessionIds.length > 0) {
+      await adapter.unarchiveSessions(liveActiveChildSessionIds);
+    }
     const archived = await adapter.sweepOrphanedChildSessions(
       cortexRootSessionIds,
       liveGraphSessionIds,
