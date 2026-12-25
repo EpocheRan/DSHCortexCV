@@ -14,8 +14,6 @@ import {
 } from '../contracts/graph.schema.js';
 import type { ExtractedConcept } from '../contracts/bridge.schema.js';
 import {
-  MACRO_NODE_H,
-  MACRO_NODE_W,
   computeMacroClusterGeometry,
   computeTidyClusterLayout,
   findCleanLocalPosition,
@@ -735,7 +733,7 @@ export class CortexStore {
     if (!cl) return;
     const peers = this.getClusterNodes(clusterId);
     if (peers.length === 0) return;
-    const macro = computeMacroClusterGeometry(peers, cl.rootId, this.graph.edges);
+    const macro = computeMacroClusterGeometry(peers, cl.rootId);
     for (const node of peers) {
       const mp = macro.positions.get(node.id);
       if (!mp) continue;
@@ -747,45 +745,11 @@ export class CortexStore {
   }
 
   /**
-   * Ensures every cluster has collision-free, balanced macro-array coordinates and envelope sizing
-   * (heals legacy clamped relGX/relGY snapshots on disk without disturbing local visor positions).
+   * Synchronizes every cluster to the compact, zero-overlap node-first macro grid.
    */
   syncAllClusterMacroGeometry(): void {
     for (const cl of Object.values(this.graph.clusters)) {
-      const peers = this.getClusterNodes(cl.id);
-      if (peers.length <= 1) continue;
-      let needsHeal = false;
-      let minRelY = Infinity;
-      const halfW = cl.w * 0.5;
-      const halfH = cl.h * 0.5;
-      for (let i = 0; i < peers.length && !needsHeal; i++) {
-        const a = peers[i]!;
-        if (a.relGY < minRelY) minRelY = a.relGY;
-        if (
-          Math.abs(a.relGX) + MACRO_NODE_W * 0.5 > halfW - 6 ||
-          Math.abs(a.relGY) + MACRO_NODE_H * 0.5 > halfH - 6
-        ) {
-          needsHeal = true;
-          break;
-        }
-        for (let j = i + 1; j < peers.length; j++) {
-          const b = peers[j]!;
-          if (
-            Math.abs(a.relGX - b.relGX) < MACRO_NODE_W + 10 &&
-            Math.abs(a.relGY - b.relGY) < MACRO_NODE_H + 10
-          ) {
-            needsHeal = true;
-            break;
-          }
-        }
-      }
-      // Also heal legacy unbalanced boxes that leave a huge dead void above the root node
-      if (!needsHeal && minRelY - MACRO_NODE_H * 0.5 > -halfH + 64) {
-        needsHeal = true;
-      }
-      if (needsHeal) {
-        this.applyMacroGeometryForCluster(cl.id);
-      }
+      this.applyMacroGeometryForCluster(cl.id);
     }
   }
 

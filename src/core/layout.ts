@@ -1579,10 +1579,11 @@ export function computeTidyClusterLayout(
 
 export const MACRO_NODE_W = 132;
 export const MACRO_NODE_H = 42;
-export const MACRO_SLOT_W = 158;
-export const MACRO_LEVEL_H = 82;
-const MACRO_PAD_X = 32;
-const MACRO_PAD_Y = 30;
+export const MACRO_GAP_X = 14;
+export const MACRO_GAP_Y = 12;
+const MACRO_ROOT_GAP_Y = 20;
+const MACRO_PAD_X = 22;
+const MACRO_PAD_Y = 20;
 
 export interface MacroClusterGeometry {
   readonly w: number;
@@ -1591,54 +1592,89 @@ export interface MacroClusterGeometry {
 }
 
 /**
- * Computes collision-free, symmetrically centered macro-array node coordinates (relGX, relGY)
- * and tight balanced sector envelope dimensions (w, h) for expanded sectors of any depth or breadth.
- * Eliminates legacy [-160..160] / [-72..130] clamping pile-ups and wasted top void space.
+ * Computes a compact, node-first tactical card grid inside each expanded Macro Array sector:
+ * - ORIGIN root sits centered on Row 0 with clear breathing separation
+ * - Child nodes flow cleanly left-to-right by depth (L1 -> L2 -> L3...) in a balanced grid
+ * - Zero internal wire clutter, strict zero card overlap, and tight symmetric envelope framing
  */
 export function computeMacroClusterGeometry(
   clusterNodes: readonly Pick<GraphNode, 'id' | 'parent' | 'isRoot' | 'folded' | 'lx' | 'ly'>[],
   rootId: string,
-  clusterEdges?: readonly Pick<GraphEdge, 'from' | 'to' | 'cross'>[],
 ): MacroClusterGeometry {
   const positions = new Map<string, { readonly relGX: number; readonly relGY: number }>();
   if (clusterNodes.length === 0) {
-    return { w: 280, h: 160, positions };
+    return { w: 280, h: 140, positions };
   }
 
-  // Macro expanded view always displays every node in the sector, so lay out unfolded
-  const unfoldedNodes = clusterNodes.map((n) => (n.folded ? { ...n, folded: false } : n));
-  const tidy = computeTidyClusterLayout(unfoldedNodes, rootId, clusterEdges);
+  const nodeMap = new Map(clusterNodes.map((n) => [n.id, n]));
+  const root = nodeMap.get(rootId) ?? clusterNodes.find((n) => n.isRoot) ?? clusterNodes[0]!;
 
-  const sx = MACRO_SLOT_W / TREE_SLOT_W;
-  const sy = MACRO_LEVEL_H / TREE_LEVEL_H;
-  const scaled = new Map<string, { x: number; y: number }>();
-  let minX = Infinity;
-  let maxX = -Infinity;
+  // Compute depth for each node so the macro card grid reads naturally L1 -> L2 -> L3...
+  const depthOf = (id: string): number => {
+    let d = 0;
+    let cur = nodeMap.get(id);
+    const seen = new Set<string>();
+    while (cur && cur.parent && nodeMap.has(cur.parent) && !seen.has(cur.id)) {
+      seen.add(cur.id);
+      d += 1;
+      cur = nodeMap.get(cur.parent);
+    }
+    return d;
+  };
+
+  const orderIndex = new Map(clusterNodes.map((n, i) => [n.id, i]));
+  const children = clusterNodes
+    .filter((n) => n.id !== root.id)
+    .sort((a, b) => depthOf(a.id) - depthOf(b.id) || (orderIndex.get(a.id) ?? 0) - (orderIndex.get(b.id) ?? 0));
+
+  const childCount = children.length;
+  const cols =
+    childCount <= 0
+      ? 1
+      : childCount <= 2
+        ? childCount
+        : childCount <= 9
+          ? 3
+          : childCount <= 16
+            ? 4
+            : childCount <= 30
+              ? 5
+              : 6;
+
+  const pitchX = MACRO_NODE_W + MACRO_GAP_X;
+  const pitchY = MACRO_NODE_H + MACRO_GAP_Y;
+  const gridSpanW = cols * MACRO_NODE_W + (cols - 1) * MACRO_GAP_X;
+  const firstColX = -gridSpanW * 0.5 + MACRO_NODE_W * 0.5;
+
+  const rawPos = new Map<string, { x: number; y: number }>();
+  rawPos.set(root.id, { x: 0, y: 0 });
+
+  const childStartY = MACRO_NODE_H + MACRO_ROOT_GAP_Y;
+  children.forEach((n, idx) => {
+    const r = Math.floor(idx / cols);
+    const c = idx % cols;
+    rawPos.set(n.id, {
+      x: firstColX + c * pitchX,
+      y: childStartY + r * pitchY,
+    });
+  });
+
   let minY = Infinity;
   let maxY = -Infinity;
-
-  for (const n of clusterNodes) {
-    const pos = tidy.get(n.id) ?? { lx: n.lx, ly: n.ly };
-    const x = pos.lx * sx;
-    const y = pos.ly * sy;
-    scaled.set(n.id, { x, y });
-    if (x < minX) minX = x;
-    if (x > maxX) maxX = x;
-    if (y < minY) minY = y;
-    if (y > maxY) maxY = y;
+  for (const pt of rawPos.values()) {
+    if (pt.y < minY) minY = pt.y;
+    if (pt.y > maxY) maxY = pt.y;
   }
-
-  const centerX = (minX + maxX) * 0.5;
   const centerY = (minY + maxY) * 0.5;
-  for (const [id, pt] of scaled.entries()) {
+  for (const [id, pt] of rawPos.entries()) {
     positions.set(id, {
-      relGX: Math.round(pt.x - centerX),
+      relGX: Math.round(pt.x),
       relGY: Math.round(pt.y - centerY),
     });
   }
 
-  const w = Math.max(280, Math.round(maxX - minX + MACRO_NODE_W + MACRO_PAD_X * 2));
-  const h = Math.max(160, Math.round(maxY - minY + MACRO_NODE_H + MACRO_PAD_Y * 2));
+  const w = Math.max(260, Math.round(gridSpanW + MACRO_PAD_X * 2));
+  const h = Math.max(116, Math.round(maxY - minY + MACRO_NODE_H + MACRO_PAD_Y * 2));
   return { w, h, positions };
 }
 

@@ -7,8 +7,6 @@ import {
   MACRO_NODE_W,
   computeAutoFitCamera,
   computeGlobalLayoutTargets,
-  routeClusterEdges,
-  type CVPolyline,
   type ClusterPositionTarget,
 } from '../core/layout.js';
 import type { CortexStore } from '../core/store.js';
@@ -44,10 +42,6 @@ export class MacroArrayView implements GlobalOpticSource {
 
   private readonly centers = new Map<string, { cx: number; cy: number }>();
   private targets = new Map<string, ClusterPositionTarget>();
-  private readonly macroEdgeRouteCache = new Map<
-    string,
-    { key: string; map: Map<string, CVPolyline> }
-  >();
 
   private readonly vp = {
     tx: 40,
@@ -800,54 +794,7 @@ export class MacroArrayView implements GlobalOpticSource {
          </g>`,
       ];
 
-      const cNodeIds = new Set(cNodes.map((n) => n.id));
-      const cIntraEdges = graph.edges.filter(
-        (e) => !e.cross && cNodeIds.has(e.from) && cNodeIds.has(e.to),
-      );
-      const routeKey = `${cNodes.map((n) => `${n.id}@${n.relGX},${n.relGY}`).join(';')}|${cIntraEdges.map((e) => `${e.from}>${e.to}`).join(';')}`;
-      const cachedRoute = this.macroEdgeRouteCache.get(cl.id);
-      let macroRouted: Map<string, CVPolyline>;
-      if (cachedRoute && cachedRoute.key === routeKey) {
-        macroRouted = cachedRoute.map;
-      } else {
-        const macroRouteNodes = cNodes.map((n) => ({
-          id: n.id,
-          parent: n.parent,
-          isRoot: false,
-          lx: n.relGX,
-          ly: n.relGY,
-        }));
-        macroRouted = routeClusterEdges(macroRouteNodes, cIntraEdges);
-        this.macroEdgeRouteCache.set(cl.id, { key: routeKey, map: macroRouted });
-      }
-      const secEdgePaths: string[] = [];
-      const treeEdgePaths: string[] = [];
-      for (const e of cIntraEdges) {
-        const a = this.store.getNode(e.from);
-        const b = this.store.getNode(e.to);
-        if (!a || !b) continue;
-        const isSecondary = b.parent !== a.id && a.parent !== b.id;
-        const poly = macroRouted.get(`${e.from}\0${e.to}`);
-        if (poly && poly.pts.length >= 2) {
-          const d = poly.pts
-            .map(
-              (pt, idx) =>
-                `${idx === 0 ? 'M' : 'L'} ${(pos.cx + pt[0]).toFixed(1)} ${(pos.cy + pt[1]).toFixed(1)}`,
-            )
-            .join(' ');
-          if (isSecondary) {
-            secEdgePaths.push(
-              `<path d="${d}" fill="none" stroke="#52d1ff" stroke-width="1.05" stroke-dasharray="5 3" stroke-linejoin="miter" opacity="0.58"/>`,
-            );
-          } else {
-            treeEdgePaths.push(
-              `<path d="${d}" fill="none" stroke="#2ce6a8" stroke-width="1.35" stroke-linejoin="miter" opacity="0.82"/>`,
-            );
-          }
-        }
-      }
-      innerParts.push(...secEdgePaths, ...treeEdgePaths);
-
+      // Node-first macro sector display: omit intra-sector wires so node cards stay crisp and uncluttered
       for (const n of cNodes) {
         const ngx = pos.cx + n.relGX;
         const ngy = pos.cy + n.relGY;

@@ -355,7 +355,7 @@ test('Stage 4: expanded macro cluster geometry guarantees strict zero node overl
   const c1Nodes = store.getClusterNodes('c1');
   assert.ok(c1 && c1Nodes.length >= 20);
 
-  const geom = computeMacroClusterGeometry(c1Nodes, c1.rootId, store.getGraph().edges);
+  const geom = computeMacroClusterGeometry(c1Nodes, c1.rootId);
   assert.equal(geom.positions.size, c1Nodes.length);
   assert.equal(c1.w, geom.w);
   assert.equal(c1.h, geom.h);
@@ -372,13 +372,13 @@ test('Stage 4: expanded macro cluster geometry guarantees strict zero node overl
     };
   });
 
-  // 1. Strict 0 overlap with >= 18px breathing margin between every pair of macro node cards
+  // 1. Strict 0 overlap with >= 10px clean grid gap between every pair of macro node cards
   for (let i = 0; i < boxes.length; i++) {
     for (let j = i + 1; j < boxes.length; j++) {
       const a = boxes[i];
       const b = boxes[j];
-      const overlapX = a.x0 < b.x1 + 18 && a.x1 + 18 > b.x0;
-      const overlapY = a.y0 < b.y1 + 18 && a.y1 + 18 > b.y0;
+      const overlapX = a.x0 < b.x1 + 10 && a.x1 + 10 > b.x0;
+      const overlapY = a.y0 < b.y1 + 10 && a.y1 + 10 > b.y0;
       assert.equal(
         overlapX && overlapY,
         false,
@@ -392,7 +392,7 @@ test('Stage 4: expanded macro cluster geometry guarantees strict zero node overl
   const maxY1 = Math.max(...boxes.map((b) => b.y1));
   const topPad = minY0 - -geom.h * 0.5;
   const botPad = geom.h * 0.5 - maxY1;
-  assert.ok(topPad >= 24 && botPad >= 24, `Insufficient vertical padding: top=${topPad}, bot=${botPad}`);
+  assert.ok(topPad >= 18 && botPad >= 18, `Insufficient vertical padding: top=${topPad}, bot=${botPad}`);
   assert.ok(Math.abs(topPad - botPad) <= 2, `Unbalanced vertical framing: top=${topPad}, bot=${botPad}`);
 
   // 3. Legacy clamped graph heals automatically via syncAllClusterMacroGeometry()
