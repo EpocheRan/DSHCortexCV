@@ -1812,7 +1812,26 @@ export function apply(ctx: DshClientContextLike): void {
           }
         },
       },
-      React.createElement('i', { className: 'cv-composer-dot', 'aria-hidden': 'true' }),
+      React.createElement(
+        'svg',
+        {
+          className: 'cv-composer-glyph',
+          viewBox: '0 0 12 12',
+          width: 12,
+          height: 12,
+          fill: 'none',
+          'aria-hidden': 'true',
+        },
+        React.createElement('rect', { x: 4.5, y: 1, width: 3, height: 3, fill: 'currentColor' }),
+        React.createElement('path', {
+          d: 'M6 4V6.5M2.5 6.5H9.5M2.5 6.5V8.5M9.5 6.5V8.5',
+          stroke: 'currentColor',
+          strokeWidth: 1.2,
+          opacity: 0.6,
+        }),
+        React.createElement('rect', { x: 1.25, y: 8.5, width: 2.5, height: 2.5, fill: 'currentColor' }),
+        React.createElement('rect', { x: 8.25, y: 8.5, width: 2.5, height: 2.5, fill: 'currentColor' }),
+      ),
       isCortexified && cluster
         ? React.createElement('span', { className: 'cv-composer-code-pill' }, cluster.code)
         : null,
@@ -1894,6 +1913,26 @@ export function apply(ctx: DshClientContextLike): void {
       busy
         ? React.createElement('span', { className: 'cv-scan-spinner', 'aria-hidden': 'true' })
         : React.createElement('i', { className: 'cv-scan-led' }),
+      !busy
+        ? React.createElement(
+            'svg',
+            {
+              className: 'cv-scan-glyph',
+              viewBox: '0 0 12 12',
+              width: 12,
+              height: 12,
+              fill: 'none',
+              'aria-hidden': 'true',
+            },
+            React.createElement('path', {
+              d: 'M3.2 2H1.5V10H3.2M8.8 2H10.5V10H8.8',
+              stroke: 'currentColor',
+              strokeWidth: 1.2,
+              opacity: 0.58,
+            }),
+            React.createElement('rect', { x: 4.5, y: 4.5, width: 3, height: 3, fill: 'currentColor' }),
+          )
+        : null,
       React.createElement('span', { className: 'cv-scan-state' }, on ? 'ON' : 'OFF'),
     );
   };
