@@ -758,8 +758,37 @@ export function apply(ctx: DshClientContextLike): void {
   let notifyScheduled = false;
   let hasHydratedOnce = false;
   let lastSyncedWsVersion = '';
+  let lastSyncedWsTotal = 0;
   const checkedNonCortexSessions = new Set<string>();
   const inflightStateFetches = new Map<string, Promise<HostStateResponse | null>>();
+
+  const isSameGraphStructure = (a: WorkspaceGraph, b: WorkspaceGraph): boolean => {
+    if (
+      a.nodes.length !== b.nodes.length ||
+      a.edges.length !== b.edges.length ||
+      Object.keys(a.clusters).length !== Object.keys(b.clusters).length
+    ) {
+      return false;
+    }
+    for (let i = 0; i < a.nodes.length; i++) {
+      const n = a.nodes[i]!;
+      const m = b.nodes[i];
+      if (
+        !m ||
+        m.id !== n.id ||
+        m.sessionId !== n.sessionId ||
+        m.userTurns !== n.userTurns ||
+        m.pinned !== n.pinned ||
+        m.folded !== n.folded
+      ) {
+        return false;
+      }
+    }
+    for (const c of Object.values(a.clusters)) {
+      if (b.clusters[c.id]?.signalLost !== c.signalLost) return false;
+    }
+    return true;
+  };
 
   const notifyUi = () => {
     if (notifyScheduled) return;
@@ -1286,6 +1315,7 @@ export function apply(ctx: DshClientContextLike): void {
           spawnKind,
           parentNodeId: sourceParent.id,
           sessionId: clientChildId,
+          skipPersist: true,
         });
         if (spawned.node.sessionId !== clientChildId) {
           // Local store reused an existing node or refused spawn; archive the unused blank fork immediately
@@ -1306,16 +1336,19 @@ export function apply(ctx: DshClientContextLike): void {
           childSessionId: clientChildId,
         });
         if (hostSnap) {
-          const prevActive = store.getActiveNodeOrNull()?.id;
-          store.hydrate(hostSnap.graph, hostSnap.transcripts);
-          const persistedNode = store.getNode(cleanTerm);
+          const persistedNode = hostSnap.graph.nodes.find((n) => n.id === cleanTerm);
           if (persistedNode && persistedNode.sessionId !== clientChildId) {
-            // Host already bound this term to another session; archive the unused blank fork
+            // Host already bound this term to another session; archive the unused blank fork & reconcile
             knownChildSessionIds.delete(clientChildId);
             void archiveHostSessions(sid, [clientChildId]);
+            store.hydrate(hostSnap.graph, hostSnap.transcripts);
             switchHostSession(persistedNode.sessionId);
-          } else if (prevActive && store.getNode(prevActive)) {
-            store.teleportTo(prevActive);
+          } else if (!isSameGraphStructure(store.getGraph(), hostSnap.graph)) {
+            const prevActive = store.getActiveNodeOrNull()?.id;
+            store.hydrate(hostSnap.graph, hostSnap.transcripts);
+            if (prevActive && store.getNode(prevActive)) {
+              store.teleportTo(prevActive);
+            }
           }
         }
         return;
@@ -1612,15 +1645,22 @@ export function apply(ctx: DshClientContextLike): void {
 
     // Track workspace snapshot changes so archival of a root session triggers a fresh host sync
     let wsVersion = '';
+    let wsTotal = 0;
     try {
-      wsVersion = String(
-        props.useWorkspaces?.((snap) => {
-          const rec = snap as { workspaces?: readonly { sessionIds?: readonly string[] }[] } | undefined;
-          return rec?.workspaces?.map((w) => w.sessionIds?.length ?? 0).join(',') ?? '';
-        }) ?? '',
-      );
+      const wsInfo = props.useWorkspaces?.((snap) => {
+        const rec = snap as { workspaces?: readonly { sessionIds?: readonly string[] }[] } | undefined;
+        const counts = rec?.workspaces?.map((w) => w.sessionIds?.length ?? 0) ?? [];
+        const total = counts.reduce((acc, c) => acc + c, 0);
+        return `${counts.join(',')}|${total}`;
+      });
+      if (typeof wsInfo === 'string' && wsInfo.includes('|')) {
+        const [ver, tot] = wsInfo.split('|');
+        wsVersion = ver ?? '';
+        wsTotal = Number(tot) || 0;
+      }
     } catch {
       wsVersion = '';
+      wsTotal = 0;
     }
 
     activeSessionId = sid;
@@ -1679,13 +1719,19 @@ export function apply(ctx: DshClientContextLike): void {
       closeConfirmPopover();
 
       const wsChanged = wsVersion !== lastSyncedWsVersion;
+      const wsDecreased = wsTotal < lastSyncedWsTotal;
       if (wsChanged) {
         checkedNonCortexSessions.clear();
       }
       const knownNode = store.getNodeBySessionId(sid);
 
-      // Fast zero-HTTP path: graph already hydrated & switching between known CORTEX nodes or already-checked sessions
-      if (hasHydratedOnce && !wsChanged) {
+      // Fast zero-HTTP path: graph already hydrated & switching to a known CORTEX node (even right after spawning a new child!)
+      // Only force a host re-sync when workspace session count actually decreased (e.g. a root session was archived/deleted).
+      if (hasHydratedOnce && (!wsChanged || (knownNode && !wsDecreased))) {
+        if (wsChanged) {
+          lastSyncedWsVersion = wsVersion;
+          lastSyncedWsTotal = wsTotal;
+        }
         if (knownNode) {
           if (store.getActiveNodeOrNull()?.id !== knownNode.id) {
             store.teleportTo(knownNode.id);
@@ -1704,27 +1750,16 @@ export function apply(ctx: DshClientContextLike): void {
         if (res) {
           hasHydratedOnce = true;
           lastSyncedWsVersion = wsVersion;
+          lastSyncedWsTotal = wsTotal;
           if (res.isChildSession) {
             knownChildSessionIds.add(sid);
           }
           if (!res.snapshot.graph.nodes.some((n) => n.sessionId === sid)) {
             checkedNonCortexSessions.add(sid);
           }
-          const curGraph = store.getGraph();
-          const nextGraph = res.snapshot.graph;
-          const sameTopology =
-            curGraph.nodes.length === nextGraph.nodes.length &&
-            curGraph.edges.length === nextGraph.edges.length &&
-            Object.keys(curGraph.clusters).length === Object.keys(nextGraph.clusters).length &&
-            curGraph.nodes.every((n, i) => {
-              const m = nextGraph.nodes[i];
-              return m && m.id === n.id && m.updatedAt === n.updatedAt && m.userTurns === n.userTurns;
-            }) &&
-            Object.values(curGraph.clusters).every(
-              (c) => nextGraph.clusters[c.id]?.signalLost === c.signalLost,
-            );
+          const sameTopology = isSameGraphStructure(store.getGraph(), res.snapshot.graph);
           if (!sameTopology) {
-            store.hydrate(nextGraph, res.snapshot.transcripts);
+            store.hydrate(res.snapshot.graph, res.snapshot.transcripts);
           } else if (knownNode && store.getActiveNodeOrNull()?.id !== knownNode.id) {
             store.teleportTo(knownNode.id);
           }

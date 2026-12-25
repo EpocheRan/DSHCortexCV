@@ -108,9 +108,14 @@ export class LocalVisorView {
   private readoutElCache: HTMLElement | null = null;
   private lastReadoutKey = '';
   private lastRulerKey = '';
+  private lastRulerRedrawMs = 0;
+  private lastEdgeAnimRedrawMs = 0;
   private lastWaferKey = '';
   private lastSvgTopoSig = '';
   private lastActiveNodeId: string | null = null;
+  private readonly nodeGroupEls = new Map<string, SVGGElement>();
+  private readonly edgeGroupEls = new Map<string, SVGGElement>();
+  private edgesLayerEl: SVGGElement | null = null;
   private reticleDom: {
     group: SVGGElement;
     crossL: SVGLineElement;
@@ -246,9 +251,8 @@ export class LocalVisorView {
     if (!this.monitorOn || this.currentTier === 'spine') return;
     const stageEl = this.getStageElement();
     if (!stageEl) return;
-    const rect = stageEl.getBoundingClientRect();
-    const cssW = Math.max(200, rect.width || 480);
-    const cssH = Math.max(240, rect.height || 500);
+    const cssW = Math.max(200, stageEl.clientWidth || this.cachedStageW);
+    const cssH = Math.max(240, stageEl.clientHeight || this.cachedStageH);
 
     const cur = this.store.getActiveNodeOrNull();
     if (!cur) return;
@@ -362,7 +366,8 @@ export class LocalVisorView {
     }
 
     // 2. Smooth node spawn & sibling layout spring interpolation
-    let nodesMoved = false;
+    const movedNodeIds = new Set<string>();
+    let anyNodeStillMoving = false;
     const cur = this.store.getActiveNodeOrNull();
     if (!cur) return;
     const visibleNodes = this.store
@@ -386,19 +391,20 @@ export class LocalVisorView {
         anim.y += ndy * 0.22;
         anim.scale += dScale * 0.24;
         anim.opacity = Math.min(1, anim.opacity + dOp * 0.26);
-        nodesMoved = true;
+        movedNodeIds.add(n.id);
+        anyNodeStillMoving = true;
         active = true;
       } else if (anim.x !== n.lx || anim.y !== n.ly || anim.scale !== 1 || anim.opacity !== 1) {
         anim.x = n.lx;
         anim.y = n.ly;
         anim.scale = 1;
         anim.opacity = 1;
-        nodesMoved = true;
+        movedNodeIds.add(n.id);
       }
     }
 
-    if (nodesMoved) {
-      this.applyAnimatedNodePositions(visibleNodes);
+    if (movedNodeIds.size > 0) {
+      this.applyAnimatedNodePositions(visibleNodes, movedNodeIds, !anyNodeStillMoving);
     }
 
     // 3. Smooth auto-framing camera interpolation
@@ -428,18 +434,43 @@ export class LocalVisorView {
     }
   }
 
-  private applyAnimatedNodePositions(visibleNodes: readonly GraphNode[]): void {
-    const svg = this.hostEl.querySelector<SVGSVGElement>('.local-graph-svg');
-    if (!svg) return;
-
-    const nodeById = new Map(visibleNodes.map((n) => [n.id, n]));
-
+  private rebuildSvgElementCaches(svg: SVGSVGElement): void {
+    this.nodeGroupEls.clear();
+    this.edgeGroupEls.clear();
+    this.edgesLayerEl = svg.querySelector<SVGGElement>('.local-edges-layer');
     svg.querySelectorAll<SVGGElement>('.node-group[data-node-id]').forEach((el) => {
       const nid = el.getAttribute('data-node-id');
-      if (!nid) return;
+      if (nid) this.nodeGroupEls.set(nid, el);
+    });
+    if (this.edgesLayerEl) {
+      this.edgesLayerEl.querySelectorAll<SVGGElement>('.edge-group[data-from][data-to]').forEach((el) => {
+        const from = el.getAttribute('data-from');
+        const to = el.getAttribute('data-to');
+        if (from && to) this.edgeGroupEls.set(`${from}\0${to}`, el);
+      });
+    }
+  }
+
+  private applyAnimatedNodePositions(
+    visibleNodes: readonly GraphNode[],
+    movedNodeIds?: ReadonlySet<string>,
+    isSettled = false,
+    skipEdges = false,
+  ): void {
+    const svg = this.hostEl.querySelector<SVGSVGElement>('.local-graph-svg');
+    if (!svg) return;
+    if (this.nodeGroupEls.size === 0 || !this.edgesLayerEl?.isConnected) {
+      this.rebuildSvgElementCaches(svg);
+    }
+
+    const nodeById = new Map(visibleNodes.map((n) => [n.id, n]));
+    const targetIds = movedNodeIds ?? new Set(visibleNodes.map((n) => n.id));
+
+    for (const nid of targetIds) {
+      const el = this.nodeGroupEls.get(nid);
       const node = nodeById.get(nid);
       const anim = this.animNodes.get(nid);
-      if (!node || !anim) return;
+      if (!el || !node || !anim) continue;
       const isIdentity =
         Math.abs(anim.x - node.lx) < 0.05 &&
         Math.abs(anim.y - node.ly) < 0.05 &&
@@ -453,20 +484,68 @@ export class LocalVisorView {
         );
       }
       el.setAttribute('opacity', anim.opacity.toFixed(3));
-    });
+    }
 
-    const edgesLayer = svg.querySelector<SVGGElement>('.local-edges-layer');
-    if (edgesLayer) {
-      const graph = this.store.getGraph();
-      const cur = this.store.getActiveNodeOrNull();
-      if (!cur) return;
-      const visIds = new Set(visibleNodes.map((n) => n.id));
+    const edgesLayer = this.edgesLayerEl;
+    if (skipEdges || !edgesLayer) return;
+
+    const graph = this.store.getGraph();
+    const cur = this.store.getActiveNodeOrNull();
+    if (!cur) return;
+
+    const dirtyEdges = graph.edges.filter(
+      (e) =>
+        !e.cross &&
+        nodeById.has(e.from) &&
+        nodeById.has(e.to) &&
+        (targetIds.has(e.from) || targetIds.has(e.to)),
+    );
+    if (dirtyEdges.length === 0) return;
+
+    // Throttle heavy multi-edge redraws to ~30fps mid-flight while nodes glide at 60fps; always flush on settle
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (!isSettled && dirtyEdges.length > 6 && nowMs - this.lastEdgeAnimRedrawMs < 33) {
+      return;
+    }
+    this.lastEdgeAnimRedrawMs = nowMs;
+
+    // Fast in-place patch of ONLY edges whose endpoints moved (avoids tearing down untouched edges)
+    const ns = 'http://www.w3.org/2000/svg';
+    let missingCache = false;
+    for (const e of dirtyEdges) {
+      const key = `${e.from}\0${e.to}`;
+      const oldEdgeEl = this.edgeGroupEls.get(key);
+      if (!oldEdgeEl || !oldEdgeEl.isConnected) {
+        missingCache = true;
+        break;
+      }
+      const fromNode = nodeById.get(e.from)!;
+      const toNode = nodeById.get(e.to)!;
+      const fa = this.animNodes.get(fromNode.id);
+      const ta = this.animNodes.get(toNode.id);
+      const virtualFrom = fa ? { ...fromNode, lx: fa.x, ly: fa.y } : fromNode;
+      const virtualTo = ta ? { ...toNode, lx: ta.x, ly: ta.y } : toNode;
+      const tmp = svg.ownerDocument.createElementNS(ns, 'g');
+      tmp.innerHTML = renderPhysicalCVEdgeSvg(
+        e,
+        virtualFrom,
+        virtualTo,
+        cur.id,
+        this.store.getNodeMetrics(toNode.id).ephemeral,
+      );
+      const replacement = tmp.firstElementChild as SVGGElement | null;
+      if (replacement) {
+        oldEdgeEl.replaceWith(replacement);
+        this.edgeGroupEls.set(key, replacement);
+      }
+    }
+
+    if (missingCache) {
       const edgesMarkup: string[] = [];
       for (const e of graph.edges) {
-        if (e.cross || !visIds.has(e.from) || !visIds.has(e.to)) continue;
-        const fromNode = nodeById.get(e.from);
-        const toNode = nodeById.get(e.to);
-        if (!fromNode || !toNode) continue;
+        if (e.cross || !nodeById.has(e.from) || !nodeById.has(e.to)) continue;
+        const fromNode = nodeById.get(e.from)!;
+        const toNode = nodeById.get(e.to)!;
         const fa = this.animNodes.get(fromNode.id);
         const ta = this.animNodes.get(toNode.id);
         const virtualFrom = fa ? { ...fromNode, lx: fa.x, ly: fa.y } : fromNode;
@@ -482,6 +561,7 @@ export class LocalVisorView {
         );
       }
       edgesLayer.innerHTML = edgesMarkup.join('');
+      this.rebuildSvgElementCaches(svg);
     }
   }
 
@@ -1391,6 +1471,11 @@ export class LocalVisorView {
   private renderRulers(cssW: number, cssH: number, txEff: number, tyEff: number): void {
     const key = `${cssW}:${cssH}:${txEff.toFixed(1)}:${tyEff.toFixed(1)}:${this.vp.k.toFixed(3)}`;
     if (key === this.lastRulerKey) return;
+    if (this.camTarget !== null) {
+      const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (nowMs - this.lastRulerRedrawMs < 50) return;
+      this.lastRulerRedrawMs = nowMs;
+    }
     this.lastRulerKey = key;
     const topSvg = this.hostEl.querySelector<SVGSVGElement>('.ruler-top-svg');
     const leftSvg = this.hostEl.querySelector<SVGSVGElement>('.ruler-left-svg');
@@ -1817,11 +1902,19 @@ export class LocalVisorView {
           cur.id,
           withLockFlash,
         );
-        const replacement = tmp.firstElementChild;
+        const replacement = tmp.firstElementChild as SVGGElement | null;
         if (replacement) {
           oldEl.replaceWith(replacement);
+          this.nodeGroupEls.set(nid, replacement);
         }
       }
+      this.edgesLayerEl = existingEdgesLayer;
+      this.edgeGroupEls.clear();
+      existingEdgesLayer.querySelectorAll<SVGGElement>('.edge-group[data-from][data-to]').forEach((el) => {
+        const from = el.getAttribute('data-from');
+        const to = el.getAttribute('data-to');
+        if (from && to) this.edgeGroupEls.set(`${from}\0${to}`, el);
+      });
       this.lastActiveNodeId = cur.id;
       this.updateReticleDom(Math.hypot(this.reticle.tx - this.reticle.x, this.reticle.ty - this.reticle.y));
     } else {
@@ -1843,23 +1936,27 @@ export class LocalVisorView {
           <g class="reticle-group"></g>
         </g>
       `;
+      this.rebuildSvgElementCaches(svg);
       this.lastSvgTopoSig = topoSig;
       this.lastActiveNodeId = cur.id;
       this.updateReticleDom(Math.hypot(this.reticle.tx - this.reticle.x, this.reticle.ty - this.reticle.y));
     }
 
-    const needsNodeAnim = visibleNodes.some((n) => {
+    const initialMovedIds = new Set<string>();
+    for (const n of visibleNodes) {
       const a = this.animNodes.get(n.id);
-      return (
+      if (
         a !== undefined &&
         (Math.abs(a.x - n.lx) > 0.35 ||
           Math.abs(a.y - n.ly) > 0.35 ||
           Math.abs(a.scale - 1) > 0.008 ||
           Math.abs(a.opacity - 1) > 0.015)
-      );
-    });
-    if (needsNodeAnim) {
-      this.applyAnimatedNodePositions(visibleNodes);
+      ) {
+        initialMovedIds.add(n.id);
+      }
+    }
+    if (initialMovedIds.size > 0) {
+      this.applyAnimatedNodePositions(visibleNodes, initialMovedIds, false, true);
       this.ensureAnimationLoop();
     }
 

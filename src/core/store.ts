@@ -37,6 +37,7 @@ export interface CortexStoreChangeEvent {
   readonly prevNodeId?: string | null;
   readonly activeNodeId: string;
   readonly affectedIds?: readonly string[];
+  readonly skipPersist?: boolean;
 }
 
 export interface SpawnNodeOptions {
@@ -47,6 +48,7 @@ export interface SpawnNodeOptions {
   readonly quickAsk?: string;
   readonly sessionId?: string;
   readonly concepts?: readonly ExtractedConcept[];
+  readonly skipPersist?: boolean;
 }
 
 export interface SpawnNodeResult {
@@ -740,6 +742,7 @@ export class CortexStore {
       prevNodeId: prev.id,
       activeNodeId: newNode.id,
       affectedIds: [newNode.id],
+      ...(options.skipPersist ? { skipPersist: true } : {}),
     });
     return { created: true, node: newNode, prevNodeId: prev.id };
   }

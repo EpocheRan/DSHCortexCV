@@ -245,8 +245,8 @@ export class CortexApp {
     this.opticalField.start();
 
     this.unsubscribeStore = this.store.subscribe((ev) => {
-      // Never deep-clone/serialize or persist back to host during hydrate or pure active-node teleport
-      if (this.options.onPersist && ev.kind !== 'hydrate' && ev.kind !== 'teleport') {
+      // Never deep-clone/serialize or persist back to host during hydrate, pure teleport, or host-persisted spawn
+      if (this.options.onPersist && !ev.skipPersist && ev.kind !== 'hydrate' && ev.kind !== 'teleport') {
         if (this.persistTimer !== null) clearTimeout(this.persistTimer);
         if (ev.kind === 'prune' || ev.kind === 'gc') {
           this.persistTimer = null;
@@ -277,7 +277,11 @@ export class CortexApp {
         return;
       }
 
-      if (ev.kind === 'teleport' || ((ev.kind === 'prune' || ev.kind === 'gc') && ev.prevNodeId)) {
+      if (
+        ev.kind === 'spawn' ||
+        ev.kind === 'teleport' ||
+        ((ev.kind === 'prune' || ev.kind === 'gc') && ev.prevNodeId)
+      ) {
         this.opticalField.markSessionSwitchCooldown(160);
       }
       this.localVisor.render(ev.kind === 'spawn' || ev.kind === 'teleport' || ev.kind === 'prune');
