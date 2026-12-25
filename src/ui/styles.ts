@@ -503,6 +503,7 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
 .topology-outline {
   position: absolute; top: 21px; right: 8px; z-index: 16;
   max-width: 172px; max-height: 210px; overflow-y: auto;
+  overscroll-behavior: contain;
   background: rgba(5, 10, 15, 0.84); border: 1px solid #182530;
   border-right: 2px solid var(--ch-bio); padding: 5px 7px;
   font-size: 7.6px; color: var(--cv-ink-sec);

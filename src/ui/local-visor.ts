@@ -939,6 +939,12 @@ export class LocalVisorView {
       stageEl.addEventListener(
         'wheel',
         (ev) => {
+          const target = ev.target as Element | null;
+          if (target?.closest('.topology-outline')) {
+            // Inside the top-right topology box: scroll its content vertically without zooming the canvas
+            ev.stopPropagation();
+            return;
+          }
           ev.preventDefault();
           this.camTarget = null;
           this.callbacks.onInteract?.();
@@ -965,7 +971,7 @@ export class LocalVisorView {
 
       stageEl.addEventListener('mousedown', (ev) => {
         const el = ev.target as Element | null;
-        if (el?.closest('[data-interactive]') || el?.closest('button')) return;
+        if (el?.closest('[data-interactive]') || el?.closest('button') || el?.closest('.topology-outline')) return;
         if (this.drawerOpen) this.toggleDrawer(false);
         this.camTarget = null;
         this.callbacks.onInteract?.();
