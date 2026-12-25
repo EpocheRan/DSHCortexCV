@@ -409,15 +409,6 @@ async function testHostExtractLlm(
   }
 }
 
-function hashTextQuick(input: string): string {
-  let h = 5381;
-  const len = Math.min(input.length, 4096);
-  for (let i = 0; i < len; i++) {
-    h = ((h << 5) + h + input.charCodeAt(i)) >>> 0;
-  }
-  return `${input.length.toString(36)}_${h.toString(36)}`;
-}
-
 async function extractConceptsViaHostOrLocal(params: {
   sessionId?: string;
   nodeId: string;
@@ -626,7 +617,39 @@ export function apply(ctx: DshClientContextLike): void {
   };
 
   const extractingCountBySession = new Map<string, number>();
-  const inFlightExtractKeys = new Set<string>();
+  const inFlightExtractPromises = new Map<string, Promise<ExtractedConcept[]>>();
+  const sessionAnchorWakers = new Map<string, Set<() => void>>();
+
+  const registerSessionAnchorWaker = (sid: string | undefined, fn: () => void): (() => void) => {
+    const key = sid ?? '__global__';
+    let set = sessionAnchorWakers.get(key);
+    if (!set) {
+      set = new Set();
+      sessionAnchorWakers.set(key, set);
+    }
+    set.add(fn);
+    return () => {
+      set?.delete(fn);
+      if (set && set.size === 0) sessionAnchorWakers.delete(key);
+    };
+  };
+
+  const activateSessionForHighlights = (sid: string | undefined): void => {
+    if (sid) activeSessionId = sid;
+    domHighlightManager.setActiveSessionId(sid);
+    if (!sid) return;
+    const wakers = sessionAnchorWakers.get(sid);
+    if (wakers && wakers.size > 0) {
+      for (const fn of wakers) {
+        try {
+          fn();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  };
+
   const isSessionExtracting = (sid?: string): boolean => {
     const key = sid ?? activeSessionId ?? '__global__';
     return (extractingCountBySession.get(key) ?? 0) > 0;
@@ -646,8 +669,13 @@ export function apply(ctx: DshClientContextLike): void {
 
   // Serialize host LLM concept extraction (max 1 in-flight) so switching into long sessions never storms HTTP/disk
   let hostExtractChain: Promise<void> = Promise.resolve();
-  const enqueueHostExtract = (task: () => Promise<void>): void => {
-    hostExtractChain = hostExtractChain.then(task, task);
+  const enqueueHostExtract = <T>(task: () => Promise<T>): Promise<T> => {
+    const run = hostExtractChain.then(task, task);
+    hostExtractChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   };
 
   const uiSubscribers = new Set<() => void>();
@@ -1416,7 +1444,7 @@ export function apply(ctx: DshClientContextLike): void {
       const sid = props.sessionId;
       if (!sid) return;
       singletonSessionIdRef.current = sid;
-      domHighlightManager.setActiveSessionId(sid);
+      activateSessionForHighlights(sid);
       autoOpenedSessionIds.add(sid);
       if (pendingAutoOpenSid === sid) {
         pendingAutoOpenSid = null;
@@ -1529,7 +1557,7 @@ export function apply(ctx: DshClientContextLike): void {
         ensureCortexStylesInjected(hostDoc);
       }
       if (!sid) return;
-      domHighlightManager.setActiveSessionId(sid);
+      activateSessionForHighlights(sid);
       closeConfirmPopover();
 
       const wsChanged = wsVersion !== lastSyncedWsVersion;
@@ -1833,6 +1861,24 @@ export function apply(ctx: DshClientContextLike): void {
       let cancelled = false;
       let retryTimer: ReturnType<typeof setTimeout> | null = null;
       let idleId: number | null = null;
+      let rafId: number | null = null;
+
+      const mergeWithExistingNodes = (
+        baseConcepts: readonly ExtractedConcept[],
+        replyText: string,
+        activeNodeId: string | undefined,
+      ): ExtractedConcept[] => {
+        const merged: ExtractedConcept[] = [...baseConcepts];
+        const seen = new Set(merged.map((c) => c.term));
+        for (const node of store.getGraph().nodes) {
+          if (node.id === activeNodeId) continue;
+          if (!seen.has(node.id) && replyText.includes(node.id)) {
+            seen.add(node.id);
+            merged.push({ term: node.id, reason: '工作区已存在对应独立节点' });
+          }
+        }
+        return merged;
+      };
 
       const scanAndHighlight = (attempt: number) => {
         if (cancelled) return;
@@ -1858,11 +1904,14 @@ export function apply(ctx: DshClientContextLike): void {
           void saveHostState(sid, snap.graph, snap.transcripts);
         }
 
+        const active = store.getActiveNodeOrNull();
+        const cacheKey = `${sid ?? ''}:${msgId}`;
+
         // Fast-path: if this message was already recognized, reuse cached result directly (0ms, zero LLM call!)
-        const cacheKey = `${msgId}:${hashTextQuick(replyText)}`;
         const cached = extractedCache.get(cacheKey);
         if (cached) {
-          domHighlightManager.registerMessage(msgId, msgEls, cached.concepts, sid);
+          const merged = mergeWithExistingNodes(cached.concepts, replyText, active?.id);
+          domHighlightManager.registerMessage(msgId, msgEls, merged, sid);
           return;
         }
 
@@ -1871,34 +1920,42 @@ export function apply(ctx: DshClientContextLike): void {
           return;
         }
 
-        const active = store.getActiveNodeOrNull();
-        const cluster = active ? store.getCluster(active.cluster) : undefined;
-        const existingNodeIds = store.getGraph().nodes.map((n) => n.id);
-        const currentTitle = active?.title ?? activeSessionTitle ?? '当前会话';
-
         // Step 1 (0ms, zero-noise): immediately highlight ONLY verbatim existing workspace nodes for instant teleport
-        const existingHits: ExtractedConcept[] = [];
-        for (const nodeId of existingNodeIds) {
-          if (nodeId === active?.id) continue;
-          if (replyText.includes(nodeId)) {
-            existingHits.push({ term: nodeId, reason: '工作区已存在对应独立节点' });
-          }
-        }
+        const existingHits = mergeWithExistingNodes([], replyText, active?.id);
         if (existingHits.length > 0) {
           domHighlightManager.registerMessage(msgId, msgEls, existingHits, sid);
         }
 
-        if (inFlightExtractKeys.has(cacheKey)) {
+        // If an extraction for this message is already in flight (e.g. user switched away and back),
+        // attach directly to its promise so this remounted anchor paints the results as soon as it resolves!
+        const existingPromise = inFlightExtractPromises.get(cacheKey);
+        if (existingPromise) {
+          void existingPromise.then((concepts) => {
+            if (cancelled) return;
+            const liveEls = findAssistantMessageContainers(anchor);
+            const liveText = liveEls
+              .map((el) => (el.textContent ?? '').trim())
+              .join('\n')
+              .trim();
+            const merged = mergeWithExistingNodes(
+              concepts,
+              liveText || replyText,
+              store.getActiveNodeOrNull()?.id,
+            );
+            domHighlightManager.registerMessage(msgId, liveEls.length > 0 ? liveEls : msgEls, merged, sid);
+          });
           return;
         }
-        inFlightExtractKeys.add(cacheKey);
-        beginSessionExtract(sid);
 
-        // Step 2: Serialized semantic extraction via configured host LLM (or offline Intl.Segmenter per Settings)
-        enqueueHostExtract(async () => {
+        const cluster = active ? store.getCluster(active.cluster) : undefined;
+        const existingNodeIds = store.getGraph().nodes.map((n) => n.id);
+        const currentTitle = active?.title ?? activeSessionTitle ?? '当前会话';
+
+        beginSessionExtract(sid);
+        // Step 2: Serialized semantic extraction via configured host LLM.
+        // Never abort mid-flight if the user briefly switches tabs — let it finish & cache so switching back is instant!
+        const extractPromise = enqueueHostExtract(async () => {
           try {
-            if (cancelled) return;
-            if (sid && activeSessionId && sid !== activeSessionId) return;
             const concepts = await extractConceptsViaHostOrLocal({
               ...(sid ? { sessionId: sid } : {}),
               nodeId: active?.id ?? 'unassigned',
@@ -1909,18 +1966,48 @@ export function apply(ctx: DshClientContextLike): void {
               assistantReply: replyText,
             });
             saveExtractedCache(cacheKey, concepts, sid);
-            if (!cancelled) {
-              domHighlightManager.registerMessage(msgId, msgEls, concepts, sid);
-            }
+            return concepts;
           } finally {
-            inFlightExtractKeys.delete(cacheKey);
+            inFlightExtractPromises.delete(cacheKey);
             endSessionExtract(sid);
           }
         });
+        inFlightExtractPromises.set(cacheKey, extractPromise);
+
+        void extractPromise.then((concepts) => {
+          if (cancelled) return;
+          const liveEls = findAssistantMessageContainers(anchor);
+          const liveText = liveEls
+            .map((el) => (el.textContent ?? '').trim())
+            .join('\n')
+            .trim();
+          const merged = mergeWithExistingNodes(
+            concepts,
+            liveText || replyText,
+            store.getActiveNodeOrNull()?.id,
+          );
+          domHighlightManager.registerMessage(msgId, liveEls.length > 0 ? liveEls : msgEls, merged, sid);
+        });
       };
 
-      // Defer initial DOM scan briefly past the session-switch paint window
-      if (typeof win?.requestIdleCallback === 'function') {
+      const unregisterWaker = registerSessionAnchorWaker(sid, () => {
+        if (!cancelled) {
+          scanAndHighlight(0);
+        }
+      });
+
+      // Fast-path immediate restore if already cached in localStorage; otherwise defer past switch paint window
+      const immediateCacheKey = `${sid ?? ''}:${msgId}`;
+      if (extractedCache.has(immediateCacheKey)) {
+        if (typeof win?.requestAnimationFrame === 'function') {
+          rafId = win.requestAnimationFrame(() => {
+            rafId = null;
+            scanAndHighlight(0);
+          });
+        } else {
+          scanAndHighlight(0);
+        }
+      } else if (typeof win?.requestIdleCallback === 'function') {
         idleId = win.requestIdleCallback(() => {
           idleId = null;
           scanAndHighlight(0);
@@ -1934,7 +2021,9 @@ export function apply(ctx: DshClientContextLike): void {
 
       return () => {
         cancelled = true;
+        unregisterWaker();
         if (idleId !== null) win?.cancelIdleCallback?.(idleId);
+        if (rafId !== null) win?.cancelAnimationFrame?.(rafId);
         if (retryTimer !== null) clearTimeout(retryTimer);
         domHighlightManager.unregisterMessage(msgId);
       };

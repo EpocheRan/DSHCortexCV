@@ -180,6 +180,8 @@ export class DomConceptHighlightManager {
   private unsubscribeStore: (() => void) | null = null;
   private rebuildRafId: number | null = null;
   private rebuildTimerId: ReturnType<typeof setTimeout> | null = null;
+  private layoutRetryTimerId: ReturnType<typeof setTimeout> | null = null;
+  private layoutRetryCount = 0;
   private lastStoreSig = '';
   private lastMouseMoveTs = 0;
 
@@ -210,6 +212,11 @@ export class DomConceptHighlightManager {
     const next = sessionId ?? null;
     if (this.activeSessionId === next) return;
     this.activeSessionId = next;
+    this.layoutRetryCount = 0;
+    if (this.layoutRetryTimerId !== null) {
+      clearTimeout(this.layoutRetryTimerId);
+      this.layoutRetryTimerId = null;
+    }
     if (this.messageConcepts.size > 0) {
       this.scheduleRebuild(true);
     }
@@ -250,6 +257,10 @@ export class DomConceptHighlightManager {
     if (this.rebuildTimerId !== null) {
       clearTimeout(this.rebuildTimerId);
       this.rebuildTimerId = null;
+    }
+    if (this.layoutRetryTimerId !== null) {
+      clearTimeout(this.layoutRetryTimerId);
+      this.layoutRetryTimerId = null;
     }
     if (this.rebuildRafId !== null) {
       this.targetDoc.defaultView?.cancelAnimationFrame?.(this.rebuildRafId);
@@ -325,6 +336,7 @@ export class DomConceptHighlightManager {
       (this.targetDoc?.body?.clientWidth ?? 0) > 0 &&
       (this.targetDoc?.defaultView?.innerWidth ?? 0) > 0;
 
+    let skippedZeroLayoutForActive = false;
     for (const item of this.messageConcepts.values()) {
       // Only scan the currently visible/active session — never re-walk hidden background sessions
       if (this.activeSessionId && item.sessionId && item.sessionId !== this.activeSessionId) {
@@ -332,6 +344,7 @@ export class DomConceptHighlightManager {
       }
       for (const el of item.els) {
         if (hasRealLayout && el.clientWidth === 0 && el.clientHeight === 0) {
+          if (item.concepts.length > 0) skippedZeroLayoutForActive = true;
           continue;
         }
         const found = collectConceptRangesInElement(
@@ -348,6 +361,17 @@ export class DomConceptHighlightManager {
           allEntries.push(...found);
         }
       }
+    }
+
+    if (skippedZeroLayoutForActive && allEntries.length === 0 && this.layoutRetryCount < 3) {
+      this.layoutRetryCount += 1;
+      if (this.layoutRetryTimerId !== null) clearTimeout(this.layoutRetryTimerId);
+      this.layoutRetryTimerId = setTimeout(() => {
+        this.layoutRetryTimerId = null;
+        this.scheduleRebuild(false);
+      }, 180);
+    } else if (allEntries.length > 0) {
+      this.layoutRetryCount = 0;
     }
 
     this.entries = allEntries;
