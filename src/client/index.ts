@@ -1686,13 +1686,13 @@ export function apply(ctx: DshClientContextLike): void {
       if (typeof RO === 'function') {
         const ro = new RO((entries) => {
           const w = entries[0]?.contentRect?.width ?? measureTarget.clientWidth;
-          if (w > 0) setCompact(w < 740);
+          if (w > 0) setCompact(w < 820);
         });
         ro.observe(measureTarget);
         return () => ro.disconnect();
       }
       const w = measureTarget.clientWidth;
-      if (w > 0) setCompact(w < 740);
+      if (w > 0) setCompact(w < 820);
       return undefined;
     }, [sid]);
 
@@ -1824,16 +1824,15 @@ export function apply(ctx: DshClientContextLike): void {
           }
         },
       },
+      React.createElement('i', { className: 'cv-composer-dot', 'aria-hidden': 'true' }),
       isCortexified && cluster
         ? React.createElement('span', { className: 'cv-composer-code-pill' }, cluster.code)
         : null,
       React.createElement(
         'span',
-        { className: isCortexified ? 'cv-composer-full-txt' : undefined },
+        { className: 'cv-composer-full-txt' },
         isPickingRoot
-          ? compact
-            ? '点词定根'
-            : 'LOCK // 点词定根'
+          ? 'LOCK // 点词定根'
           : isCortexified
             ? isSignalLost
               ? 'SIGNAL LOST'
@@ -1875,13 +1874,13 @@ export function apply(ctx: DshClientContextLike): void {
           if (typeof RO === 'function') {
             const ro = new RO((entries) => {
               const w = entries[0]?.contentRect?.width ?? measureTarget.clientWidth;
-              if (w > 0) setCompact(w < 740);
+              if (w > 0) setCompact(w < 820);
             });
             ro.observe(measureTarget);
             disconnectRo = () => ro.disconnect();
           } else {
             const w = measureTarget.clientWidth;
-            if (w > 0) setCompact(w < 740);
+            if (w > 0) setCompact(w < 820);
           }
         }
       }
@@ -1922,7 +1921,7 @@ export function apply(ctx: DshClientContextLike): void {
           notifyUi();
         },
       },
-      React.createElement('span', null, t('action.highlight')),
+      React.createElement('span', { className: 'cv-scan-lbl' }, t('action.highlight')),
       busy
         ? React.createElement('span', { className: 'cv-scan-spinner', 'aria-hidden': 'true' })
         : React.createElement('i', { className: 'cv-scan-led' }),

@@ -1146,12 +1146,46 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
   clip-path: polygon(5px 0, 100% 0, 100% calc(100% - 5px), calc(100% - 5px) 100%, 0 100%, 0 5px);
   transition: border-color 0.14s ease, box-shadow 0.14s ease, transform 0.12s ease, background 0.14s ease;
 }
-.cv-composer-btn.is-compact {
-  gap: 4px;
-  height: 23px;
-  padding: 0 6px 0 6px;
-  font-size: 10px;
+.cv-composer-dot {
+  display: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #6c8294;
+  flex-shrink: 0;
+  transition: background 0.14s ease, box-shadow 0.14s ease;
 }
+.cv-composer-btn.is-compact {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  gap: 0;
+  justify-content: center;
+  border-radius: 50%;
+  clip-path: none;
+}
+.cv-composer-btn.is-compact::before,
+.cv-composer-btn.is-compact::after {
+  display: none;
+}
+.cv-composer-btn.is-compact .cv-composer-dot {
+  display: block;
+}
+.cv-composer-btn.is-compact.is-active .cv-composer-dot {
+  background: #c8ff00;
+  box-shadow: 0 0 7px rgba(200, 255, 0, 0.75);
+}
+.cv-composer-btn.is-compact.is-picking .cv-composer-dot {
+  background: #c8ff00;
+  color: #c8ff00;
+  animation: cvLedPulse 0.9s infinite;
+}
+.cv-composer-btn.is-compact.is-lost .cv-composer-dot {
+  background: #ff334b;
+  color: #ff334b;
+  animation: cvLedPulse 1.1s infinite;
+}
+.cv-composer-btn.is-compact .cv-composer-code-pill,
 .cv-composer-btn.is-compact .cv-composer-sub,
 .cv-composer-btn.is-compact .cv-composer-full-txt {
   display: none;
@@ -1281,13 +1315,22 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
   transition: border-color 0.14s ease, box-shadow 0.14s ease, color 0.14s ease, transform 0.12s ease;
 }
 .cv-scan-btn.is-compact {
-  gap: 4px;
-  height: 23px;
-  padding: 0 6px;
-  font-size: 10px;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  gap: 0;
+  justify-content: center;
+  border-radius: 50%;
+  clip-path: none;
 }
+.cv-scan-btn.is-compact .cv-scan-lbl,
 .cv-scan-btn.is-compact .cv-scan-state {
   display: none;
+}
+.cv-scan-btn.is-compact .cv-scan-led {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
 }
 .cv-scan-btn:hover {
   border-color: #2ce6a8;
