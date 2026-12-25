@@ -713,7 +713,7 @@ export class CortexStore {
     const peers = this.getClusterNodes(clusterId);
     if (peers.length === 0) return;
 
-    const layout = computeTidyClusterLayout(peers, cl.rootId);
+    const layout = computeTidyClusterLayout(peers, cl.rootId, this.graph.edges);
     let maxRelX = 60;
     let maxRelY = 48;
     for (const node of peers) {
@@ -949,12 +949,27 @@ export class CortexStore {
       cross: a.cluster !== b.cluster,
     };
     this.graph.edges.push(edge);
+    if (!edge.cross) {
+      this.relayoutCluster(a.cluster);
+    }
     this.emit({
       kind: 'edge',
       activeNodeId: this.graph.activeNodeId,
       affectedIds: [fromId, toId],
     });
     return edge;
+  }
+
+  optimizeClusterTopology(clusterId?: string): boolean {
+    const active = this.getActiveNodeOrNull();
+    const targetCluster = clusterId ?? active?.cluster;
+    if (!targetCluster || !this.graph.clusters[targetCluster]) return false;
+    this.relayoutCluster(targetCluster);
+    this.emit({
+      kind: 'edge',
+      activeNodeId: this.graph.activeNodeId,
+    });
+    return true;
   }
 
   runAutoGC(clusterId?: string): string[] {

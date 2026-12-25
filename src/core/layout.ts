@@ -44,6 +44,10 @@ export interface CVPolylineRouteOptions {
   readonly isSecondary?: boolean;
   /** Lane offset index (0, 1, 2...) when multiple secondary links share a corridor */
   readonly laneIndex?: number;
+  /** Optional explicit port offset along the exit face (computed by routeClusterEdges) */
+  readonly sourcePortOffset?: number;
+  /** Optional explicit port offset along the entry face (computed by routeClusterEdges) */
+  readonly targetPortOffset?: number;
   /** Other visible nodes in the cluster to route around without crossing cards */
   readonly obstacles?: readonly CVPolylineObstacle[];
 }
@@ -240,9 +244,9 @@ export function buildCVPolyline(
 
     if (rowBlockers.length === 0) {
       const x0 = right ? ax + hwA : ax - hwA;
-      const y0 = ay;
+      const y0 = ay + (options?.sourcePortOffset ?? 0);
       const x3 = right ? bx - hwB : bx + hwB;
-      const y3 = by;
+      const y3 = by + (options?.targetPortOffset ?? 0);
       const midX = (x0 + x3) * 0.5;
       const raw: Point2D[] =
         Math.abs(y3 - y0) < 2
@@ -257,15 +261,15 @@ export function buildCVPolyline(
               [x3, y3],
             ];
       const pts = chamferOrthogonalPoints(raw, 8);
-      return buildPolylineResult(pts, [midX, rowMidY - 8]);
+      return buildPolylineResult(pts, [midX, (y0 + y3) * 0.5 - 8]);
     }
 
     // Non-adjacent siblings on the same row: drop cleanly into the open horizontal corridor below
-    const x0 = right ? ax + 24 : ax - 24;
+    const x0 = ax + (options?.sourcePortOffset ?? (right ? 24 : -24));
     const y0 = ay + ah / 2;
-    const x3 = right ? bx - 24 : bx + 24;
+    const x3 = bx + (options?.targetPortOffset ?? (right ? -24 : 24));
     const y3 = by + bh / 2;
-    const corridorY = Math.max(y0, y3) + 24 + (laneIndex % 3) * 9;
+    const corridorY = Math.max(y0, y3) + 24 + (laneIndex % 3) * 10;
     const pts = chamferOrthogonalPoints(
       [
         [x0, y0],
@@ -292,13 +296,16 @@ export function buildCVPolyline(
     const yLo = Math.min(y0Edge, y3Edge);
     const yHi = Math.max(y0Edge, y3Edge);
     const midObstacles = otherObstacles.filter((o) => o.ly > yLo + 8 && o.ly < yHi - 8);
+    const explicitSrc = options?.sourcePortOffset;
+    const explicitTgt = options?.targetPortOffset;
 
     // 2a. Clean 1-bend L-route: exit bottom/top of source straight into side port of target
     //     (e.g., 土地承载力 -> 根瘤菌固氮 when space under source is open!)
     if (Math.abs(dxCenter) > hwA * 0.8) {
-      const l1StartX = ax + (laneIndex === 0 ? 0 : dirX * Math.min(28, laneIndex * 10));
+      const l1StartX =
+        ax + (explicitSrc !== undefined ? explicitSrc : laneIndex === 0 ? 0 : dirX * Math.min(28, laneIndex * 10));
       const l1EndX = bx - dirX * hwB;
-      const l1EndY = by + Math.max(-12, Math.min(12, laneDelta));
+      const l1EndY = by + (explicitTgt !== undefined ? explicitTgt : Math.max(-14, Math.min(14, laneDelta)));
       const l1Raw: Point2D[] = [
         [l1StartX, y0Edge],
         [l1StartX, l1EndY],
@@ -311,8 +318,9 @@ export function buildCVPolyline(
 
       // 2b. Clean 1-bend L-route mirror: exit side port of source straight across, then drop into top/bottom of target
       const l2StartX = ax + dirX * hwA;
-      const l2StartY = ay + Math.max(-12, Math.min(12, laneDelta));
-      const l2EndX = bx - (laneIndex === 0 ? 0 : dirX * Math.min(28, laneIndex * 10));
+      const l2StartY = ay + (explicitSrc !== undefined ? explicitSrc : Math.max(-14, Math.min(14, laneDelta)));
+      const l2EndX =
+        bx + (explicitTgt !== undefined ? explicitTgt : laneIndex === 0 ? 0 : -dirX * Math.min(28, laneIndex * 10));
       const l2Raw: Point2D[] = [
         [l2StartX, l2StartY],
         [l2EndX, l2StartY],
@@ -325,12 +333,11 @@ export function buildCVPolyline(
     }
 
     // 2c. Clean 2-bend side-gutter-side route when intermediate cards block both source & target columns
-    //     (e.g., 引力波 -> 真空涨落 runs right out of 引力波, down the gutter between 广义相对论 & 虚粒子对, into left of 真空涨落!)
     const sideStartX = ax + dirX * hwA;
     const sideEndX = Math.abs(dxCenter) < 20 ? bx + dirX * hwB : bx - dirX * hwB;
     const gutterX = chooseClearVerticalGutter(sideStartX, sideEndX, midObstacles, laneIndex);
-    const sideStartY = ay + Math.max(-12, Math.min(12, laneDelta));
-    const sideEndY = by + Math.max(-12, Math.min(12, laneDelta));
+    const sideStartY = ay + (explicitSrc !== undefined ? explicitSrc : Math.max(-14, Math.min(14, laneDelta)));
+    const sideEndY = by + (explicitTgt !== undefined ? explicitTgt : Math.max(-14, Math.min(14, laneDelta)));
     const cRouteRaw: Point2D[] = [
       [sideStartX, sideStartY],
       [gutterX, sideStartY],
@@ -343,13 +350,13 @@ export function buildCVPolyline(
     }
 
     // 2d. Fallback: horizontal corridor -> clear vertical gutter -> horizontal corridor
-    const portOffsetA = Math.abs(dxCenter) < 20 ? dirX * 30 : dirX * 26;
-    const portOffsetB = Math.abs(dxCenter) < 20 ? dirX * 30 : -dirX * 26;
+    const portOffsetA = explicitSrc !== undefined ? explicitSrc : Math.abs(dxCenter) < 20 ? dirX * 30 : dirX * 26;
+    const portOffsetB = explicitTgt !== undefined ? explicitTgt : Math.abs(dxCenter) < 20 ? dirX * 30 : -dirX * 26;
     const fx0 = ax + portOffsetA;
     const fx3 = bx + portOffsetB;
     const fbGutterX = chooseClearVerticalGutter(fx0, fx3, midObstacles, laneIndex);
     const corridorGap = Math.min(26, Math.max(14, Math.abs(y3Edge - y0Edge) * 0.14));
-    const laneShift = (laneIndex % 3) * 7;
+    const laneShift = (laneIndex % 3) * 8;
     const exitY = y0Edge + dirY * (corridorGap + laneShift);
     const entryY = y3Edge - dirY * (corridorGap + laneShift);
     const pts = chamferOrthogonalPoints(
@@ -481,14 +488,258 @@ export function findCleanLocalPosition(
   return [Math.round(parent.lx + side * step * TREE_SLOT_W), Math.round(parent.ly + TREE_LEVEL_H)];
 }
 
+type PortSide = 'top' | 'bottom' | 'left' | 'right';
+
+function detectPortSide(pt: Point2D, node: Pick<GraphNode, 'lx' | 'ly' | 'isRoot'>): PortSide {
+  const hw = node.isRoot ? 69 : 63;
+  const hh = node.isRoot ? 26 : 23;
+  const dLeft = Math.abs(pt[0] - (node.lx - hw));
+  const dRight = Math.abs(pt[0] - (node.lx + hw));
+  const dTop = Math.abs(pt[1] - (node.ly - hh));
+  const dBottom = Math.abs(pt[1] - (node.ly + hh));
+  const m = Math.min(dLeft, dRight, dTop, dBottom);
+  if (m === dLeft) return 'left';
+  if (m === dRight) return 'right';
+  if (m === dTop) return 'top';
+  return 'bottom';
+}
+
+function distributePortOffsets(count: number, maxHalfSpan: number, avoidZero: boolean): number[] {
+  if (count <= 0) return [];
+  if (count === 1) return [avoidZero ? Math.min(26, maxHalfSpan * 0.72) : 0];
+  const step = (maxHalfSpan * 2) / (count + 1);
+  const out: number[] = [];
+  for (let i = 0; i < count; i++) {
+    let val = -maxHalfSpan + step * (i + 1);
+    if (avoidZero && Math.abs(val) < 10) {
+      val = val >= 0 ? 14 : -14;
+    }
+    out.push(Math.round(val));
+  }
+  return out;
+}
+
+interface Box2D {
+  readonly minX: number;
+  readonly minY: number;
+  readonly maxX: number;
+  readonly maxY: number;
+}
+
+function boxOverlapArea(a: Box2D, b: Box2D): number {
+  const ox = Math.min(a.maxX, b.maxX) - Math.max(a.minX, b.minX);
+  if (ox <= 0) return 0;
+  const oy = Math.min(a.maxY, b.maxY) - Math.max(a.minY, b.minY);
+  return oy > 0 ? ox * oy : 0;
+}
+
+/**
+ * Globally coordinates all intra-cluster edges simultaneously:
+ * 1) Sorts and spreads multi-edge ports on every node face by counterpart geometry (zero fan-in crossings)
+ * 2) Assigns separated corridor lanes to parallel secondary links
+ * 3) Places edge labels with zero overlap against node cards and sibling labels
+ */
+export function routeClusterEdges(
+  nodes: readonly Pick<GraphNode, 'id' | 'parent' | 'isRoot' | 'lx' | 'ly'>[],
+  edges: readonly Pick<GraphEdge, 'id' | 'from' | 'to' | 'label' | 'cross'>[],
+): Map<string, CVPolyline> {
+  const routed = new Map<string, CVPolyline>();
+  const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+  const intraEdges = edges.filter(
+    (e) => !e.cross && nodeMap.has(e.from) && nodeMap.has(e.to) && e.from !== e.to,
+  );
+  if (intraEdges.length === 0) return routed;
+
+  // Track which node faces already have primary tree trunks at center (offset 0)
+  const treeOccupiedFace = new Set<string>();
+  const primaryEdges: typeof intraEdges = [];
+  const secondaryEdges: typeof intraEdges = [];
+
+  for (const e of intraEdges) {
+    const a = nodeMap.get(e.from)!;
+    const b = nodeMap.get(e.to)!;
+    const isSec = b.parent !== a.id && a.parent !== b.id;
+    if (isSec) {
+      secondaryEdges.push(e);
+    } else {
+      primaryEdges.push(e);
+      const down = b.ly >= a.ly;
+      treeOccupiedFace.add(`${a.id}:${down ? 'bottom' : 'top'}`);
+      treeOccupiedFace.add(`${b.id}:${down ? 'top' : 'bottom'}`);
+    }
+  }
+
+  // Pass 1: route primary tree edges cleanly
+  for (const e of primaryEdges) {
+    const a = nodeMap.get(e.from)!;
+    const b = nodeMap.get(e.to)!;
+    const poly = buildCVPolyline(
+      a.lx,
+      a.ly,
+      a.isRoot ? 52 : 46,
+      b.lx,
+      b.ly,
+      b.isRoot ? 52 : 46,
+      { isSecondary: false, obstacles: nodes },
+    );
+    routed.set(`${e.from}\0${e.to}`, poly);
+  }
+
+  // Pass 2: initial probe of secondary edges to determine preferred exit/entry faces
+  interface PortSlotRef {
+    readonly edgeKey: string;
+    readonly end: 'source' | 'target';
+    readonly otherX: number;
+    readonly otherY: number;
+  }
+  const faceBuckets = new Map<string, PortSlotRef[]>();
+  const secLaneIndex = new Map<string, number>();
+
+  secondaryEdges.forEach((e, idx) => {
+    const key = `${e.from}\0${e.to}`;
+    secLaneIndex.set(key, idx);
+    const a = nodeMap.get(e.from)!;
+    const b = nodeMap.get(e.to)!;
+    const probe = buildCVPolyline(
+      a.lx,
+      a.ly,
+      a.isRoot ? 52 : 46,
+      b.lx,
+      b.ly,
+      b.isRoot ? 52 : 46,
+      { isSecondary: true, laneIndex: idx, obstacles: nodes },
+    );
+    const srcSide = detectPortSide(probe.p0, a);
+    const tgtSide = detectPortSide(probe.p3, b);
+
+    const srcKey = `${a.id}:${srcSide}`;
+    const srcList = faceBuckets.get(srcKey) ?? [];
+    srcList.push({ edgeKey: key, end: 'source', otherX: b.lx, otherY: b.ly });
+    faceBuckets.set(srcKey, srcList);
+
+    const tgtKey = `${b.id}:${tgtSide}`;
+    const tgtList = faceBuckets.get(tgtKey) ?? [];
+    tgtList.push({ edgeKey: key, end: 'target', otherX: a.lx, otherY: a.ly });
+    faceBuckets.set(tgtKey, tgtList);
+  });
+
+  // Sort every face bucket geometrically so fan-in/fan-out links NEVER cross at the card face
+  const assignedOffsets = new Map<string, { source?: number; target?: number }>();
+  for (const [bucketKey, list] of faceBuckets.entries()) {
+    const side = bucketKey.slice(bucketKey.lastIndexOf(':') + 1) as PortSide;
+    const isVerticalFace = side === 'left' || side === 'right';
+    list.sort((u, v) =>
+      isVerticalFace
+        ? u.otherY - v.otherY || u.otherX - v.otherX
+        : u.otherX - v.otherX || u.otherY - v.otherY,
+    );
+    const maxSpan = isVerticalFace ? 15 : 36;
+    const avoidCenter = !isVerticalFace && treeOccupiedFace.has(bucketKey);
+    const offsets = distributePortOffsets(list.length, maxSpan, avoidCenter);
+    list.forEach((slot, i) => {
+      const rec = assignedOffsets.get(slot.edgeKey) ?? {};
+      if (slot.end === 'source') rec.source = offsets[i]!;
+      else rec.target = offsets[i]!;
+      assignedOffsets.set(slot.edgeKey, rec);
+    });
+  }
+
+  // Pass 3: re-route secondary edges with their globally coordinated sorted ports
+  for (const e of secondaryEdges) {
+    const key = `${e.from}\0${e.to}`;
+    const a = nodeMap.get(e.from)!;
+    const b = nodeMap.get(e.to)!;
+    const off = assignedOffsets.get(key);
+    const poly = buildCVPolyline(
+      a.lx,
+      a.ly,
+      a.isRoot ? 52 : 46,
+      b.lx,
+      b.ly,
+      b.isRoot ? 52 : 46,
+      {
+        isSecondary: true,
+        laneIndex: secLaneIndex.get(key) ?? 0,
+        ...(off?.source !== undefined ? { sourcePortOffset: off.source } : {}),
+        ...(off?.target !== undefined ? { targetPortOffset: off.target } : {}),
+        obstacles: nodes,
+      },
+    );
+    routed.set(key, poly);
+  }
+
+  // Pass 4: global label de-overlap against ALL node cards and previously placed edge labels
+  const placedBoxes: Box2D[] = nodes.map((n) => {
+    const hw = (n.isRoot ? 69 : 63) + 4;
+    const hh = (n.isRoot ? 26 : 23) + 4;
+    return { minX: n.lx - hw, minY: n.ly - hh, maxX: n.lx + hw, maxY: n.ly + hh };
+  });
+
+  const makeLabelBox = (pos: Point2D, tagW: number, isSec: boolean): Box2D => {
+    const tagX = isSec ? pos[0] - tagW * 0.5 : pos[0] + 6;
+    const tagY = pos[1] - 5.5;
+    return { minX: tagX - 2, minY: tagY - 2, maxX: tagX + tagW + 2, maxY: tagY + 13 };
+  };
+
+  const orderedForLabels: { edge: (typeof intraEdges)[number]; isSec: boolean }[] = [
+    ...primaryEdges.map((edge) => ({ edge, isSec: false })),
+    ...secondaryEdges.map((edge) => ({ edge, isSec: true })),
+  ];
+
+  for (const { edge, isSec } of orderedForLabels) {
+    const key = `${edge.from}\0${edge.to}`;
+    const poly = routed.get(key);
+    if (!poly) continue;
+    const tagW = Math.max(46, edge.label.length * 8.4 + 12);
+
+    const candidates: Point2D[] = [poly.labelPos];
+    if (isSec) {
+      const ts = [0.5, 0.36, 0.64, 0.25, 0.75, 0.44, 0.56, 0.18, 0.82];
+      for (const t of ts) {
+        const pt = evalPolyline(poly.pts, t);
+        candidates.push(pt);
+        candidates.push([pt[0], pt[1] - 13]);
+        candidates.push([pt[0], pt[1] + 13]);
+      }
+    } else {
+      candidates.push(evalPolyline(poly.pts, 0.75));
+      candidates.push(evalPolyline(poly.pts, 0.5));
+    }
+
+    let bestPos = poly.labelPos;
+    let bestPenalty = Infinity;
+    for (const cand of candidates) {
+      const box = makeLabelBox(cand, tagW, isSec);
+      let penalty = 0;
+      for (const occ of placedBoxes) {
+        penalty += boxOverlapArea(box, occ);
+        if (penalty >= bestPenalty) break;
+      }
+      if (penalty < bestPenalty) {
+        bestPenalty = penalty;
+        bestPos = cand;
+        if (penalty === 0) break;
+      }
+    }
+
+    placedBoxes.push(makeLabelBox(bestPos, tagW, isSec));
+    if (bestPos !== poly.labelPos) {
+      routed.set(key, { ...poly, labelPos: bestPos });
+    }
+  }
+
+  return routed;
+}
+
 /**
  * Computes a collision-free symmetric tidy tree layout for a single sector cluster.
- * Every depth level sits on a crisp vertical tier (TREE_LEVEL_H) with generous sibling
- * separation (TREE_SLOT_W), unbounded in both X and Y so nodes never pile up or collide.
+ * When intra-cluster manual links are supplied, dynamically reorders sibling subtrees
+ * to minimize secondary wire crossings and total horizontal span while preserving exact depth strata.
  */
 export function computeTidyClusterLayout(
   clusterNodes: readonly Pick<GraphNode, 'id' | 'parent' | 'isRoot' | 'folded' | 'lx' | 'ly'>[],
   rootId: string,
+  clusterEdges?: readonly Pick<GraphEdge, 'from' | 'to' | 'cross'>[],
 ): Map<string, { lx: number; ly: number }> {
   const result = new Map<string, { lx: number; ly: number }>();
   if (clusterNodes.length === 0) return result;
@@ -529,36 +780,119 @@ export function computeTidyClusterLayout(
   const rootAnchorY = 112;
   measureWidth(root.id);
 
-  const place = (id: string, centerX: number, depth: number, inheritedFolded: boolean): void => {
-    if (result.has(id)) return;
-    result.set(id, {
-      lx: Math.round(centerX),
-      ly: Math.round(rootAnchorY + depth * TREE_LEVEL_H),
-    });
-    const node = nodeMap.get(id);
-    const kids = childrenByParent.get(id) ?? [];
-    if (kids.length === 0) return;
-
-    const isFolded = inheritedFolded || Boolean(node?.folded);
-    if (isFolded) {
-      // Keep folded descendants tucked neatly beneath their collapsed ancestor
-      kids.forEach((cid, idx) => {
-        const offset = (idx - (kids.length - 1) * 0.5) * TREE_SLOT_W;
-        place(cid, centerX + offset, depth + 1, true);
+  const runPlace = (targetMap: Map<string, { lx: number; ly: number }>): void => {
+    targetMap.clear();
+    const place = (id: string, centerX: number, depth: number, inheritedFolded: boolean): void => {
+      if (targetMap.has(id)) return;
+      targetMap.set(id, {
+        lx: Math.round(centerX),
+        ly: Math.round(rootAnchorY + depth * TREE_LEVEL_H),
       });
-      return;
-    }
+      const node = nodeMap.get(id);
+      const kids = childrenByParent.get(id) ?? [];
+      if (kids.length === 0) return;
 
-    const totalW = widthCache.get(id) ?? kids.length * TREE_SLOT_W;
-    let cursorX = centerX - totalW * 0.5;
-    for (const cid of kids) {
-      const cw = widthCache.get(cid) ?? TREE_SLOT_W;
-      place(cid, cursorX + cw * 0.5, depth + 1, false);
-      cursorX += cw;
-    }
+      const isFolded = inheritedFolded || Boolean(node?.folded);
+      if (isFolded) {
+        kids.forEach((cid, idx) => {
+          const offset = (idx - (kids.length - 1) * 0.5) * TREE_SLOT_W;
+          place(cid, centerX + offset, depth + 1, true);
+        });
+        return;
+      }
+
+      const totalW = widthCache.get(id) ?? kids.length * TREE_SLOT_W;
+      let cursorX = centerX - totalW * 0.5;
+      for (const cid of kids) {
+        const cw = widthCache.get(cid) ?? TREE_SLOT_W;
+        place(cid, cursorX + cw * 0.5, depth + 1, false);
+        cursorX += cw;
+      }
+    };
+    place(root.id, rootAnchorX, 0, false);
   };
 
-  place(root.id, rootAnchorX, 0, false);
+  // Dynamic crossing & span minimization when secondary/manual links exist in this cluster
+  const secondaryLinks = (clusterEdges ?? []).filter((e) => {
+    if (e.cross || e.from === e.to) return false;
+    const a = nodeMap.get(e.from);
+    const b = nodeMap.get(e.to);
+    return Boolean(a && b && b.parent !== a.id && a.parent !== b.id);
+  });
+
+  if (secondaryLinks.length > 0) {
+    const evaluateLayoutCost = (posMap: Map<string, { lx: number; ly: number }>): number => {
+      let cost = 0;
+      const segs: { x1: number; y1: number; x2: number; y2: number; a: string; b: string }[] = [];
+      for (const e of secondaryLinks) {
+        const pa = posMap.get(e.from);
+        const pb = posMap.get(e.to);
+        if (!pa || !pb) continue;
+        const dx = Math.abs(pb.lx - pa.lx);
+        // Penalize long cross-column spans super-linearly so linked subtrees pull adjacent
+        cost += dx + (dx > TREE_SLOT_W ? (dx - TREE_SLOT_W) * 1.4 : 0);
+        segs.push({ x1: pa.lx, y1: pa.ly, x2: pb.lx, y2: pb.ly, a: e.from, b: e.to });
+      }
+      // Penalize pairwise geometric crossings between secondary links heavily
+      for (let i = 0; i < segs.length; i++) {
+        const s1 = segs[i]!;
+        for (let j = i + 1; j < segs.length; j++) {
+          const s2 = segs[j]!;
+          if (s1.a === s2.a || s1.a === s2.b || s1.b === s2.a || s1.b === s2.b) continue;
+          const ccw = (ax: number, ay: number, bx: number, by: number, cx: number, cy: number) =>
+            (cy - ay) * (bx - ax) > (by - ay) * (cx - ax);
+          const crosses =
+            ccw(s1.x1, s1.y1, s2.x1, s2.y1, s2.x2, s2.y2) !==
+              ccw(s1.x2, s1.y2, s2.x1, s2.y1, s2.x2, s2.y2) &&
+            ccw(s1.x1, s1.y1, s1.x2, s1.y2, s2.x1, s2.y1) !==
+              ccw(s1.x1, s1.y1, s1.x2, s1.y2, s2.x2, s2.y2);
+          if (crosses) cost += 420;
+        }
+      }
+      return cost;
+    };
+
+    const parentsWithSiblings = [...childrenByParent.entries()].filter(
+      ([, kids]) => kids.length >= 2,
+    );
+    if (parentsWithSiblings.length > 0) {
+      runPlace(result);
+      // Optimize deepest sibling groups first (bottom-up) so local subtrees reorder cleanly
+      // before disturbing higher-level L1 branch positions the user already remembers.
+      parentsWithSiblings.sort(
+        ([pidA], [pidB]) => (result.get(pidB)?.ly ?? 0) - (result.get(pidA)?.ly ?? 0),
+      );
+      let bestCost = evaluateLayoutCost(result);
+      const trialMap = new Map<string, { lx: number; ly: number }>();
+
+      // Multi-pass greedy sibling swap local search (strictly decreasing cost -> guaranteed convergence)
+      for (let pass = 0; pass < 3; pass++) {
+        let improved = false;
+        for (const [, kids] of parentsWithSiblings) {
+          for (let i = 0; i < kids.length - 1; i++) {
+            for (let j = i + 1; j < kids.length; j++) {
+              const tmp = kids[i]!;
+              kids[i] = kids[j]!;
+              kids[j] = tmp;
+              runPlace(trialMap);
+              const trialCost = evaluateLayoutCost(trialMap);
+              if (trialCost + 1 < bestCost) {
+                bestCost = trialCost;
+                improved = true;
+              } else {
+                // Revert swap
+                kids[j] = kids[i]!;
+                kids[i] = tmp;
+              }
+            }
+          }
+        }
+        if (!improved) break;
+      }
+    }
+  }
+
+  runPlace(result);
 
   // Place any detached nodes cleanly on an extra row below
   let detachedIdx = 0;

@@ -7,6 +7,8 @@ import {
   buildSemanticMatrix3x3Svg,
   buildTurnGaugeBarsSvg,
   buildWaferBank,
+  computeTidyClusterLayout,
+  createEmptyWorkspace,
   createSeedWorkspace,
   evalPolyline,
   renderCrossSectorStubSvg,
@@ -15,6 +17,7 @@ import {
   renderPhysicalCVNodeSvg,
   renderReticleSvgMarkup,
   renderWaferBadgeSvgInner,
+  routeClusterEdges,
 } from '../dist/index.js';
 
 test('Stage 2: 5-channel node card encodes 138x52 root / 126x46 child, 4-bar turn gauge, and 3x3 semantic matrix', () => {
@@ -286,4 +289,63 @@ test('Stage 2: PCB 45-deg edge routing avoids crossing intermediate node cards a
     const hitsMiddle = px > 204 - 63 && px < 204 + 63 && py > 232 - 23 && py < 232 + 23;
     assert.equal(hitsMiddle, false, `Same-row link intersected middle node 引力波 at (${px.toFixed(1)},${py.toFixed(1)})`);
   }
+});
+
+test('Stage 2: dynamic topology optimizer reorders sibling subtrees to pull linked nodes adjacent & de-overlaps fan-in ports and labels', () => {
+  const empty = createEmptyWorkspace('dynamic-topo-ws');
+  const store = new CortexStore(empty.graph, empty.transcripts);
+  store.renameNode('待探索主题', '大型青贮牧场');
+
+  // Build two main branches: left (万头牧场 -> 有机肥 -> 腐熟 -> 堆肥), right (牧场 -> [以草定畜, 猪当量 -> 土地承载力])
+  store.spawnOrTeleport({ term: '万头牧场', spawnKind: '点词分化', parentNodeId: '大型青贮牧场' });
+  store.spawnOrTeleport({ term: '牧场', spawnKind: '点词分化', parentNodeId: '大型青贮牧场' });
+  store.spawnOrTeleport({ term: '有机肥', spawnKind: '点词分化', parentNodeId: '万头牧场' });
+  store.spawnOrTeleport({ term: '腐熟', spawnKind: '点词分化', parentNodeId: '有机肥' });
+  store.spawnOrTeleport({ term: '堆肥', spawnKind: '点词分化', parentNodeId: '腐熟' });
+  store.spawnOrTeleport({ term: '以草定畜', spawnKind: '点词分化', parentNodeId: '牧场' });
+  store.spawnOrTeleport({ term: '猪当量', spawnKind: '点词分化', parentNodeId: '牧场' });
+  store.spawnOrTeleport({ term: '土地承载力', spawnKind: '点词分化', parentNodeId: '猪当量' });
+
+  // Before manual links: 以草定畜 sits between 有机肥 and 猪当量 (2 columns apart)
+  const distBefore = Math.abs(store.getNode('土地承载力').lx - store.getNode('腐熟').lx);
+  assert.ok(distBefore >= 300, `Expected initial cross-column gap >= 300, got ${distBefore}`);
+
+  // Add manual links from left branch to 土地承载力 -> store dynamically reorders [以草定畜, 猪当量] -> [猪当量, 以草定畜]!
+  store.addManualEdge('有机肥', '土地承载力', '手动连线');
+  store.addManualEdge('腐熟', '土地承载力', '手动连线');
+  store.addManualEdge('堆肥', '土地承载力', '手动连线');
+  store.addManualEdge('以草定畜', '土地承载力', '手动连线');
+
+  const distAfter = Math.abs(store.getNode('土地承载力').lx - store.getNode('腐熟').lx);
+  assert.ok(
+    distAfter < distBefore,
+    `Expected dynamic topology optimization to pull linked subtrees closer (${distAfter} < ${distBefore})`,
+  );
+  // 猪当量 should now sit to the LEFT of 以草定畜 (adjacent to 有机肥)
+  assert.ok(store.getNode('猪当量').lx < store.getNode('以草定畜').lx);
+
+  // Verify global routeClusterEdges separates fan-in ports and produces zero overlapping manual labels
+  const cNodes = store.getClusterNodes('c1');
+  const edges = store.getGraph().edges;
+  const routed = routeClusterEdges(cNodes, edges);
+  const manualKeys = ['有机肥\0土地承载力', '腐熟\0土地承载力', '堆肥\0土地承载力', '以草定畜\0土地承载力'];
+  const labelBoxes = manualKeys.map((k) => {
+    const poly = routed.get(k);
+    assert.ok(poly, `Missing routed polyline for ${k}`);
+    const [cx, cy] = poly.labelPos;
+    const tagW = 46;
+    return { key: k, minX: cx - tagW / 2, maxX: cx + tagW / 2, minY: cy - 5.5, maxY: cy + 5.5 };
+  });
+  for (let i = 0; i < labelBoxes.length; i++) {
+    for (let j = i + 1; j < labelBoxes.length; j++) {
+      const a = labelBoxes[i];
+      const b = labelBoxes[j];
+      const overlaps = a.maxX > b.minX && a.minX < b.maxX && a.maxY > b.minY && a.minY < b.maxY;
+      assert.equal(overlaps, false, `Manual labels overlapped: ${a.key} vs ${b.key}`);
+    }
+  }
+
+  // Also ensure direct computeTidyClusterLayout without edges keeps original order stable
+  const staticLayout = computeTidyClusterLayout(cNodes, '大型青贮牧场');
+  assert.equal(staticLayout.size, cNodes.length);
 });

@@ -298,6 +298,7 @@ export class CortexApp {
       }
       if (
         ev.kind === 'spawn' ||
+        ev.kind === 'edge' ||
         ev.kind === 'fold' ||
         ev.kind === 'prune' ||
         ev.kind === 'gc' ||

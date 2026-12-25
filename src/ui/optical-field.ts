@@ -1,10 +1,10 @@
 import type { MacroTopologyMode } from '../contracts/bridge.schema.js';
 import {
-  buildCVPolyline,
   COLLAPSED_CLUSTER_H,
   COLLAPSED_CLUSTER_W,
   computeFractalLOD,
   evalPolyline,
+  routeClusterEdges,
 } from '../core/layout.js';
 import type { CortexStore } from '../core/store.js';
 import { getClusterBridgePartners } from '../core/wafer.js';
@@ -521,28 +521,16 @@ export class OpticalFieldEngine {
     if (edgePolyKey !== this.cachedEdgePolyKey) {
       this.cachedEdgePolyKey = edgePolyKey;
       const nodeById = new Map(visibleNodes.map((n) => [n.id, n]));
+      const routedMap = routeClusterEdges(visibleNodes, graph.edges);
       const nextPolys: OpticalFieldEngine['cachedEdgePolys'] = [];
-      let secondaryLane = 0;
       for (const e of graph.edges) {
         if (e.cross || !visIds.has(e.from) || !visIds.has(e.to)) continue;
         const a = nodeById.get(e.from);
         const b = nodeById.get(e.to);
         if (!a || !b) continue;
+        const pw = routedMap.get(`${e.from}\0${e.to}`);
+        if (!pw) continue;
         const isSecondary = b.parent !== a.id && a.parent !== b.id;
-        const laneIndex = isSecondary ? secondaryLane++ : 0;
-        const pw = buildCVPolyline(
-          a.lx,
-          a.ly,
-          a.isRoot ? 52 : 46,
-          b.lx,
-          b.ly,
-          b.isRoot ? 52 : 46,
-          {
-            isSecondary,
-            laneIndex,
-            obstacles: visibleNodes,
-          },
-        );
         nextPolys.push({ from: e.from, to: e.to, isSecondary, pts: pw.pts });
       }
       this.cachedEdgePolys = nextPolys;

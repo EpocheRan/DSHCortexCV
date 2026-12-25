@@ -1,6 +1,11 @@
 import type { ResponsiveTier } from '../contracts/bridge.schema.js';
 import type { GraphNode, SectorCluster } from '../contracts/graph.schema.js';
-import { buildCVPolyline, resolveResponsiveTier } from '../core/layout.js';
+import {
+  buildCVPolyline,
+  evalPolyline,
+  resolveResponsiveTier,
+  routeClusterEdges,
+} from '../core/layout.js';
 import type { CortexStore } from '../core/store.js';
 import {
   buildWaferBank,
@@ -16,7 +21,6 @@ import {
   type LocalSvgLodDetail,
   type ReticleState,
 } from './local-svg.js';
-import { evalPolyline } from '../core/layout.js';
 import {
   bridgeIconHtml,
   cortexGlyphActiveSvg,
@@ -523,16 +527,11 @@ export class LocalVisorView {
     }
     this.lastEdgeAnimRedrawMs = nowMs;
 
-    const secondaryLaneByKey = new Map<string, number>();
-    let secIdx = 0;
-    for (const e of graph.edges) {
-      if (e.cross || !nodeById.has(e.from) || !nodeById.has(e.to)) continue;
-      const fn = nodeById.get(e.from)!;
-      const tn = nodeById.get(e.to)!;
-      if (tn.parent !== fn.id && fn.parent !== tn.id) {
-        secondaryLaneByKey.set(`${e.from}\0${e.to}`, secIdx++);
-      }
-    }
+    const animatedNodes = visibleNodes.map((n) => {
+      const a = this.animNodes.get(n.id);
+      return a ? { ...n, lx: a.x, ly: a.y } : n;
+    });
+    const routedPolys = routeClusterEdges(animatedNodes, graph.edges);
 
     // Fast in-place patch of ONLY edges whose endpoints moved (avoids tearing down untouched edges)
     const ns = 'http://www.w3.org/2000/svg';
@@ -550,7 +549,7 @@ export class LocalVisorView {
       const ta = this.animNodes.get(toNode.id);
       const virtualFrom = fa ? { ...fromNode, lx: fa.x, ly: fa.y } : fromNode;
       const virtualTo = ta ? { ...toNode, lx: ta.x, ly: ta.y } : toNode;
-      const isSecondary = secondaryLaneByKey.has(key);
+      const isSecondary = toNode.parent !== fromNode.id && fromNode.parent !== toNode.id;
       const tmp = svg.ownerDocument.createElementNS(ns, 'g');
       tmp.innerHTML = renderPhysicalCVEdgeSvg(
         e,
@@ -559,11 +558,8 @@ export class LocalVisorView {
         cur.id,
         this.store.getNodeMetrics(toNode.id).ephemeral,
         this.currentSvgLod,
-        {
-          isSecondary,
-          laneIndex: secondaryLaneByKey.get(key) ?? 0,
-          obstacles: visibleNodes,
-        },
+        { isSecondary },
+        routedPolys.get(key),
       );
       const replacement = tmp.firstElementChild as SVGGElement | null;
       if (replacement) {
@@ -583,7 +579,7 @@ export class LocalVisorView {
         const virtualFrom = fa ? { ...fromNode, lx: fa.x, ly: fa.y } : fromNode;
         const virtualTo = ta ? { ...toNode, lx: ta.x, ly: ta.y } : toNode;
         const key = `${e.from}\0${e.to}`;
-        const isSecondary = secondaryLaneByKey.has(key);
+        const isSecondary = toNode.parent !== fromNode.id && fromNode.parent !== toNode.id;
         edgesMarkup.push(
           renderPhysicalCVEdgeSvg(
             e,
@@ -592,11 +588,8 @@ export class LocalVisorView {
             cur.id,
             this.store.getNodeMetrics(toNode.id).ephemeral,
             this.currentSvgLod,
-            {
-              isSecondary,
-              laneIndex: secondaryLaneByKey.get(key) ?? 0,
-              obstacles: visibleNodes,
-            },
+            { isSecondary },
+            routedPolys.get(key),
           ),
         );
       }
@@ -860,6 +853,7 @@ export class LocalVisorView {
           </div>
 
           <div class="meh-actions mono">
+            <button type="button" class="meh-btn" data-act="optimize-topo" title="动态优化连线拓扑与子树排序">理线</button>
             <button type="button" class="meh-btn" data-act="reset-view" title="视野归位 1:1">1:1</button>
             <button type="button" class="meh-btn full" data-act="open-global">星域(32)↗</button>
           </div>
@@ -974,6 +968,12 @@ export class LocalVisorView {
         if (act === 'toggle-drawer') this.toggleDrawer();
         else if (act === 'close-drawer') this.toggleDrawer(false);
         else if (act === 'reset-view') this.resetView(true);
+        else if (act === 'optimize-topo') {
+          if (this.store.optimizeClusterTopology()) {
+            this.frameClusterSmooth();
+            this.callbacks.onToast('TOPOLOGY // 已动态重排子树并优化连线轨道');
+          }
+        }
         else if (act === 'open-global') this.callbacks.onOpenGlobal(false);
         else if (act === 'spine-expand') this.callbacks.onExpandFromSpine?.();
         else if (act === 'spine-wafer') {
@@ -1958,10 +1958,15 @@ export class LocalVisorView {
       this.lastCullSafeBounds = null;
     }
 
+    const animClusterNodes = visibleNodes.map((n) => {
+      const a = this.animNodes.get(n.id);
+      return a ? { ...n, lx: a.x, ly: a.y } : n;
+    });
+    const routedPolys = routeClusterEdges(animClusterNodes, graph.edges);
+
     const treeEdgesMarkup: string[] = [];
     const secondaryEdgesMarkup: string[] = [];
     const activeEdgesMarkup: string[] = [];
-    let secondaryLaneIdx = 0;
     for (const e of graph.edges) {
       if (e.cross || !renderedIds.has(e.from) || !renderedIds.has(e.to)) continue;
       const fromNode = this.store.getNode(e.from);
@@ -1972,7 +1977,6 @@ export class LocalVisorView {
       const virtualFrom = fa ? { ...fromNode, lx: fa.x, ly: fa.y } : fromNode;
       const virtualTo = ta ? { ...toNode, lx: ta.x, ly: ta.y } : toNode;
       const isSecondary = toNode.parent !== fromNode.id && fromNode.parent !== toNode.id;
-      const laneIndex = isSecondary ? secondaryLaneIdx++ : 0;
       const markup = renderPhysicalCVEdgeSvg(
         e,
         virtualFrom,
@@ -1980,11 +1984,8 @@ export class LocalVisorView {
         cur.id,
         this.store.getNodeMetrics(toNode.id).ephemeral,
         lodDetail,
-        {
-          isSecondary,
-          laneIndex,
-          obstacles: visibleNodes,
-        },
+        { isSecondary },
+        routedPolys.get(`${e.from}\0${e.to}`),
       );
       if (e.from === cur.id || e.to === cur.id) {
         activeEdgesMarkup.push(markup);

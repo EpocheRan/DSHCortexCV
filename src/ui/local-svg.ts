@@ -3,6 +3,7 @@ import {
   buildCVPolyline,
   computeFractalLOD,
   evalPolyline,
+  type CVPolyline,
   type CVPolylineRouteOptions,
   type Point2D,
 } from '../core/layout.js';
@@ -84,16 +85,19 @@ export function renderPhysicalCVEdgeSvg(
   toNodeIsEphemeral: boolean,
   lodDetail: LocalSvgLodDetail = 'full',
   routeOpts?: CVPolylineRouteOptions,
+  precomputedPoly?: CVPolyline,
 ): string {
   const ah = fromNode.isRoot ? 52 : 46;
   const bh = toNode.isRoot ? 52 : 46;
   const isSecondary =
     routeOpts?.isSecondary ?? (toNode.parent !== fromNode.id && fromNode.parent !== toNode.id);
   const touchesCur = edge.from === activeNodeId || edge.to === activeNodeId;
-  const poly = buildCVPolyline(fromNode.lx, fromNode.ly, ah, toNode.lx, toNode.ly, bh, {
-    ...routeOpts,
-    isSecondary,
-  });
+  const poly =
+    precomputedPoly ??
+    buildCVPolyline(fromNode.lx, fromNode.ly, ah, toNode.lx, toNode.ly, bh, {
+      ...routeOpts,
+      isSecondary,
+    });
   const { pts, p0, pk, p3, labelPos } = poly;
 
   const col = toNodeIsEphemeral
