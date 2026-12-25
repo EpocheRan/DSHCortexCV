@@ -109,17 +109,23 @@ export function renderPhysicalCVEdgeSvg(
     .join(' ');
 
   const dashAttr = isSecondary
-    ? 'stroke-dasharray="6 3.5"'
+    ? 'stroke-dasharray="7 3 2 2"'
     : toNodeIsEphemeral
-      ? 'stroke-dasharray="5 3"'
-      : '';
-  const mainStrokeW = touchesCur ? 2.1 : isSecondary ? 1.45 : 1.55;
+      ? 'stroke-dasharray="5 3 1.5 2"'
+      : 'stroke-dasharray="14 2 4 1.5 20 2.5"';
+  const mainStrokeW = touchesCur ? 1.5 : isSecondary ? 1.05 : 1.1;
 
   if (lodDetail === 'compact' && !touchesCur) {
     return `<g class="edge-group" data-from="${escapeHtml(edge.from)}" data-to="${escapeHtml(edge.to)}" opacity="${baseOp}"><path class="cv-trace-hi" d="${fullPoly}" fill="none" stroke="${col}" stroke-width="${mainStrokeW}" stroke-linejoin="miter" ${dashAttr}/></g>`;
   }
 
-  const hotCore = touchesCur ? '#ffffff' : toNodeIsEphemeral ? '#ffb3bc' : isSecondary ? '#d6f4ff' : '#d6fff0';
+  const hotCore = touchesCur
+    ? '#ffffff'
+    : toNodeIsEphemeral
+      ? '#ffb3bc'
+      : isSecondary
+        ? '#d6f4ff'
+        : '#d6fff0';
   const safeLabel = escapeHtml(edge.label);
   const tagW = Math.max(46, edge.label.length * 8.4 + 12);
   const tagX = isSecondary ? labelPos[0] - tagW * 0.5 : labelPos[0] + 6;
@@ -127,28 +133,61 @@ export function renderPhysicalCVEdgeSvg(
   const textX = isSecondary ? labelPos[0] : tagX + 4;
   const textAnchor = isSecondary ? 'middle' : 'start';
 
-  // Directional entry arrow / terminal pad at target port p3
-  const prevPt = pts[pts.length - 2] ?? p0;
-  const inDx = p3[0] - prevPt[0];
-  const inDy = p3[1] - prevPt[1];
-  const inLen = Math.hypot(inDx, inDy) || 1;
-  const ux = inDx / inLen;
-  const uy = inDy / inLen;
-  const arrowBackX = p3[0] - ux * 6.5;
-  const arrowBackY = p3[1] - uy * 6.5;
-  const px = -uy * 3.1;
-  const py = ux * 3.1;
-  const arrowPts = `${p3[0].toFixed(1)},${p3[1].toFixed(1)} ${(arrowBackX + px).toFixed(1)},${(arrowBackY + py).toFixed(1)} ${(arrowBackX - px).toFixed(1)},${(arrowBackY - py).toFixed(1)}`;
+  // Restore signature Marathon fractured-signal cadence over the clean obstacle-free 45° PCB geometry:
+  // 1) Full-path asymmetric Morse-like fractured hairline
+  // 2) Heavy exit/entry terminal stubs + 45° shoulder segment with a dark fracture notch bite
+  // 3) Square pixel-knot relays with bright hot-core pixels along bends and long spans
+  const fractureDash = toNodeIsEphemeral
+    ? '5 3 1.5 2.5 8 4'
+    : isSecondary
+      ? '8 2.5 2 2 14 3.5'
+      : '15 2 5 1.5 24 2.5';
+  const hairlineW = touchesCur ? 0.9 : isSecondary ? 0.72 : 0.65;
+  const p1 = pts[1] ?? p0;
+  const p2 = pts[pts.length - 2] ?? p3;
+  const shoulderStart = p1;
+  const shoulderEnd = pts[2] ?? pk;
+  const notchX = shoulderStart[0] + (shoulderEnd[0] - shoulderStart[0]) * 0.48;
+  const notchY = shoulderStart[1] + (shoulderEnd[1] - shoulderStart[1]) * 0.48;
+
+  // Find longest middle span (horizontal bus or vertical gutter) for a fractured relay pip
+  let longestSpanA = pk;
+  let longestSpanB = p2;
+  let longestLen = -1;
+  for (let i = 1; i < pts.length - 2; i++) {
+    const a = pts[i]!;
+    const b = pts[i + 1]!;
+    const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    if (len > longestLen) {
+      longestLen = len;
+      longestSpanA = a;
+      longestSpanB = b;
+    }
+  }
+  const relayX = longestSpanA[0] + (longestSpanB[0] - longestSpanA[0]) * 0.64;
+  const relayY = longestSpanA[1] + (longestSpanB[1] - longestSpanA[1]) * 0.64;
+  const bendKnot = pts.length >= 4 ? pts[2]! : pk;
+  const secondKnot = pts.length >= 6 ? pts[pts.length - 3]! : null;
 
   return `
     <g class="edge-group" data-edge-kind="${isSecondary ? 'secondary' : 'tree'}" data-from="${escapeHtml(edge.from)}" data-to="${escapeHtml(edge.to)}" opacity="${baseOp}">
-      ${touchesCur ? `<path d="${fullPoly}" fill="none" stroke="${col}" stroke-width="4.4" stroke-linejoin="miter" opacity="0.16"/>` : ''}
-      <path class="cv-trace-hi" d="${fullPoly}" fill="none" stroke="${col}" stroke-width="${mainStrokeW}" stroke-linejoin="miter" stroke-linecap="square" ${dashAttr}/>
-      <rect x="${(p0[0] - 2.3).toFixed(1)}" y="${(p0[1] - 1.8).toFixed(1)}" width="4.6" height="3.6" fill="${col}"/>
-      <rect x="${(pk[0] - 1.8).toFixed(1)}" y="${(pk[1] - 1.8).toFixed(1)}" width="3.6" height="3.6" fill="${col}"/>
-      <rect x="${(pk[0] - 0.7).toFixed(1)}" y="${(pk[1] - 0.7).toFixed(1)}" width="1.4" height="1.4" fill="${hotCore}"/>
-      <polygon points="${arrowPts}" fill="${col}"/>
-      <rect x="${tagX.toFixed(1)}" y="${tagY.toFixed(1)}" width="${tagW.toFixed(0)}" height="11" fill="rgba(6,10,14,0.92)" ${isSecondary ? `stroke="${col}" stroke-width="0.6" stroke-opacity="0.5"` : ''}/>
+      <path class="cv-trace-hi" d="${fullPoly}" fill="none" stroke="${col}" stroke-width="${hairlineW}" stroke-dasharray="${fractureDash}" opacity="${touchesCur ? 0.92 : 0.78}"/>
+      <line class="cv-trace-hi" x1="${p0[0].toFixed(1)}" y1="${p0[1].toFixed(1)}" x2="${p1[0].toFixed(1)}" y2="${p1[1].toFixed(1)}" stroke="${col}" stroke-width="${touchesCur ? 2.9 : isSecondary ? 2.1 : 2.5}"/>
+      <line class="cv-trace-hi" x1="${shoulderStart[0].toFixed(1)}" y1="${shoulderStart[1].toFixed(1)}" x2="${shoulderEnd[0].toFixed(1)}" y2="${shoulderEnd[1].toFixed(1)}" stroke="${col}" stroke-width="${touchesCur ? 1.6 : 1.3}" ${toNodeIsEphemeral || isSecondary ? 'stroke-dasharray="5 2.5 2 2"' : ''}/>
+      <line class="cv-trace-hi" x1="${p2[0].toFixed(1)}" y1="${p2[1].toFixed(1)}" x2="${p3[0].toFixed(1)}" y2="${p3[1].toFixed(1)}" stroke="${col}" stroke-width="${touchesCur ? 2.4 : isSecondary ? 1.75 : 1.95}"/>
+      <rect x="${(notchX - 1.4).toFixed(1)}" y="${(notchY - 1.4).toFixed(1)}" width="2.8" height="2.8" fill="#060a0e"/>
+      <rect x="${(p0[0] - 2.2).toFixed(1)}" y="${(p0[1] - 1.6).toFixed(1)}" width="4.4" height="3.2" fill="${col}"/>
+      <rect x="${(bendKnot[0] - 2.1).toFixed(1)}" y="${(bendKnot[1] - 2.1).toFixed(1)}" width="4.2" height="4.2" fill="${col}"/>
+      <rect x="${(bendKnot[0] - 0.8).toFixed(1)}" y="${(bendKnot[1] - 0.8).toFixed(1)}" width="1.6" height="1.6" fill="${hotCore}"/>
+      ${
+        secondKnot && Math.hypot(secondKnot[0] - bendKnot[0], secondKnot[1] - bendKnot[1]) > 14
+          ? `<rect x="${(secondKnot[0] - 1.8).toFixed(1)}" y="${(secondKnot[1] - 1.8).toFixed(1)}" width="3.6" height="3.6" fill="${col}"/><rect x="${(secondKnot[0] - 0.7).toFixed(1)}" y="${(secondKnot[1] - 0.7).toFixed(1)}" width="1.4" height="1.4" fill="${hotCore}"/>`
+          : ''
+      }
+      <rect x="${(relayX - 1.4).toFixed(1)}" y="${(relayY - 1.4).toFixed(1)}" width="2.8" height="2.8" fill="${col}"/>
+      <rect x="${(p3[0] - 2.3).toFixed(1)}" y="${(p3[1] - 1.5).toFixed(1)}" width="4.6" height="3" fill="${col}"/>
+      <rect x="${(p3[0] - 0.8).toFixed(1)}" y="${(p3[1] - 0.8).toFixed(1)}" width="1.6" height="1.6" fill="${hotCore}"/>
+      <rect x="${tagX.toFixed(1)}" y="${tagY.toFixed(1)}" width="${tagW.toFixed(0)}" height="11" fill="rgba(6,10,14,0.88)" ${isSecondary ? `stroke="${col}" stroke-width="0.55" stroke-opacity="0.48"` : ''}/>
       <text class="edge-lbl-txt" x="${textX.toFixed(1)}" y="${(tagY + 8.1).toFixed(1)}" text-anchor="${textAnchor}" font-family="JetBrains Mono, monospace" font-size="7.1" font-weight="800" fill="${col}">/${safeLabel}</text>
     </g>
   `;
