@@ -3,8 +3,12 @@ import type { SectorCluster } from '../contracts/graph.schema.js';
 import {
   COLLAPSED_CLUSTER_H,
   COLLAPSED_CLUSTER_W,
+  MACRO_NODE_H,
+  MACRO_NODE_W,
   computeAutoFitCamera,
   computeGlobalLayoutTargets,
+  routeClusterEdges,
+  type CVPolyline,
   type ClusterPositionTarget,
 } from '../core/layout.js';
 import type { CortexStore } from '../core/store.js';
@@ -40,6 +44,10 @@ export class MacroArrayView implements GlobalOpticSource {
 
   private readonly centers = new Map<string, { cx: number; cy: number }>();
   private targets = new Map<string, ClusterPositionTarget>();
+  private readonly macroEdgeRouteCache = new Map<
+    string,
+    { key: string; map: Map<string, CVPolyline> }
+  >();
 
   private readonly vp = {
     tx: 40,
@@ -495,6 +503,7 @@ export class MacroArrayView implements GlobalOpticSource {
   }
 
   recomputeLayout(snapImmediate: boolean): void {
+    this.store.syncAllClusterMacroGeometry();
     const graph = this.store.getGraph();
     const clusters = this.store.getClusters();
     this.targets = computeGlobalLayoutTargets(clusters, graph.nodes, graph.edges, this.topologyMode);
@@ -792,20 +801,52 @@ export class MacroArrayView implements GlobalOpticSource {
       ];
 
       const cNodeIds = new Set(cNodes.map((n) => n.id));
-      for (const e of graph.edges) {
-        if (e.cross || !cNodeIds.has(e.from) || !cNodeIds.has(e.to)) continue;
+      const cIntraEdges = graph.edges.filter(
+        (e) => !e.cross && cNodeIds.has(e.from) && cNodeIds.has(e.to),
+      );
+      const routeKey = `${cNodes.map((n) => `${n.id}@${n.relGX},${n.relGY}`).join(';')}|${cIntraEdges.map((e) => `${e.from}>${e.to}`).join(';')}`;
+      const cachedRoute = this.macroEdgeRouteCache.get(cl.id);
+      let macroRouted: Map<string, CVPolyline>;
+      if (cachedRoute && cachedRoute.key === routeKey) {
+        macroRouted = cachedRoute.map;
+      } else {
+        const macroRouteNodes = cNodes.map((n) => ({
+          id: n.id,
+          parent: n.parent,
+          isRoot: false,
+          lx: n.relGX,
+          ly: n.relGY,
+        }));
+        macroRouted = routeClusterEdges(macroRouteNodes, cIntraEdges);
+        this.macroEdgeRouteCache.set(cl.id, { key: routeKey, map: macroRouted });
+      }
+      const secEdgePaths: string[] = [];
+      const treeEdgePaths: string[] = [];
+      for (const e of cIntraEdges) {
         const a = this.store.getNode(e.from);
         const b = this.store.getNode(e.to);
         if (!a || !b) continue;
-        const ax = pos.cx + a.relGX;
-        const ay = pos.cy + a.relGY;
-        const bx = pos.cx + b.relGX;
-        const by = pos.cy + b.relGY;
-        const my = (ay + by) * 0.5;
-        innerParts.push(
-          `<path d="M ${ax.toFixed(1)} ${ay.toFixed(1)} L ${ax.toFixed(1)} ${my.toFixed(1)} L ${bx.toFixed(1)} ${my.toFixed(1)} L ${bx.toFixed(1)} ${by.toFixed(1)}" fill="none" stroke="#2ce6a8" stroke-width="1.2" opacity="0.68"/>`,
-        );
+        const isSecondary = b.parent !== a.id && a.parent !== b.id;
+        const poly = macroRouted.get(`${e.from}\0${e.to}`);
+        if (poly && poly.pts.length >= 2) {
+          const d = poly.pts
+            .map(
+              (pt, idx) =>
+                `${idx === 0 ? 'M' : 'L'} ${(pos.cx + pt[0]).toFixed(1)} ${(pos.cy + pt[1]).toFixed(1)}`,
+            )
+            .join(' ');
+          if (isSecondary) {
+            secEdgePaths.push(
+              `<path d="${d}" fill="none" stroke="#52d1ff" stroke-width="1.05" stroke-dasharray="5 3" stroke-linejoin="miter" opacity="0.58"/>`,
+            );
+          } else {
+            treeEdgePaths.push(
+              `<path d="${d}" fill="none" stroke="#2ce6a8" stroke-width="1.35" stroke-linejoin="miter" opacity="0.82"/>`,
+            );
+          }
+        }
       }
+      innerParts.push(...secEdgePaths, ...treeEdgePaths);
 
       for (const n of cNodes) {
         const ngx = pos.cx + n.relGX;
@@ -813,8 +854,8 @@ export class MacroArrayView implements GlobalOpticSource {
         const isSel = n.id === this.selectedNodeId;
         const isAct = n.id === activeNode.id;
         const m = this.store.getNodeMetrics(n.id);
-        const nw = 132;
-        const nh = 42;
+        const nw = MACRO_NODE_W;
+        const nh = MACRO_NODE_H;
         const nx0 = ngx - nw * 0.5;
         const ny0 = ngy - nh * 0.5;
         let baseFill = '#0b131b';
@@ -843,6 +884,7 @@ export class MacroArrayView implements GlobalOpticSource {
         }
 
         const shortName = n.id.length > 7 ? `${n.id.slice(0, 7)}…` : n.id;
+        const noteTag = n.note && n.note.trim().length > 0 ? ' · NOTE' : '';
         innerParts.push(`
           <g data-interactive="1" data-gl-node="${escapeHtml(n.id)}" data-probe="NODE [${escapeHtml(cl.code)} · ${escapeHtml(n.code)} ${escapeHtml(n.id)}] · 单击预览 · 双击迁入会话" style="cursor:pointer;">
             ${isSel ? `<rect x="${(nx0 - 4).toFixed(1)}" y="${(ny0 - 4).toFixed(1)}" width="${nw + 8}" height="${nh + 8}" fill="none" stroke="#c8ff00" stroke-width="1.8"/>` : ''}
@@ -852,7 +894,7 @@ export class MacroArrayView implements GlobalOpticSource {
             ${
               beaconMode
                 ? ''
-                : `<text x="${(nx0 + 8).toFixed(1)}" y="${(ny0 + 13).toFixed(1)}" font-family="JetBrains Mono, monospace" font-size="7.4" font-weight="900" fill="${sub}">${n.isRoot ? '◆ L0' : `L${m.depth}`} · ${m.ephemeral ? '0T' : `${n.userTurns}T`} · ~${m.tokenEstimate}t</text>`
+                : `<text x="${(nx0 + 8).toFixed(1)}" y="${(ny0 + 13).toFixed(1)}" font-family="JetBrains Mono, monospace" font-size="7.4" font-weight="900" fill="${sub}">${n.isRoot ? '◆ L0' : `L${m.depth}`} · ${m.ephemeral ? '0T' : `${n.userTurns}T`} · ~${m.tokenEstimate}t${noteTag}</text>`
             }
             <text x="${(nx0 + 8).toFixed(1)}" y="${(ny0 + 31.5).toFixed(1)}" font-family="Bahnschrift, PingFang SC, Microsoft YaHei" font-size="13" font-weight="900" fill="${txt}">${escapeHtml(shortName)}</text>
           </g>

@@ -11,10 +11,13 @@ import {
   HOT_FRAME_INTERVAL_MS,
   IDLE_FRAME_INTERVAL_MS,
   LocalFallbackHostAdapter,
+  MACRO_NODE_H,
+  MACRO_NODE_W,
   computeAutoFitCamera,
   computeEdgePhotonSpec,
   computeFractalLOD,
   computeGlobalLayoutTargets,
+  computeMacroClusterGeometry,
   computeOpticFrameIntervalMs,
   computeZ1SilhouetteRects,
   createCortexHostController,
@@ -330,4 +333,76 @@ test('Stage 4: compact zoom LOD sharply reduces flowing wire photon density on b
   assert.equal(compactFar.activePhotons, 6);
   assert.ok(compactFar.bgEdges <= 6, `Expected <= 6 bg photon edges at k=0.38, got ${compactFar.bgEdges}`);
   assert.ok(compactFar.totalPhotons < full.totalPhotons * 0.3);
+});
+
+test('Stage 4: expanded macro cluster geometry guarantees strict zero node overlap and balanced framing across deep/wide sectors', () => {
+  const { graph, transcripts } = createSeedWorkspace('macro-geom-ws');
+  const store = new CortexStore(graph, transcripts);
+
+  // Build a deep, wide 24-node sector (6 levels deep, 5 branches wide) — previously crushed onto relGY=130 / relGX=±160
+  let parentId = '黑洞';
+  for (let d = 1; d <= 6; d++) {
+    const res = store.spawnOrTeleport({ term: `深链L${d}`, spawnKind: '点词分化', parentNodeId: parentId });
+    parentId = res.node.id;
+  }
+  for (let b = 1; b <= 4; b++) {
+    const l1 = store.spawnOrTeleport({ term: `旁支B${b}`, spawnKind: '点词分化', parentNodeId: '黑洞' });
+    store.spawnOrTeleport({ term: `旁支B${b}子1`, spawnKind: '点词分化', parentNodeId: l1.node.id });
+    store.spawnOrTeleport({ term: `旁支B${b}子2`, spawnKind: '点词分化', parentNodeId: l1.node.id });
+  }
+
+  const c1 = store.getCluster('c1');
+  const c1Nodes = store.getClusterNodes('c1');
+  assert.ok(c1 && c1Nodes.length >= 20);
+
+  const geom = computeMacroClusterGeometry(c1Nodes, c1.rootId, store.getGraph().edges);
+  assert.equal(geom.positions.size, c1Nodes.length);
+  assert.equal(c1.w, geom.w);
+  assert.equal(c1.h, geom.h);
+
+  const boxes = c1Nodes.map((n) => {
+    const p = geom.positions.get(n.id);
+    assert.ok(p);
+    return {
+      id: n.id,
+      x0: p.relGX - MACRO_NODE_W * 0.5,
+      x1: p.relGX + MACRO_NODE_W * 0.5,
+      y0: p.relGY - MACRO_NODE_H * 0.5,
+      y1: p.relGY + MACRO_NODE_H * 0.5,
+    };
+  });
+
+  // 1. Strict 0 overlap with >= 18px breathing margin between every pair of macro node cards
+  for (let i = 0; i < boxes.length; i++) {
+    for (let j = i + 1; j < boxes.length; j++) {
+      const a = boxes[i];
+      const b = boxes[j];
+      const overlapX = a.x0 < b.x1 + 18 && a.x1 + 18 > b.x0;
+      const overlapY = a.y0 < b.y1 + 18 && a.y1 + 18 > b.y0;
+      assert.equal(
+        overlapX && overlapY,
+        false,
+        `Macro node cards overlapped/crowded: ${a.id} vs ${b.id}`,
+      );
+    }
+  }
+
+  // 2. Balanced top & bottom framing inside sector envelope (zero top void bias)
+  const minY0 = Math.min(...boxes.map((b) => b.y0));
+  const maxY1 = Math.max(...boxes.map((b) => b.y1));
+  const topPad = minY0 - -geom.h * 0.5;
+  const botPad = geom.h * 0.5 - maxY1;
+  assert.ok(topPad >= 24 && botPad >= 24, `Insufficient vertical padding: top=${topPad}, bot=${botPad}`);
+  assert.ok(Math.abs(topPad - botPad) <= 2, `Unbalanced vertical framing: top=${topPad}, bot=${botPad}`);
+
+  // 3. Legacy clamped graph heals automatically via syncAllClusterMacroGeometry()
+  c1Nodes.forEach((n) => {
+    n.relGX = 160;
+    n.relGY = 130;
+  });
+  c1.w = 340;
+  c1.h = 380;
+  store.syncAllClusterMacroGeometry();
+  assert.equal(c1.w, geom.w);
+  assert.equal(c1.h, geom.h);
 });

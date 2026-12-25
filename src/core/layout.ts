@@ -1577,6 +1577,71 @@ export function computeTidyClusterLayout(
   return result;
 }
 
+export const MACRO_NODE_W = 132;
+export const MACRO_NODE_H = 42;
+export const MACRO_SLOT_W = 158;
+export const MACRO_LEVEL_H = 82;
+const MACRO_PAD_X = 32;
+const MACRO_PAD_Y = 30;
+
+export interface MacroClusterGeometry {
+  readonly w: number;
+  readonly h: number;
+  readonly positions: ReadonlyMap<string, { readonly relGX: number; readonly relGY: number }>;
+}
+
+/**
+ * Computes collision-free, symmetrically centered macro-array node coordinates (relGX, relGY)
+ * and tight balanced sector envelope dimensions (w, h) for expanded sectors of any depth or breadth.
+ * Eliminates legacy [-160..160] / [-72..130] clamping pile-ups and wasted top void space.
+ */
+export function computeMacroClusterGeometry(
+  clusterNodes: readonly Pick<GraphNode, 'id' | 'parent' | 'isRoot' | 'folded' | 'lx' | 'ly'>[],
+  rootId: string,
+  clusterEdges?: readonly Pick<GraphEdge, 'from' | 'to' | 'cross'>[],
+): MacroClusterGeometry {
+  const positions = new Map<string, { readonly relGX: number; readonly relGY: number }>();
+  if (clusterNodes.length === 0) {
+    return { w: 280, h: 160, positions };
+  }
+
+  // Macro expanded view always displays every node in the sector, so lay out unfolded
+  const unfoldedNodes = clusterNodes.map((n) => (n.folded ? { ...n, folded: false } : n));
+  const tidy = computeTidyClusterLayout(unfoldedNodes, rootId, clusterEdges);
+
+  const sx = MACRO_SLOT_W / TREE_SLOT_W;
+  const sy = MACRO_LEVEL_H / TREE_LEVEL_H;
+  const scaled = new Map<string, { x: number; y: number }>();
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+
+  for (const n of clusterNodes) {
+    const pos = tidy.get(n.id) ?? { lx: n.lx, ly: n.ly };
+    const x = pos.lx * sx;
+    const y = pos.ly * sy;
+    scaled.set(n.id, { x, y });
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
+
+  const centerX = (minX + maxX) * 0.5;
+  const centerY = (minY + maxY) * 0.5;
+  for (const [id, pt] of scaled.entries()) {
+    positions.set(id, {
+      relGX: Math.round(pt.x - centerX),
+      relGY: Math.round(pt.y - centerY),
+    });
+  }
+
+  const w = Math.max(280, Math.round(maxX - minX + MACRO_NODE_W + MACRO_PAD_X * 2));
+  const h = Math.max(160, Math.round(maxY - minY + MACRO_NODE_H + MACRO_PAD_Y * 2));
+  return { w, h, positions };
+}
+
 export interface ClusterPositionTarget {
   readonly tx: number;
   readonly ty: number;

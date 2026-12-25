@@ -64,6 +64,10 @@ export {
   LEFT_DEFAULT_WIDTH_PX,
   LEFT_MAX_WIDTH_PX,
   LEFT_MIN_WIDTH_PX,
+  MACRO_LEVEL_H,
+  MACRO_NODE_H,
+  MACRO_NODE_W,
+  MACRO_SLOT_W,
   RIGHT_DEFAULT_WIDTH_PX,
   RIGHT_MAX_EXPANDED_PX,
   RIGHT_MIN_EXPANDED_PX,
@@ -77,6 +81,7 @@ export {
   computeAutoFitCamera,
   computeFractalLOD,
   computeGlobalLayoutTargets,
+  computeMacroClusterGeometry,
   computeTidyClusterLayout,
   evalPolyline,
   findCleanLocalPosition,
@@ -88,6 +93,7 @@ export {
   type CameraFitResult,
   type ClusterPositionTarget,
   type FractalLOD,
+  type MacroClusterGeometry,
   type Point2D,
 } from './core/layout.js';
 
