@@ -563,8 +563,21 @@ export function apply(ctx: DshClientContextLike): void {
 
   let activeSessionId: string | undefined;
   let activeSessionTitle: string | undefined;
-  let highlightEnabled = true;
+  // Per-session highlight switch overrides:
+  // - Un-cortexified ordinary sessions default to OFF (0 token cost)
+  // - Cortexified root sessions and all derived child sessions default to ON
+  // - Toggling in one session never mutates other sessions' switch state or cache
+  const sessionHighlightOverrides = new Map<string, boolean>();
   let pendingRootPickSessionId: string | null = null;
+
+  const isHighlightEnabledForSession = (sid?: string): boolean => {
+    const targetSid = sid ?? activeSessionId;
+    if (!targetSid) return false;
+    if (pendingRootPickSessionId === targetSid) return true;
+    const override = sessionHighlightOverrides.get(targetSid);
+    if (override !== undefined) return override;
+    return Boolean(store.getNodeBySessionId(targetSid));
+  };
   let hostDoc: Document | null = null;
   let rootPickBannerEl: HTMLElement | null = null;
   let confirmPopoverEl: HTMLElement | null = null;
@@ -692,9 +705,7 @@ export function apply(ctx: DshClientContextLike): void {
     };
   };
 
-  const activateSessionForHighlights = (sid: string | undefined): void => {
-    if (sid) activeSessionId = sid;
-    domHighlightManager.setActiveSessionId(sid);
+  const wakeSessionAnchors = (sid: string | undefined): void => {
     if (!sid) return;
     const wakers = sessionAnchorWakers.get(sid);
     if (wakers && wakers.size > 0) {
@@ -706,6 +717,13 @@ export function apply(ctx: DshClientContextLike): void {
         }
       }
     }
+  };
+
+  const activateSessionForHighlights = (sid: string | undefined): void => {
+    if (sid) activeSessionId = sid;
+    syncHighlightManagerState(sid);
+    domHighlightManager.setActiveSessionId(sid);
+    wakeSessionAnchors(sid);
   };
 
   const isSessionExtracting = (sid?: string): boolean => {
@@ -786,7 +804,16 @@ export function apply(ctx: DshClientContextLike): void {
     };
   };
 
+  let lastActiveHighlightEnabled: boolean | null = null;
   const unsubscribeStoreNotify = store.subscribe(() => {
+    if (activeSessionId) {
+      const nowEnabled = isHighlightEnabledForSession(activeSessionId);
+      syncHighlightManagerState(activeSessionId);
+      if (nowEnabled && lastActiveHighlightEnabled === false) {
+        wakeSessionAnchors(activeSessionId);
+      }
+      lastActiveHighlightEnabled = nowEnabled;
+    }
     notifyUi();
   });
 
@@ -982,9 +1009,13 @@ export function apply(ctx: DshClientContextLike): void {
     }
   };
 
-  const syncHighlightManagerState = () => {
-    const effective = highlightEnabled || pendingRootPickSessionId !== null;
+  const syncHighlightManagerState = (sid?: string) => {
+    const targetSid = sid ?? activeSessionId;
+    const effective = isHighlightEnabledForSession(targetSid);
     domHighlightManager.setEnabled(effective);
+    if (targetSid && targetSid === activeSessionId) {
+      lastActiveHighlightEnabled = effective;
+    }
   };
 
   const completeRootCortexify = async (
@@ -995,8 +1026,10 @@ export function apply(ctx: DshClientContextLike): void {
     const clean = extractKnowledgeNodeName(rawTerm) || rawTerm.trim().slice(0, 14) || '未命名主题';
     checkedNonCortexSessions.delete(sessionId);
     pendingRootPickSessionId = null;
+    // Automatically enable highlight for this newly cortexified root session (and its future children default ON)
+    sessionHighlightOverrides.set(sessionId, true);
     removeRootPickBanner();
-    syncHighlightManagerState();
+    syncHighlightManagerState(sessionId);
     notifyUi();
 
     const snap = await cortexifyHostSession(sessionId, clean, fallbackTitle ?? activeSessionTitle);
@@ -1007,6 +1040,8 @@ export function apply(ctx: DshClientContextLike): void {
       const localSnap = store.getSnapshot();
       void saveHostState(sessionId, localSnap.graph, localSnap.transcripts);
     }
+    syncHighlightManagerState(sessionId);
+    wakeSessionAnchors(sessionId);
     openCortexSidebar();
     showFloatingNotice(hostDoc, `CORTEX // 已创建知识区 · ORIGIN 【${clean}】`);
   };
@@ -1015,7 +1050,8 @@ export function apply(ctx: DshClientContextLike): void {
     hostDoc = doc ?? hostDoc;
     closeConfirmPopover();
     pendingRootPickSessionId = sessionId;
-    syncHighlightManagerState();
+    syncHighlightManagerState(sessionId);
+    wakeSessionAnchors(sessionId);
     notifyUi();
 
     removeRootPickBanner();
@@ -1311,6 +1347,7 @@ export function apply(ctx: DshClientContextLike): void {
       void handleTermAction(term, '点词分化', excerpt, sourceSessionId);
     },
   );
+  domHighlightManager.setEnabled(false);
 
   const CortexIcon = React
     ? (props?: { color?: string; accent?: string; size?: number }) => {
@@ -1448,8 +1485,12 @@ export function apply(ctx: DshClientContextLike): void {
             });
           },
           onPowerChange: (enabled) => {
-            highlightEnabled = enabled;
-            syncHighlightManagerState();
+            const targetSid = singletonSessionIdRef.current ?? activeSessionId;
+            if (targetSid) {
+              sessionHighlightOverrides.set(targetSid, enabled);
+            }
+            syncHighlightManagerState(targetSid);
+            if (enabled) wakeSessionAnchors(targetSid);
             notifyUi();
           },
           onResetWorkspace: () => {
@@ -1775,12 +1816,12 @@ export function apply(ctx: DshClientContextLike): void {
     );
   };
 
-  // Requirement 6: Independent Composer bottom-left Tactical Optical Scanner Switch
+  // Requirement 6: Independent Composer bottom-left Tactical Optical Scanner Switch (per-session state!)
   const ComposerHighlightToggle = (props: SlotRenderProps) => {
     if (!React) return null;
     const sid = props.sessionId;
     const readToggleSig = () =>
-      `${highlightEnabled ? 1 : 0}:${isSessionExtracting(sid) ? 1 : 0}`;
+      `${isHighlightEnabledForSession(sid) ? 1 : 0}:${isSessionExtracting(sid) ? 1 : 0}`;
     const [, setToggleSig] = React.useState(readToggleSig);
     const [compact, setCompact] = React.useState(false);
     const btnRef = React.useRef<HTMLButtonElement | null>(null);
@@ -1820,7 +1861,7 @@ export function apply(ctx: DshClientContextLike): void {
       };
     }, [sid]);
 
-    const on = highlightEnabled;
+    const on = isHighlightEnabledForSession(sid);
     const busy = on && isSessionExtracting(sid);
     return React.createElement(
       'button',
@@ -1829,17 +1870,20 @@ export function apply(ctx: DshClientContextLike): void {
         type: 'button',
         className: `cv-scan-btn ${on ? 'is-on' : ''} ${busy ? 'is-busy' : ''} ${compact ? 'is-compact' : ''}`,
         title: busy
-          ? 'OPTIC_SCAN // 正在调用宿主 LLM 识别领域概念…（点击关闭）'
+          ? 'OPTIC_SCAN // 当前会话正在调用宿主 LLM 识别领域概念…（点击关闭）'
           : on
-            ? 'OPTIC_SCAN // 正文识词高亮已开启（关闭后重开可重新识别本页）'
-            : 'OPTIC_SCAN // 正文识词高亮已关闭（点击开启并重新识别本页）',
+            ? 'OPTIC_SCAN // 当前会话画词已开启（仅作用于本会话；关闭后重开可重识本页）'
+            : 'OPTIC_SCAN // 当前会话画词已关闭（仅作用于本会话；点击开启并识别本页）',
         onClick: () => {
-          const nextOn = !highlightEnabled;
-          highlightEnabled = nextOn;
-          syncHighlightManagerState();
+          const targetSid = sid ?? activeSessionId;
+          const nextOn = !isHighlightEnabledForSession(targetSid);
+          if (targetSid) {
+            sessionHighlightOverrides.set(targetSid, nextOn);
+          }
+          syncHighlightManagerState(targetSid);
           if (nextOn) {
-            // Turning highlight OFF -> ON explicitly rescans the current page
-            clearSessionExtractedCacheAndRescan(sid ?? activeSessionId);
+            // Turning highlight OFF -> ON rescans ONLY this session
+            clearSessionExtractedCacheAndRescan(targetSid);
           }
           notifyUi();
         },
@@ -1969,6 +2013,11 @@ export function apply(ctx: DshClientContextLike): void {
           void saveHostState(sid, snap.graph, snap.transcripts);
         }
 
+        // Do not read disk cache or invoke LLM while this session's highlight switch is OFF
+        if (!isHighlightEnabledForSession(sid)) {
+          return;
+        }
+
         const active = store.getActiveNodeOrNull();
         const cacheKey = `${sid ?? ''}:${msgId}`;
 
@@ -1991,11 +2040,6 @@ export function apply(ctx: DshClientContextLike): void {
               scanAndHighlight(0);
             }
           });
-          return;
-        }
-
-        // Do not invoke LLM while highlight switch is OFF (unless picking ORIGIN root)
-        if (!highlightEnabled && pendingRootPickSessionId !== sid) {
           return;
         }
 
@@ -2115,11 +2159,12 @@ export function apply(ctx: DshClientContextLike): void {
     });
   };
 
-  // Selection action pill component (respects independent highlightEnabled toggle & root-pick mode)
+  // Selection action pill component (respects per-session highlight toggle & root-pick mode)
   const SelectionBranchButton = (props: SlotRenderProps) => {
     if (!React) return null;
     const sid = props.sessionId ?? activeSessionId;
-    const readSelKey = () => `${highlightEnabled ? 1 : 0}:${sid && pendingRootPickSessionId === sid ? 1 : 0}`;
+    const readSelKey = () =>
+      `${isHighlightEnabledForSession(sid) ? 1 : 0}:${sid && pendingRootPickSessionId === sid ? 1 : 0}`;
     const [, setSelKey] = React.useState(readSelKey);
 
     React.useEffect(() => {
@@ -2129,7 +2174,7 @@ export function apply(ctx: DshClientContextLike): void {
       });
     }, [sid]);
     const isPickingRoot = Boolean(sid && pendingRootPickSessionId === sid);
-    if (!highlightEnabled && !isPickingRoot) return null;
+    if (!isHighlightEnabledForSession(sid) && !isPickingRoot) return null;
 
     return React.createElement(
       'button',
