@@ -143,6 +143,19 @@ export function renderPhysicalCVEdgeSvg(
 
   const p1 = pts[1] ?? p0;
   const p2 = pts[pts.length - 2] ?? p3;
+  // Cap terminal heavy stubs to <= 18px so long L-route legs stay fractured instead of solid pipes
+  const stubExitLen = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]);
+  const stubExitF = stubExitLen > 18 ? 18 / stubExitLen : 1;
+  const exitStubEnd: Point2D = [
+    p0[0] + (p1[0] - p0[0]) * stubExitF,
+    p0[1] + (p1[1] - p0[1]) * stubExitF,
+  ];
+  const stubEntryLen = Math.hypot(p3[0] - p2[0], p3[1] - p2[1]);
+  const stubEntryF = stubEntryLen > 18 ? 18 / stubEntryLen : 1;
+  const entryStubStart: Point2D = [
+    p3[0] - (p3[0] - p2[0]) * stubEntryF,
+    p3[1] - (p3[1] - p2[1]) * stubEntryF,
+  ];
   const shoulderStart = p1;
   const shoulderEnd = pts[2] ?? pk;
 
@@ -174,9 +187,9 @@ export function renderPhysicalCVEdgeSvg(
       <path class="cv-trace-hi" d="${fullPoly}" fill="none" stroke="${col}" stroke-width="${touchesCur ? 0.62 : 0.5}" stroke-dasharray="${ghostDash}" opacity="${touchesCur ? 0.58 : 0.44}"/>
       ${shardAAligned ? `<line class="cv-trace-hi" x1="${sa0x.toFixed(1)}" y1="${sa0y.toFixed(1)}" x2="${sa1x.toFixed(1)}" y2="${sa1y.toFixed(1)}" stroke="${col}" stroke-width="${touchesCur ? 1.7 : 1.35}" opacity="${touchesCur ? 0.88 : 0.78}"/>` : ''}
       ${shardBAligned ? `<line class="cv-trace-hi" x1="${sb0x.toFixed(1)}" y1="${sb0y.toFixed(1)}" x2="${sb1x.toFixed(1)}" y2="${sb1y.toFixed(1)}" stroke="${col}" stroke-width="${touchesCur ? 2.45 : 2.05}" opacity="${touchesCur ? 0.98 : 0.9}"/>` : ''}
-      <line class="cv-trace-hi" x1="${p0[0].toFixed(1)}" y1="${p0[1].toFixed(1)}" x2="${p1[0].toFixed(1)}" y2="${p1[1].toFixed(1)}" stroke="${col}" stroke-width="${touchesCur ? 3.2 : isSecondary ? 2.2 : 2.7}" opacity="0.96"/>
+      <line class="cv-trace-hi" x1="${p0[0].toFixed(1)}" y1="${p0[1].toFixed(1)}" x2="${exitStubEnd[0].toFixed(1)}" y2="${exitStubEnd[1].toFixed(1)}" stroke="${col}" stroke-width="${touchesCur ? 3.2 : isSecondary ? 2.2 : 2.7}" opacity="0.96"/>
       <line class="cv-trace-hi" x1="${shoulderStart[0].toFixed(1)}" y1="${shoulderStart[1].toFixed(1)}" x2="${shoulderEnd[0].toFixed(1)}" y2="${shoulderEnd[1].toFixed(1)}" stroke="${col}" stroke-width="${touchesCur ? 1.85 : 1.45}" opacity="0.88"/>
-      <line class="cv-trace-hi" x1="${p2[0].toFixed(1)}" y1="${p2[1].toFixed(1)}" x2="${p3[0].toFixed(1)}" y2="${p3[1].toFixed(1)}" stroke="${col}" stroke-width="${touchesCur ? 2.6 : isSecondary ? 1.85 : 2.15}" opacity="0.94"/>
+      <line class="cv-trace-hi" x1="${entryStubStart[0].toFixed(1)}" y1="${entryStubStart[1].toFixed(1)}" x2="${p3[0].toFixed(1)}" y2="${p3[1].toFixed(1)}" stroke="${col}" stroke-width="${touchesCur ? 2.6 : isSecondary ? 1.85 : 2.15}" opacity="0.94"/>
       <rect x="${(notch1X - 1.5).toFixed(1)}" y="${(notch1Y - 1.5).toFixed(1)}" width="3" height="3" fill="#060a0e"/>
       <rect x="${(notch2X - 1.8).toFixed(1)}" y="${(notch2Y - 1.8).toFixed(1)}" width="3.6" height="3.6" fill="#060a0e"/>
       <rect x="${(notch3X - 1.4).toFixed(1)}" y="${(notch3Y - 1.4).toFixed(1)}" width="2.8" height="2.8" fill="#060a0e"/>

@@ -258,7 +258,24 @@ test('Stage 2: PCB 45-deg edge routing avoids crossing intermediate node cards a
     }
   }
 
-  // 3. Non-adjacent same-row link (事件视界 -> 霍金辐射) must bypass middle node 引力波 via lower corridor
+  // 3. Open-column multi-level link (土地承载力 -> 根瘤菌固氮) uses a clean 1-bend L-route (4 pts with 45-deg chamfer), NOT an S-staircase
+  const openColObstacles = [
+    { id: '土地承载力', lx: 40, ly: 232 },
+    { id: '黑麦草', lx: 204, ly: 232 },
+    { id: '覆盖作物', lx: 204, ly: 352 },
+    { id: '根瘤菌固氮', lx: 204, ly: 472 },
+  ];
+  const lRoutePoly = buildCVPolyline(40, 232, 46, 204, 472, 46, {
+    isSecondary: true,
+    laneIndex: 0,
+    obstacles: openColObstacles,
+  });
+  assert.equal(lRoutePoly.pts.length, 4, `Expected 1-bend L-route (4 pts), got ${lRoutePoly.pts.length}`);
+  assert.equal(lRoutePoly.p0[0], 40);
+  assert.equal(lRoutePoly.p3[0], 204 - 63);
+  assert.equal(lRoutePoly.p3[1], 472);
+
+  // 4. Non-adjacent same-row link (事件视界 -> 霍金辐射) must bypass middle node 引力波 via lower corridor
   const sameRowPoly = buildCVPolyline(40, 232, 46, 368, 232, 46, {
     isSecondary: true,
     laneIndex: 0,

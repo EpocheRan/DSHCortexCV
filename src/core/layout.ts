@@ -146,6 +146,63 @@ function chooseClearVerticalGutter(
   return isClear(shifted) ? shifted : bestX;
 }
 
+function segmentHitsObstacle(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  obstacles: readonly CVPolylineObstacle[],
+  margin = 8,
+): boolean {
+  const segMinX = Math.min(x1, x2);
+  const segMaxX = Math.max(x1, x2);
+  const segMinY = Math.min(y1, y2);
+  const segMaxY = Math.max(y1, y2);
+  for (const o of obstacles) {
+    const hw = (o.isRoot ? 69 : 63) + margin;
+    const hh = (o.isRoot ? 26 : 23) + margin;
+    if (
+      segMaxX > o.lx - hw &&
+      segMinX < o.lx + hw &&
+      segMaxY > o.ly - hh &&
+      segMinY < o.ly + hh
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function polylineHitsObstacles(
+  pts: readonly Point2D[],
+  obstacles: readonly CVPolylineObstacle[],
+  margin = 8,
+): boolean {
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i]!;
+    const b = pts[i + 1]!;
+    if (segmentHitsObstacle(a[0], a[1], b[0], b[1], obstacles, margin)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function longestSegmentMidpoint(pts: readonly Point2D[]): Point2D {
+  let bestMid: Point2D = pts[Math.floor(pts.length / 2)] ?? [0, 0];
+  let bestLen = -1;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i]!;
+    const b = pts[i + 1]!;
+    const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    if (len > bestLen) {
+      bestLen = len;
+      bestMid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+    }
+  }
+  return bestMid;
+}
+
 export function buildCVPolyline(
   ax: number,
   ay: number,
@@ -158,6 +215,11 @@ export function buildCVPolyline(
   const isSecondary = options?.isSecondary === true;
   const laneIndex = options?.laneIndex ?? 0;
   const allObstacles = options?.obstacles ?? [];
+  const otherObstacles = allObstacles.filter(
+    (o) =>
+      !(Math.abs(o.lx - ax) < 1 && Math.abs(o.ly - ay) < 1) &&
+      !(Math.abs(o.lx - bx) < 1 && Math.abs(o.ly - by) < 1),
+  );
   const verticalSpan = Math.abs(by - ay);
   const minVerticalClear = (ah + bh) * 0.55;
   const hwA = ah >= 50 ? 69 : 63;
@@ -169,7 +231,7 @@ export function buildCVPolyline(
     const minX = Math.min(ax, bx);
     const maxX = Math.max(ax, bx);
     const rowMidY = (ay + by) * 0.5;
-    const rowBlockers = allObstacles.filter(
+    const rowBlockers = otherObstacles.filter(
       (o) =>
         o.lx > minX + 10 &&
         o.lx < maxX - 10 &&
@@ -219,68 +281,99 @@ export function buildCVPolyline(
   const down = by >= ay;
   const dirY = down ? 1 : -1;
   const dxCenter = bx - ax;
+  const laneDelta =
+    laneIndex === 0 ? 0 : (laneIndex % 2 === 1 ? 1 : -1) * Math.ceil(laneIndex / 2) * 8;
 
-  // Offset ports for secondary/manual links so they never sit directly on top of the parent-child center trunk
-  let portOffsetA = 0;
-  let portOffsetB = 0;
-  if (isSecondary) {
-    if (Math.abs(dxCenter) < 20) {
-      const side = laneIndex % 2 === 0 ? 1 : -1;
-      portOffsetA = side * 32;
-      portOffsetB = side * 32;
-    } else {
-      const dirX = Math.sign(dxCenter);
-      portOffsetA = dirX * 28;
-      portOffsetB = -dirX * 28;
+  // 2. Secondary / multi-level edges: prefer minimal-bend clean L-route (1 bend) -> side-gutter (2 bends) -> corridor fallback
+  if (isSecondary || verticalSpan > TREE_LEVEL_H + 34) {
+    const dirX = Math.abs(dxCenter) >= 20 ? Math.sign(dxCenter) : laneIndex % 2 === 0 ? 1 : -1;
+    const y0Edge = down ? ay + ah / 2 : ay - ah / 2;
+    const y3Edge = down ? by - bh / 2 : by + bh / 2;
+    const yLo = Math.min(y0Edge, y3Edge);
+    const yHi = Math.max(y0Edge, y3Edge);
+    const midObstacles = otherObstacles.filter((o) => o.ly > yLo + 8 && o.ly < yHi - 8);
+
+    // 2a. Clean 1-bend L-route: exit bottom/top of source straight into side port of target
+    //     (e.g., 土地承载力 -> 根瘤菌固氮 when space under source is open!)
+    if (Math.abs(dxCenter) > hwA * 0.8) {
+      const l1StartX = ax + (laneIndex === 0 ? 0 : dirX * Math.min(28, laneIndex * 10));
+      const l1EndX = bx - dirX * hwB;
+      const l1EndY = by + Math.max(-12, Math.min(12, laneDelta));
+      const l1Raw: Point2D[] = [
+        [l1StartX, y0Edge],
+        [l1StartX, l1EndY],
+        [l1EndX, l1EndY],
+      ];
+      if (!polylineHitsObstacles(l1Raw, otherObstacles, 6)) {
+        const pts = chamferOrthogonalPoints(l1Raw, 14);
+        return buildPolylineResult(pts, longestSegmentMidpoint(pts));
+      }
+
+      // 2b. Clean 1-bend L-route mirror: exit side port of source straight across, then drop into top/bottom of target
+      const l2StartX = ax + dirX * hwA;
+      const l2StartY = ay + Math.max(-12, Math.min(12, laneDelta));
+      const l2EndX = bx - (laneIndex === 0 ? 0 : dirX * Math.min(28, laneIndex * 10));
+      const l2Raw: Point2D[] = [
+        [l2StartX, l2StartY],
+        [l2EndX, l2StartY],
+        [l2EndX, y3Edge],
+      ];
+      if (!polylineHitsObstacles(l2Raw, otherObstacles, 6)) {
+        const pts = chamferOrthogonalPoints(l2Raw, 14);
+        return buildPolylineResult(pts, longestSegmentMidpoint(pts));
+      }
     }
-  }
 
-  const x0 = ax + portOffsetA;
-  const y0 = down ? ay + ah / 2 : ay - ah / 2;
-  const x3 = bx + portOffsetB;
-  const y3 = down ? by - bh / 2 : by + bh / 2;
-  const yLo = Math.min(y0, y3);
-  const yHi = Math.max(y0, y3);
+    // 2c. Clean 2-bend side-gutter-side route when intermediate cards block both source & target columns
+    //     (e.g., 引力波 -> 真空涨落 runs right out of 引力波, down the gutter between 广义相对论 & 虚粒子对, into left of 真空涨落!)
+    const sideStartX = ax + dirX * hwA;
+    const sideEndX = Math.abs(dxCenter) < 20 ? bx + dirX * hwB : bx - dirX * hwB;
+    const gutterX = chooseClearVerticalGutter(sideStartX, sideEndX, midObstacles, laneIndex);
+    const sideStartY = ay + Math.max(-12, Math.min(12, laneDelta));
+    const sideEndY = by + Math.max(-12, Math.min(12, laneDelta));
+    const cRouteRaw: Point2D[] = [
+      [sideStartX, sideStartY],
+      [gutterX, sideStartY],
+      [gutterX, sideEndY],
+      [sideEndX, sideEndY],
+    ];
+    if (!polylineHitsObstacles(cRouteRaw, otherObstacles, 6)) {
+      const pts = chamferOrthogonalPoints(cRouteRaw, 12);
+      return buildPolylineResult(pts, [gutterX, (sideStartY + sideEndY) * 0.5]);
+    }
 
-  // Filter obstacles strictly residing between the source and target rows
-  const midObstacles = allObstacles.filter(
-    (o) =>
-      !(Math.abs(o.lx - ax) < 1 && Math.abs(o.ly - ay) < 1) &&
-      !(Math.abs(o.lx - bx) < 1 && Math.abs(o.ly - by) < 1) &&
-      o.ly > yLo + 8 &&
-      o.ly < yHi - 8,
-  );
-
-  // 2. Multi-level / obstacle-blocked route: use clean 45°-chamfered vertical gutter between columns
-  if (midObstacles.length > 0 || verticalSpan > TREE_LEVEL_H + 34) {
-    const gutterX = chooseClearVerticalGutter(x0, x3, midObstacles, laneIndex);
-    const corridorGap = Math.min(26, Math.max(14, Math.abs(y3 - y0) * 0.14));
+    // 2d. Fallback: horizontal corridor -> clear vertical gutter -> horizontal corridor
+    const portOffsetA = Math.abs(dxCenter) < 20 ? dirX * 30 : dirX * 26;
+    const portOffsetB = Math.abs(dxCenter) < 20 ? dirX * 30 : -dirX * 26;
+    const fx0 = ax + portOffsetA;
+    const fx3 = bx + portOffsetB;
+    const fbGutterX = chooseClearVerticalGutter(fx0, fx3, midObstacles, laneIndex);
+    const corridorGap = Math.min(26, Math.max(14, Math.abs(y3Edge - y0Edge) * 0.14));
     const laneShift = (laneIndex % 3) * 7;
-    const exitY = y0 + dirY * (corridorGap + laneShift);
-    const entryY = y3 - dirY * (corridorGap + laneShift);
+    const exitY = y0Edge + dirY * (corridorGap + laneShift);
+    const entryY = y3Edge - dirY * (corridorGap + laneShift);
     const pts = chamferOrthogonalPoints(
       [
-        [x0, y0],
-        [x0, exitY],
-        [gutterX, exitY],
-        [gutterX, entryY],
-        [x3, entryY],
-        [x3, y3],
+        [fx0, y0Edge],
+        [fx0, exitY],
+        [fbGutterX, exitY],
+        [fbGutterX, entryY],
+        [fx3, entryY],
+        [fx3, y3Edge],
       ],
       11,
     );
-    const labelY = (exitY + entryY) * 0.5;
-    return buildPolylineResult(pts, [gutterX, labelY]);
+    return buildPolylineResult(pts, [fbGutterX, (exitY + entryY) * 0.5]);
   }
 
-  // 3. Adjacent-row crisp 45°-chamfered PCB Manhattan bus
-  const laneBusShift = isSecondary
-    ? (laneIndex % 2 === 0 ? 1 : -1) * (10 + Math.floor(laneIndex / 2) * 7)
-    : 0;
-  const rawBusY = (y0 + y3) * 0.5 + laneBusShift;
-  const minBusY = yLo + 14;
-  const maxBusY = yHi - 14;
-  const busY = Math.max(minBusY, Math.min(maxBusY, rawBusY));
+  // 3. Adjacent-row primary tree edges: crisp 45°-chamfered PCB Manhattan bus
+  const x0 = ax;
+  const y0 = down ? ay + ah / 2 : ay - ah / 2;
+  const x3 = bx;
+  const y3 = down ? by - bh / 2 : by + bh / 2;
+  const yLo = Math.min(y0, y3);
+  const yHi = Math.max(y0, y3);
+  const busY = Math.max(yLo + 14, Math.min(yHi - 14, (y0 + y3) * 0.5));
 
   if (Math.abs(x3 - x0) < 2) {
     const midY = (y0 + y3) * 0.5;
@@ -291,7 +384,6 @@ export function buildCVPolyline(
       [x3, y3 - dirY * 14],
       [x3, y3],
     ];
-    // Place label neatly above the target entry so it stays clear of sibling bus chamfers
     return buildPolylineResult(pts, [x3, y3 - dirY * 19]);
   }
 
@@ -304,10 +396,7 @@ export function buildCVPolyline(
     ],
     12,
   );
-  // Secondary/manual adjacent links place label on the midpoint of their horizontal bus;
-  // Primary tree edges place label above their own child entry column (guaranteed 164px separation!)
-  const labelPos: Point2D = isSecondary ? [(x0 + x3) * 0.5, busY] : [x3, y3 - dirY * 18];
-  return buildPolylineResult(pts, labelPos);
+  return buildPolylineResult(pts, [x3, y3 - dirY * 18]);
 }
 
 export function evalPolyline(pts: readonly Point2D[], t: number): Point2D {
