@@ -210,3 +210,63 @@ test('Stage 2: runAutoGC falls back active ephemeral node to its surviving paren
   assert.equal(gcEv.prevNodeId, '测试临时叶');
   assert.equal(gcEv.activeNodeId, '测地线');
 });
+
+test('Stage 2: PCB 45-deg edge routing avoids crossing intermediate node cards and separates manual links', () => {
+  // 1. Adjacent-row tree edge must consist strictly of vertical, horizontal, or exact 45-deg segments
+  const treePoly = buildCVPolyline(204, 112, 52, 40, 232, 46);
+  for (let i = 0; i < treePoly.pts.length - 1; i++) {
+    const [x1, y1] = treePoly.pts[i];
+    const [x2, y2] = treePoly.pts[i + 1];
+    const dx = Math.abs(x2 - x1);
+    const dy = Math.abs(y2 - y1);
+    const isAxisOr45 = dx < 0.6 || dy < 0.6 || Math.abs(dx - dy) < 0.8;
+    assert.ok(isAxisOr45, `Tree edge segment (${x1},${y1})->(${x2},${y2}) is not 0/45/90 deg`);
+  }
+
+  // 2. Multi-level manual link (引力波 L1 -> 真空涨落 L3) must route through clear gutter x=286 without intersecting L2 cards
+  const obstacles = [
+    { id: '事件视界', lx: 40, ly: 232 },
+    { id: '引力波', lx: 204, ly: 232 },
+    { id: '霍金辐射', lx: 368, ly: 232 },
+    { id: '广义相对论', lx: 204, ly: 352 },
+    { id: '虚粒子对', lx: 368, ly: 352 },
+    { id: '真空涨落', lx: 368, ly: 472 },
+  ];
+  const manualPoly = buildCVPolyline(204, 232, 46, 368, 472, 46, {
+    isSecondary: true,
+    laneIndex: 0,
+    obstacles,
+  });
+  // Uses offset ports rather than stacking on parent-child center trunk
+  assert.notEqual(manualPoly.p0[0], 204);
+  assert.notEqual(manualPoly.p3[0], 368);
+
+  // Sample 80 points along the manual link: NONE may fall inside intermediate L2 card boxes
+  const l2Cards = [
+    { lx: 204, ly: 352, hw: 63, hh: 23 },
+    { lx: 368, ly: 352, hw: 63, hh: 23 },
+  ];
+  for (let s = 1; s < 80; s++) {
+    const [px, py] = evalPolyline(manualPoly.pts, s / 80);
+    for (const card of l2Cards) {
+      const inside =
+        px > card.lx - card.hw &&
+        px < card.lx + card.hw &&
+        py > card.ly - card.hh &&
+        py < card.ly + card.hh;
+      assert.equal(inside, false, `Manual link intersected card at (${card.lx},${card.ly}) via (${px.toFixed(1)},${py.toFixed(1)})`);
+    }
+  }
+
+  // 3. Non-adjacent same-row link (事件视界 -> 霍金辐射) must bypass middle node 引力波 via lower corridor
+  const sameRowPoly = buildCVPolyline(40, 232, 46, 368, 232, 46, {
+    isSecondary: true,
+    laneIndex: 0,
+    obstacles,
+  });
+  for (let s = 1; s < 60; s++) {
+    const [px, py] = evalPolyline(sameRowPoly.pts, s / 60);
+    const hitsMiddle = px > 204 - 63 && px < 204 + 63 && py > 232 - 23 && py < 232 + 23;
+    assert.equal(hitsMiddle, false, `Same-row link intersected middle node 引力波 at (${px.toFixed(1)},${py.toFixed(1)})`);
+  }
+});

@@ -504,13 +504,21 @@ export class OpticalFieldEngine {
       }
     }
 
-    // 6. Wire signal photons
+    // 6. Wire signal photons (routed along the exact obstacle-free PCB tracks, capped for large graphs)
     const nodeById = new Map(visibleNodes.map((n) => [n.id, n]));
+    let secondaryLane = 0;
+    let renderedPhotonEdges = 0;
+    const maxPhotonEdges = 60;
     graph.edges.forEach((e, eIdx) => {
       if (e.cross || !visIds.has(e.from) || !visIds.has(e.to)) return;
       const a = nodeById.get(e.from);
       const b = nodeById.get(e.to);
       if (!a || !b) return;
+      const touchesCur = e.from === cur.id || e.to === cur.id;
+      const isSecondary = b.parent !== a.id && a.parent !== b.id;
+      const laneIndex = isSecondary ? secondaryLane++ : 0;
+      if (!touchesCur && renderedPhotonEdges >= maxPhotonEdges) return;
+      renderedPhotonEdges += 1;
       const pw = buildCVPolyline(
         a.lx,
         a.ly,
@@ -518,9 +526,13 @@ export class OpticalFieldEngine {
         b.lx,
         b.ly,
         b.isRoot ? 52 : 46,
+        {
+          isSecondary,
+          laneIndex,
+          obstacles: visibleNodes,
+        },
       );
       const bDecay = metricsMap.get(b.id)?.ephemeral ?? false;
-      const touchesCur = e.from === cur.id || e.to === cur.id;
       const speed = touchesCur ? 0.42 : 0.27;
       const count = touchesCur ? 2 : 1;
       for (let k = 0; k < count; k++) {
@@ -531,7 +543,9 @@ export class OpticalFieldEngine {
           ? 'rgba(255,51,75,0.55)'
           : touchesCur
             ? 'rgba(200,255,0,0.72)'
-            : 'rgba(44,230,168,0.52)';
+            : isSecondary
+              ? 'rgba(82,209,255,0.58)'
+              : 'rgba(44,230,168,0.52)';
         ctx.fillRect(toSX(wx) - 1.5, toSY(wy) - 1.5, 3, 3);
       }
     });

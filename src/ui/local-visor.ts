@@ -318,6 +318,10 @@ export class LocalVisorView {
       const fromAnim = this.animNodes.get(fromNode.id);
       const fx = fromAnim?.x ?? fromNode.lx;
       const fy = fromAnim?.y ?? fromNode.ly;
+      const clusterVisible = this.store
+        .getClusterNodes(toNode.cluster)
+        .filter((n) => !this.store.getNodeMetrics(n.id).hiddenByFold);
+      const isSecondary = toNode.parent !== fromNode.id && fromNode.parent !== toNode.id;
       this.reticle.polyPts = buildCVPolyline(
         fx,
         fy,
@@ -325,6 +329,10 @@ export class LocalVisorView {
         toNode.lx,
         toNode.ly,
         toNode.isRoot ? 52 : 46,
+        {
+          isSecondary,
+          obstacles: clusterVisible,
+        },
       ).pts;
       this.reticle.packetT = 0;
     } else {
@@ -515,6 +523,17 @@ export class LocalVisorView {
     }
     this.lastEdgeAnimRedrawMs = nowMs;
 
+    const secondaryLaneByKey = new Map<string, number>();
+    let secIdx = 0;
+    for (const e of graph.edges) {
+      if (e.cross || !nodeById.has(e.from) || !nodeById.has(e.to)) continue;
+      const fn = nodeById.get(e.from)!;
+      const tn = nodeById.get(e.to)!;
+      if (tn.parent !== fn.id && fn.parent !== tn.id) {
+        secondaryLaneByKey.set(`${e.from}\0${e.to}`, secIdx++);
+      }
+    }
+
     // Fast in-place patch of ONLY edges whose endpoints moved (avoids tearing down untouched edges)
     const ns = 'http://www.w3.org/2000/svg';
     let missingCache = false;
@@ -531,6 +550,7 @@ export class LocalVisorView {
       const ta = this.animNodes.get(toNode.id);
       const virtualFrom = fa ? { ...fromNode, lx: fa.x, ly: fa.y } : fromNode;
       const virtualTo = ta ? { ...toNode, lx: ta.x, ly: ta.y } : toNode;
+      const isSecondary = secondaryLaneByKey.has(key);
       const tmp = svg.ownerDocument.createElementNS(ns, 'g');
       tmp.innerHTML = renderPhysicalCVEdgeSvg(
         e,
@@ -539,6 +559,11 @@ export class LocalVisorView {
         cur.id,
         this.store.getNodeMetrics(toNode.id).ephemeral,
         this.currentSvgLod,
+        {
+          isSecondary,
+          laneIndex: secondaryLaneByKey.get(key) ?? 0,
+          obstacles: visibleNodes,
+        },
       );
       const replacement = tmp.firstElementChild as SVGGElement | null;
       if (replacement) {
@@ -557,6 +582,8 @@ export class LocalVisorView {
         const ta = this.animNodes.get(toNode.id);
         const virtualFrom = fa ? { ...fromNode, lx: fa.x, ly: fa.y } : fromNode;
         const virtualTo = ta ? { ...toNode, lx: ta.x, ly: ta.y } : toNode;
+        const key = `${e.from}\0${e.to}`;
+        const isSecondary = secondaryLaneByKey.has(key);
         edgesMarkup.push(
           renderPhysicalCVEdgeSvg(
             e,
@@ -564,6 +591,12 @@ export class LocalVisorView {
             virtualTo,
             cur.id,
             this.store.getNodeMetrics(toNode.id).ephemeral,
+            this.currentSvgLod,
+            {
+              isSecondary,
+              laneIndex: secondaryLaneByKey.get(key) ?? 0,
+              obstacles: visibleNodes,
+            },
           ),
         );
       }
@@ -1924,7 +1957,10 @@ export class LocalVisorView {
       this.lastCullSafeBounds = null;
     }
 
-    const edgesMarkup: string[] = [];
+    const treeEdgesMarkup: string[] = [];
+    const secondaryEdgesMarkup: string[] = [];
+    const activeEdgesMarkup: string[] = [];
+    let secondaryLaneIdx = 0;
     for (const e of graph.edges) {
       if (e.cross || !renderedIds.has(e.from) || !renderedIds.has(e.to)) continue;
       const fromNode = this.store.getNode(e.from);
@@ -1934,17 +1970,30 @@ export class LocalVisorView {
       const ta = this.animNodes.get(toNode.id);
       const virtualFrom = fa ? { ...fromNode, lx: fa.x, ly: fa.y } : fromNode;
       const virtualTo = ta ? { ...toNode, lx: ta.x, ly: ta.y } : toNode;
-      edgesMarkup.push(
-        renderPhysicalCVEdgeSvg(
-          e,
-          virtualFrom,
-          virtualTo,
-          cur.id,
-          this.store.getNodeMetrics(toNode.id).ephemeral,
-          lodDetail,
-        ),
+      const isSecondary = toNode.parent !== fromNode.id && fromNode.parent !== toNode.id;
+      const laneIndex = isSecondary ? secondaryLaneIdx++ : 0;
+      const markup = renderPhysicalCVEdgeSvg(
+        e,
+        virtualFrom,
+        virtualTo,
+        cur.id,
+        this.store.getNodeMetrics(toNode.id).ephemeral,
+        lodDetail,
+        {
+          isSecondary,
+          laneIndex,
+          obstacles: visibleNodes,
+        },
       );
+      if (e.from === cur.id || e.to === cur.id) {
+        activeEdgesMarkup.push(markup);
+      } else if (isSecondary) {
+        secondaryEdgesMarkup.push(markup);
+      } else {
+        treeEdgesMarkup.push(markup);
+      }
     }
+    const edgesMarkup = [...treeEdgesMarkup, ...secondaryEdgesMarkup, ...activeEdgesMarkup];
 
     const compactPort = this.currentTier === 'sm' || this.currentTier === 'xs';
     const stubsMarkup: string[] = [];

@@ -3,6 +3,7 @@ import {
   buildCVPolyline,
   computeFractalLOD,
   evalPolyline,
+  type CVPolylineRouteOptions,
   type Point2D,
 } from '../core/layout.js';
 import { bridgeIconSvgShapes, escapeHtml } from './svg-icons.js';
@@ -82,50 +83,73 @@ export function renderPhysicalCVEdgeSvg(
   activeNodeId: string,
   toNodeIsEphemeral: boolean,
   lodDetail: LocalSvgLodDetail = 'full',
+  routeOpts?: CVPolylineRouteOptions,
 ): string {
   const ah = fromNode.isRoot ? 52 : 46;
   const bh = toNode.isRoot ? 52 : 46;
+  const isSecondary =
+    routeOpts?.isSecondary ?? (toNode.parent !== fromNode.id && fromNode.parent !== toNode.id);
   const touchesCur = edge.from === activeNodeId || edge.to === activeNodeId;
-  const { p0, p1, pk, p2, p3 } = buildCVPolyline(
-    fromNode.lx,
-    fromNode.ly,
-    ah,
-    toNode.lx,
-    toNode.ly,
-    bh,
-  );
+  const poly = buildCVPolyline(fromNode.lx, fromNode.ly, ah, toNode.lx, toNode.ly, bh, {
+    ...routeOpts,
+    isSecondary,
+  });
+  const { pts, p0, pk, p3, labelPos } = poly;
 
-  const col = toNodeIsEphemeral ? '#ff334b' : touchesCur ? '#c8ff00' : '#2ce6a8';
-  const baseOp = touchesCur ? 0.98 : toNodeIsEphemeral ? 0.86 : 0.64;
-  const fullPoly = `M ${p0[0].toFixed(1)} ${p0[1].toFixed(1)} L ${p1[0].toFixed(1)} ${p1[1].toFixed(1)} L ${pk[0].toFixed(1)} ${pk[1].toFixed(1)} L ${p2[0].toFixed(1)} ${p2[1].toFixed(1)} L ${p3[0].toFixed(1)} ${p3[1].toFixed(1)}`;
+  const col = toNodeIsEphemeral
+    ? '#ff334b'
+    : touchesCur
+      ? '#c8ff00'
+      : isSecondary
+        ? '#52d1ff'
+        : '#2ce6a8';
+  const baseOp = touchesCur ? 0.98 : toNodeIsEphemeral ? 0.86 : isSecondary ? 0.78 : 0.68;
+  const fullPoly = pts
+    .map((pt, idx) => `${idx === 0 ? 'M' : 'L'} ${pt[0].toFixed(1)} ${pt[1].toFixed(1)}`)
+    .join(' ');
+
+  const dashAttr = isSecondary
+    ? 'stroke-dasharray="6 3.5"'
+    : toNodeIsEphemeral
+      ? 'stroke-dasharray="5 3"'
+      : '';
+  const mainStrokeW = touchesCur ? 2.1 : isSecondary ? 1.45 : 1.55;
 
   if (lodDetail === 'compact' && !touchesCur) {
-    return `<g class="edge-group" data-from="${escapeHtml(edge.from)}" data-to="${escapeHtml(edge.to)}" opacity="${baseOp}"><path class="cv-trace-hi" d="${fullPoly}" fill="none" stroke="${col}" stroke-width="${toNodeIsEphemeral ? 1.5 : 1.7}" ${toNodeIsEphemeral ? 'stroke-dasharray="6 3"' : ''}/></g>`;
+    return `<g class="edge-group" data-from="${escapeHtml(edge.from)}" data-to="${escapeHtml(edge.to)}" opacity="${baseOp}"><path class="cv-trace-hi" d="${fullPoly}" fill="none" stroke="${col}" stroke-width="${mainStrokeW}" stroke-linejoin="miter" ${dashAttr}/></g>`;
   }
 
-  const hotCore = touchesCur ? '#ffffff' : toNodeIsEphemeral ? '#ffb3bc' : '#d6fff0';
-  const drop1X = p1[0] + (pk[0] - p1[0]) * 0.48;
-  const drop1Y = p1[1] + (pk[1] - p1[1]) * 0.48;
-  const knot2X = pk[0] + (p2[0] - pk[0]) * 0.64;
-  const knot2Y = pk[1] + (p2[1] - pk[1]) * 0.64;
+  const hotCore = touchesCur ? '#ffffff' : toNodeIsEphemeral ? '#ffb3bc' : isSecondary ? '#d6f4ff' : '#d6fff0';
   const safeLabel = escapeHtml(edge.label);
-  const tagW = Math.max(46, edge.label.length * 8.5 + 14);
+  const tagW = Math.max(46, edge.label.length * 8.4 + 12);
+  const tagX = isSecondary ? labelPos[0] - tagW * 0.5 : labelPos[0] + 6;
+  const tagY = labelPos[1] - 5.5;
+  const textX = isSecondary ? labelPos[0] : tagX + 4;
+  const textAnchor = isSecondary ? 'middle' : 'start';
+
+  // Directional entry arrow / terminal pad at target port p3
+  const prevPt = pts[pts.length - 2] ?? p0;
+  const inDx = p3[0] - prevPt[0];
+  const inDy = p3[1] - prevPt[1];
+  const inLen = Math.hypot(inDx, inDy) || 1;
+  const ux = inDx / inLen;
+  const uy = inDy / inLen;
+  const arrowBackX = p3[0] - ux * 6.5;
+  const arrowBackY = p3[1] - uy * 6.5;
+  const px = -uy * 3.1;
+  const py = ux * 3.1;
+  const arrowPts = `${p3[0].toFixed(1)},${p3[1].toFixed(1)} ${(arrowBackX + px).toFixed(1)},${(arrowBackY + py).toFixed(1)} ${(arrowBackX - px).toFixed(1)},${(arrowBackY - py).toFixed(1)}`;
 
   return `
-    <g class="edge-group" data-from="${escapeHtml(edge.from)}" data-to="${escapeHtml(edge.to)}" opacity="${baseOp}">
-      <path class="cv-trace-hi" d="${fullPoly}" fill="none" stroke="${col}" stroke-width="0.55" stroke-dasharray="${toNodeIsEphemeral ? '5 3 1.5 2.5 8 4' : '15 2 5 1.5 24 2.5'}" opacity="0.74"/>
-      <line class="cv-trace-hi" x1="${p0[0].toFixed(1)}" y1="${p0[1].toFixed(1)}" x2="${p1[0].toFixed(1)}" y2="${p1[1].toFixed(1)}" stroke="${col}" stroke-width="${touchesCur ? 3.0 : 2.5}"/>
-      <line class="cv-trace-hi" x1="${p1[0].toFixed(1)}" y1="${p1[1].toFixed(1)}" x2="${pk[0].toFixed(1)}" y2="${pk[1].toFixed(1)}" stroke="${col}" stroke-width="${touchesCur ? 1.55 : 1.25}" ${toNodeIsEphemeral ? 'stroke-dasharray="6 2.5 2 2"' : ''}/>
-      <line class="cv-trace-hi" x1="${p2[0].toFixed(1)}" y1="${p2[1].toFixed(1)}" x2="${p3[0].toFixed(1)}" y2="${p3[1].toFixed(1)}" stroke="${col}" stroke-width="${touchesCur ? 2.4 : 1.9}"/>
-      <rect x="${(drop1X - 1.3).toFixed(1)}" y="${(drop1Y - 1.3).toFixed(1)}" width="2.6" height="2.6" fill="#060a0e"/>
-      <rect x="${(p0[0] - 2.2).toFixed(1)}" y="${(p0[1] - 1.6).toFixed(1)}" width="4.4" height="3.2" fill="${col}"/>
-      <rect x="${(pk[0] - 2.1).toFixed(1)}" y="${(pk[1] - 2.1).toFixed(1)}" width="4.2" height="4.2" fill="${col}"/>
-      <rect x="${(pk[0] - 0.8).toFixed(1)}" y="${(pk[1] - 0.8).toFixed(1)}" width="1.6" height="1.6" fill="${hotCore}"/>
-      <rect x="${(knot2X - 1.4).toFixed(1)}" y="${(knot2Y - 1.4).toFixed(1)}" width="2.8" height="2.8" fill="${col}"/>
-      <rect x="${(p3[0] - 2.3).toFixed(1)}" y="${(p3[1] - 1.5).toFixed(1)}" width="4.6" height="3" fill="${col}"/>
-      <rect x="${(p3[0] - 0.8).toFixed(1)}" y="${(p3[1] - 0.8).toFixed(1)}" width="1.6" height="1.6" fill="${hotCore}"/>
-      <rect x="${(pk[0] + 6).toFixed(1)}" y="${(pk[1] - 12).toFixed(1)}" width="${tagW.toFixed(0)}" height="11" fill="rgba(6,10,14,0.86)"/>
-      <text class="edge-lbl-txt" x="${(pk[0] + 8).toFixed(1)}" y="${(pk[1] - 4).toFixed(1)}" font-family="JetBrains Mono, monospace" font-size="7.2" font-weight="800" fill="${col}">/${safeLabel}</text>
+    <g class="edge-group" data-edge-kind="${isSecondary ? 'secondary' : 'tree'}" data-from="${escapeHtml(edge.from)}" data-to="${escapeHtml(edge.to)}" opacity="${baseOp}">
+      ${touchesCur ? `<path d="${fullPoly}" fill="none" stroke="${col}" stroke-width="4.4" stroke-linejoin="miter" opacity="0.16"/>` : ''}
+      <path class="cv-trace-hi" d="${fullPoly}" fill="none" stroke="${col}" stroke-width="${mainStrokeW}" stroke-linejoin="miter" stroke-linecap="square" ${dashAttr}/>
+      <rect x="${(p0[0] - 2.3).toFixed(1)}" y="${(p0[1] - 1.8).toFixed(1)}" width="4.6" height="3.6" fill="${col}"/>
+      <rect x="${(pk[0] - 1.8).toFixed(1)}" y="${(pk[1] - 1.8).toFixed(1)}" width="3.6" height="3.6" fill="${col}"/>
+      <rect x="${(pk[0] - 0.7).toFixed(1)}" y="${(pk[1] - 0.7).toFixed(1)}" width="1.4" height="1.4" fill="${hotCore}"/>
+      <polygon points="${arrowPts}" fill="${col}"/>
+      <rect x="${tagX.toFixed(1)}" y="${tagY.toFixed(1)}" width="${tagW.toFixed(0)}" height="11" fill="rgba(6,10,14,0.92)" ${isSecondary ? `stroke="${col}" stroke-width="0.6" stroke-opacity="0.5"` : ''}/>
+      <text class="edge-lbl-txt" x="${textX.toFixed(1)}" y="${(tagY + 8.1).toFixed(1)}" text-anchor="${textAnchor}" font-family="JetBrains Mono, monospace" font-size="7.1" font-weight="800" fill="${col}">/${safeLabel}</text>
     </g>
   `;
 }
