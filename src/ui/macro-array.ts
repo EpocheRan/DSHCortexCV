@@ -772,7 +772,7 @@ export class MacroArrayView implements GlobalOpticSource {
               <rect x="${x0.toFixed(1)}" y="${y0.toFixed(1)}" width="${w}" height="${h}" fill="${isSignalLost ? '#16090d' : '#091017'}" stroke="${borderCol}" stroke-width="${isCurCluster || isSignalLost ? 2 : 1.2}" ${isSignalLost ? 'stroke-dasharray="8 3"' : ''}/>
               <rect x="${x0.toFixed(1)}" y="${y0.toFixed(1)}" width="4" height="${h}" fill="${borderCol}"/>
               <text x="${(x0 + 11).toFixed(1)}" y="${(y0 + 17).toFixed(1)}" font-family="JetBrains Mono, monospace" font-size="9" font-weight="900" fill="${isSignalLost ? '#ff334b' : isCurCluster ? '#c8ff00' : '#e8ece6'}">${escapeHtml(cl.code)} // ${isSignalLost ? 'SIGNAL LOST' : escapeHtml(cl.enTag)}</text>
-              <text x="${(x0 + w - 28).toFixed(1)}" y="${(y0 + 17).toFixed(1)}" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="8.2" font-weight="900" fill="${isSignalLost ? '#ff6b7d' : '#2ce6a8'}">[+] ${cNodes.length}N</text>
+              <text x="${(x0 + w - 12).toFixed(1)}" y="${(y0 + 17).toFixed(1)}" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="8.2" font-weight="900" fill="${isSignalLost ? '#ff6b7d' : '#2ce6a8'}">[+] ${cNodes.length}N</text>
               <text x="${(x0 + 11).toFixed(1)}" y="${(y0 + 38).toFixed(1)}" font-family="Bahnschrift, PingFang SC, Microsoft YaHei" font-size="14" font-weight="900" fill="${isSignalLost ? '#ffd0d6' : '#e8ece6'}">${escapeHtml(cl.shortName)}</text>
               ${
                 beaconMode
@@ -785,10 +785,6 @@ export class MacroArrayView implements GlobalOpticSource {
                   : ''
               }
               ${pixelBar}
-            </g>
-            <g data-interactive="1" data-gl-del-req="${escapeHtml(cl.id)}" data-probe="删除扇区 ${escapeHtml(cl.code)}" style="cursor:pointer;">
-              <rect x="${(x0 + w - 22).toFixed(1)}" y="${(y0 + 5).toFixed(1)}" width="17" height="15" fill="#18080c" stroke="#ff334b" stroke-width="0.9"/>
-              <text x="${(x0 + w - 13.5).toFixed(1)}" y="${(y0 + 15.5).toFixed(1)}" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="9" font-weight="900" fill="#ff334b">×</text>
             </g>
           </g>
         `);
@@ -860,22 +856,23 @@ export class MacroArrayView implements GlobalOpticSource {
           const notePillCol = isAct ? '#050804' : '#2ce6a8';
           const heroTitle =
             cl.shortName.length > 16 ? `${cl.shortName.slice(0, 16)}…` : cl.shortName;
+          const foldBtnX = nx0 + rect.w - 36;
+          const foldBtnY = ny0 + 15;
+          const foldCx = foldBtnX + 12;
+          const foldCy = foldBtnY + 12;
+          const foldIconCol = isAct ? '#050804' : '#9bb4c7';
           innerParts.push(`
             <g class="gl-chip-g ${isSel ? 'is-gl-selected' : ''}" data-interactive="1" data-gl-node="${escapeHtml(n.id)}" data-probe="ORIGIN [${escapeHtml(cl.code)} ${escapeHtml(n.id)}] · 单击预览 · 双击迁入根会话" style="cursor:pointer;">
               <rect x="${(nx0 + 1).toFixed(1)}" y="${(ny0 + 2.2).toFixed(1)}" width="${(rect.w - 2).toFixed(1)}" height="${(rect.h - 2.2).toFixed(1)}" fill="${heroFill}"/>
               <line x1="${nx0.toFixed(1)}" y1="${(ny0 + rect.h).toFixed(1)}" x2="${(nx0 + rect.w).toFixed(1)}" y2="${(ny0 + rect.h).toFixed(1)}" stroke="${isAct ? '#a3cf00' : '#1b2c3a'}" stroke-width="1"/>
               <rect class="gl-sel-ring" x="${(nx0 + 2).toFixed(1)}" y="${(ny0 + 3).toFixed(1)}" width="${(rect.w - 4).toFixed(1)}" height="${(rect.h - 4).toFixed(1)}" fill="none" stroke="${isAct ? '#050804' : '#c8ff00'}" stroke-width="1.5"/>
               <text x="${(nx0 + 16).toFixed(1)}" y="${(ny0 + 18).toFixed(1)}" font-family="JetBrains Mono, monospace" font-size="7.8" font-weight="800" fill="${metaCol}">${escapeHtml(cl.code)} // ORIGIN · ${cNodes.length} 节点${brCnt > 0 ? ` · ${brCnt} 跨区` : ''}${isSignalLost ? ' · 丢失信号' : ''}</text>
-              ${hasNote ? `<text x="${(nx0 + rect.w - 86).toFixed(1)}" y="${(ny0 + 18).toFixed(1)}" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="7.6" font-weight="900" fill="${notePillCol}">NOTE</text>` : ''}
+              ${hasNote ? `<text x="${(nx0 + rect.w - 46).toFixed(1)}" y="${(ny0 + 18).toFixed(1)}" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="7.6" font-weight="900" fill="${notePillCol}">NOTE</text>` : ''}
               <text x="${(nx0 + 16).toFixed(1)}" y="${(ny0 + 40).toFixed(1)}" font-family="Bahnschrift, PingFang SC, Microsoft YaHei" font-size="16" font-weight="900" fill="${titleCol}">${escapeHtml(heroTitle)}</text>
             </g>
             <g class="gl-head-btn" data-interactive="1" data-gl-fold="${escapeHtml(cl.id)}" data-probe="收起 ${escapeHtml(cl.code)} 为记忆卡匣" style="cursor:pointer;">
-              <rect x="${(nx0 + rect.w - 74).toFixed(1)}" y="${(ny0 + 17).toFixed(1)}" width="38" height="20" rx="2" fill="${isAct ? 'rgba(5,8,4,0.16)' : '#121e29'}" stroke="${isAct ? 'rgba(5,8,4,0.4)' : '#243646'}" stroke-width="0.9"/>
-              <text x="${(nx0 + rect.w - 55).toFixed(1)}" y="${(ny0 + 30).toFixed(1)}" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="8.2" font-weight="800" fill="${isAct ? '#050804' : '#b7cad9'}">收起</text>
-            </g>
-            <g class="gl-head-btn is-del" data-interactive="1" data-gl-del-req="${escapeHtml(cl.id)}" data-probe="删除扇区 ${escapeHtml(cl.code)}" style="cursor:pointer;">
-              <rect x="${(nx0 + rect.w - 31).toFixed(1)}" y="${(ny0 + 17).toFixed(1)}" width="20" height="20" rx="2" fill="${isAct ? 'rgba(5,8,4,0.16)' : '#180c10'}" stroke="${isAct ? 'rgba(5,8,4,0.4)' : 'rgba(255,51,75,0.48)'}" stroke-width="0.9"/>
-              <text x="${(nx0 + rect.w - 21).toFixed(1)}" y="${(ny0 + 30.5).toFixed(1)}" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" font-weight="900" fill="${isAct ? '#050804' : '#ff6b7c'}">×</text>
+              <rect x="${foldBtnX.toFixed(1)}" y="${foldBtnY.toFixed(1)}" width="24" height="24" rx="2" fill="${isAct ? 'rgba(5,8,4,0.14)' : '#121e29'}" stroke="${isAct ? 'rgba(5,8,4,0.36)' : '#253849'}" stroke-width="0.95"/>
+              <path d="M ${(foldCx - 4.5).toFixed(1)} ${(foldCy - 3.6).toFixed(1)} L ${(foldCx + 4.5).toFixed(1)} ${(foldCy - 3.6).toFixed(1)} M ${(foldCx - 4.2).toFixed(1)} ${(foldCy + 2.8).toFixed(1)} L ${foldCx.toFixed(1)} ${(foldCy - 1.2).toFixed(1)} L ${(foldCx + 4.2).toFixed(1)} ${(foldCy + 2.8).toFixed(1)}" fill="none" stroke="${foldIconCol}" stroke-width="1.45" stroke-linecap="square" stroke-linejoin="miter"/>
             </g>
           `);
           continue;
