@@ -26,7 +26,7 @@ const clientResult = await esbuild.build({
 
 const clientCode = clientResult.outputFiles[0]?.text ?? '';
 const wrappedClient = [
-  'window.__ModuleLoader__.load({ id: "dsh-explore", factory: (require) => {',
+  'window.__ModuleLoader__.load({ id: "dsh-cortex-cv", factory: (require) => {',
   'var module = { exports: {} }; var exports = module.exports;',
   clientCode,
   'return module.exports;',

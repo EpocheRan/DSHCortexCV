@@ -36,4 +36,4 @@ for (const step of steps) {
   execFileSync(step.cmd, step.args, { cwd: ROOT, stdio: 'inherit' });
 }
 
-console.log('\n[ALL PASS] DSHExplore 治理五件套与提示词门禁全部通过。');
+console.log('\n[ALL PASS] DSHCortexCV 治理五件套与提示词门禁全部通过。');

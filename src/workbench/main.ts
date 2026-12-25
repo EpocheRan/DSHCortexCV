@@ -21,7 +21,7 @@ function loadOrCreateStore(): CortexStore {
   } catch {
     // Corrupted local cache falls back cleanly to seed workspace
   }
-  const seed = createSeedWorkspace('dsh-explore');
+  const seed = createSeedWorkspace('dsh-cortex-cv');
   return new CortexStore(seed.graph, seed.transcripts);
 }
 

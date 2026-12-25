@@ -1,7 +1,7 @@
-# DSHExplore — 项目上下文与工程约定
+# DSHCortexCV — 项目上下文与工程约定
 
 ## 项目目标
-DSHExplore 实现 DeepSeek Harness（DSH）图状会话插件 **CORTEX.CV**：
+DSHCortexCV 实现 DeepSeek Harness（DSH）图状会话插件 **CORTEX.CV**：
 - 每个图谱节点（`GraphNode`）绑定一条真实的独立 DSH 会话（Session）；
 - 每个主题扇区（`SectorCluster`）围绕一条起源母体会话（`ORIGIN`）展开局部有向图，支持跨扇区桥接；
 - 详见设计规格文档：`docs/dsh-cortex-cv-design-spec.md`。

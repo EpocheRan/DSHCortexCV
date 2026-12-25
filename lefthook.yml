@@ -1,4 +1,4 @@
-# DSHExplore 项目治理守门人（Lefthook）
+# DSHCortexCV 项目治理守门人（Lefthook）
 # 自动优先使用全局 node，未配置全局 PATH 时自动回退到 DSH 内置 node.exe
 
 pre-commit:

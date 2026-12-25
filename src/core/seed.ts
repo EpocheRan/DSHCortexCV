@@ -281,7 +281,7 @@ export interface SeedWorkspaceBundle {
   readonly transcripts: Record<string, SessionTranscript>;
 }
 
-export function createSeedWorkspace(workspaceId = 'dsh-explore'): SeedWorkspaceBundle {
+export function createSeedWorkspace(workspaceId = 'dsh-cortex-cv'): SeedWorkspaceBundle {
   const baseTs = 1766400000000;
   const clusters: Record<string, SectorCluster> = {};
   const nodes: GraphNode[] = [];

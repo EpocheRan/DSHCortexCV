@@ -177,7 +177,7 @@ test('Stage 4: fractal LOD bands, macro beacon threshold, and dual-frequency opt
 
 test('Stage 4: DSH plugin client bundle and standalone workbench bundle build artifacts exist & conform', async () => {
   const clientCode = await fs.readFile(path.resolve('dist/client.js'), 'utf8');
-  assert.match(clientCode, /window\.__ModuleLoader__\.load\(\{ id: "dsh-explore"/);
+  assert.match(clientCode, /window\.__ModuleLoader__\.load\(\{ id: "dsh-cortex-cv"/);
   assert.match(clientCode, /sidebarRightTabs/);
   // Ensure Cordis client lifecycle exports (name, inject, apply) are preserved
   assert.match(clientCode, /name:\s*\(\)\s*=>\s*name/);

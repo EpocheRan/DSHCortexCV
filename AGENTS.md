@@ -1,4 +1,4 @@
-# DSHExplore · Agent 工程协作与提示词治理契约
+# DSHCortexCV · Agent 工程协作与提示词治理契约
 
 本项目实现 DSH 图状会话插件 **CORTEX.CV**（完整设计基线见 `docs/dsh-cortex-cv-design-spec.md`）。
 

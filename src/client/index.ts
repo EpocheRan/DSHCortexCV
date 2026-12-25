@@ -2355,7 +2355,7 @@ export function apply(ctx: DshClientContextLike): void {
     );
   };
 
-  const SIDEBAR_TAB_ID = 'dsh-explore';
+  const SIDEBAR_TAB_ID = 'dsh-cortex-cv';
   const SIDEBAR_TAB_KIND = 'dsh-cortex-cv';
 
   const registerSidebar = (hostCtx: DshClientContextLike): (() => void) | undefined => {

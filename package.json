@@ -1,9 +1,9 @@
 {
-  "name": "dsh-explore",
+  "name": "dsh-cortex-cv",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "DSHExplore — CORTEX.CV 图状会话插件工程与提示词全生命周期治理基线",
+  "description": "DSHCortexCV — CORTEX.CV 图状会话插件工程与提示词全生命周期治理基线",
   "icon": "./icon.svg",
   "engines": {
     "node": ">=22.0.0",
