@@ -853,15 +853,19 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
 /* Floating Bottom-Right HUD Stack (Sector Notebook + Node Inspector) */
 .gl-right-hud-stack {
   position: absolute; right: 16px; bottom: 16px; z-index: 18;
-  display: flex; flex-direction: column; align-items: flex-end; gap: 10px;
-  max-width: calc(100% - 32px); pointer-events: none;
+  width: 340px; max-width: calc(100% - 32px);
+  display: flex; flex-direction: column; align-items: stretch; gap: 0;
+  box-sizing: border-box; pointer-events: none;
 }
-.gl-right-hud-stack > * { pointer-events: auto; }
+.gl-right-hud-stack.has-notebook {
+  top: 12px; width: 446px;
+}
+.gl-right-hud-stack > * { pointer-events: auto; box-sizing: border-box; width: 100%; }
 
 .gl-notebook-panel {
-  width: 446px; max-width: 100%;
+  flex: 1 1 auto; min-height: 0;
   background: rgba(8, 13, 19, 0.96);
-  border: 1px solid #223444; border-top: 2px solid var(--ch-bio);
+  border: 1px solid #223444; border-top: 2px solid var(--ch-bio); border-bottom: none;
   box-shadow: 0 14px 38px rgba(0, 0, 0, 0.65);
   display: flex; flex-direction: column;
   cursor: default; user-select: text;
@@ -870,36 +874,38 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
 .gl-nb-head {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   padding: 7px 11px; background: #0b131c; border-bottom: 1px solid #172532;
+  flex-shrink: 0;
 }
 .gl-nb-title {
   font-size: 8.6px; font-weight: 900; color: var(--ch-bio);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .gl-nb-actions { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; }
-.gl-nb-btn {
-  height: 22px; box-sizing: border-box; padding: 0 8px; border-radius: 2px;
+.gl-nb-icon-btn {
+  width: 24px; height: 24px; box-sizing: border-box; padding: 0; border-radius: 2px;
   border: 1px solid #243646; background: #0f1822; color: #a9becf;
-  font-size: 8.2px; font-weight: 800; cursor: pointer; white-space: nowrap;
-  display: inline-flex; align-items: center; justify-content: center;
+  cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+  transition: background 0.08s, border-color 0.08s, color 0.08s;
 }
-.gl-nb-btn:hover { border-color: var(--ch-bone); color: var(--ch-bone); }
-.gl-nb-btn.is-primary {
+.gl-nb-icon-btn:hover { border-color: var(--ch-bone); color: var(--ch-bone); background: #16222e; }
+.gl-nb-icon-btn.is-primary {
   border-color: var(--ch-acid); background: var(--ch-acid); color: var(--ch-acid-ink);
 }
-.gl-nb-btn.is-danger {
+.gl-nb-icon-btn.is-primary:hover { filter: brightness(1.08); }
+.gl-nb-icon-btn.is-danger {
   border-color: rgba(255, 51, 75, 0.45); background: rgba(255, 51, 75, 0.08); color: #ff6b7c;
 }
-.gl-nb-btn.is-danger:hover,
-.gl-nb-btn.is-danger-solid {
+.gl-nb-icon-btn.is-danger:hover,
+.gl-nb-icon-btn.is-danger-solid {
   border-color: var(--ch-decay); background: var(--ch-decay); color: #ffffff;
 }
 .gl-nb-split {
+  flex: 1 1 auto; min-height: 0;
   display: grid; grid-template-columns: 128px minmax(0, 1fr);
-  height: 232px;
 }
 .gl-nb-list {
   border-right: 1px solid #162430; background: #070c12;
-  overflow-y: auto; display: flex; flex-direction: column;
+  overflow-y: auto; display: flex; flex-direction: column; min-height: 0;
 }
 .gl-nb-item {
   border: none; border-bottom: 1px solid #111b24; border-left: 2px solid transparent;
@@ -947,15 +953,13 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
 .gl-nb-foot { font-size: 7.4px; color: #637a8c; margin-top: 5px; flex-shrink: 0; }
 
 .gl-inspector-dock {
-  width: 340px; max-width: 100%;
-  background: rgba(8, 13, 19, 0.95);
+  flex-shrink: 0;
+  background: rgba(8, 13, 19, 0.96);
   border: 1px solid #223444; border-top: 2px solid var(--ch-acid);
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.62);
   padding: 10px 13px 12px;
   cursor: default; user-select: text;
-  transition: width 0.12s ease-out;
 }
-.gl-right-hud-stack.has-notebook .gl-inspector-dock { width: 446px; }
 .gl-insp-head {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   font-size: 8.2px; font-weight: 900; margin-bottom: 4px;

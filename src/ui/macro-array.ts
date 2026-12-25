@@ -1211,19 +1211,28 @@ export class MacroArrayView implements GlobalOpticSource {
     const noteContent = (curNoteNode.note ?? '').trim();
     const confirmingDel = this.pendingDeleteNoteNodeId === curNoteNode.id;
 
+    const iconEditSvg =
+      '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M11.2 2.4L13.6 4.8L5.6 12.8H3.2V10.4L11.2 2.4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="miter"/><path d="M9.6 4L12 6.4" stroke="currentColor" stroke-width="1.35"/></svg>';
+    const iconTrashSvg =
+      '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3 4.5H13M6 4.5V3H10V4.5M4.5 4.5L5 13H11L11.5 4.5M7 7V10.8M9 7V10.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="square"/></svg>';
+    const iconCheckSvg =
+      '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3.2 8.4L6.4 11.6L12.8 4.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="square" stroke-linejoin="miter"/></svg>';
+    const iconCloseSvg =
+      '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4 4L12 12M12 4L4 12" stroke="currentColor" stroke-width="1.5" stroke-linecap="square"/></svg>';
+
     const headControls = this.notebookEditing
       ? `
-          <button type="button" class="gl-nb-btn mono" data-gl-nb-act="cancel">取消</button>
-          <button type="button" class="gl-nb-btn is-primary mono" data-gl-nb-act="save">保存</button>
+          <button type="button" class="gl-nb-icon-btn" data-gl-nb-act="cancel" title="取消编辑 (Esc)" aria-label="取消编辑">${iconCloseSvg}</button>
+          <button type="button" class="gl-nb-icon-btn is-primary" data-gl-nb-act="save" title="保存笔记 (Ctrl+Enter)" aria-label="保存笔记">${iconCheckSvg}</button>
         `
       : confirmingDel
         ? `
-            <button type="button" class="gl-nb-btn mono" data-gl-nb-act="del-cancel">取消</button>
-            <button type="button" class="gl-nb-btn is-danger-solid mono" data-gl-nb-act="del-confirm">确认删除</button>
+            <button type="button" class="gl-nb-icon-btn" data-gl-nb-act="del-cancel" title="取消删除 (Esc)" aria-label="取消删除">${iconCloseSvg}</button>
+            <button type="button" class="gl-nb-icon-btn is-danger-solid" data-gl-nb-act="del-confirm" title="确认删除此笔记" aria-label="确认删除此笔记">${iconCheckSvg}</button>
           `
         : `
-            <button type="button" class="gl-nb-btn mono" data-gl-nb-act="edit">编辑</button>
-            <button type="button" class="gl-nb-btn is-danger mono" data-gl-nb-act="del-req">删除</button>
+            <button type="button" class="gl-nb-icon-btn" data-gl-nb-act="edit" title="编辑笔记" aria-label="编辑笔记">${iconEditSvg}</button>
+            <button type="button" class="gl-nb-icon-btn is-danger" data-gl-nb-act="del-req" title="删除笔记" aria-label="删除笔记">${iconTrashSvg}</button>
           `;
 
     const listHtml = notedNodes
