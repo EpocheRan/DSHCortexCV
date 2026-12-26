@@ -1,0 +1,91 @@
+name: Release Plugin Tarball
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --no-frozen-lockfile
+
+      - name: Build plugin
+        run: node tools/build.mjs
+
+      - name: Run unit tests
+        run: node --test tests/*.test.mjs
+
+      - name: Pack and verify prebuilt tarball
+        id: pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="v${PKG_VERSION}"
+          fi
+
+          TARBALL=$(npm pack --silent | tail -n 1)
+          echo "Packed: ${TARBALL}"
+
+          # Verify essential runtime files are inside the tarball
+          TAR_LIST=$(tar -tzf "${TARBALL}")
+          for required in \
+            "package/package.json" \
+            "package/cordis.patch.yml" \
+            "package/LICENSE" \
+            "package/dist/host/index.js" \
+            "package/dist/client.js"; do
+            if ! printf '%s\n' "${TAR_LIST}" | grep -qx "${required}"; then
+              echo "Missing required file in tarball: ${required}" >&2
+              exit 1
+            fi
+          done
+
+          # Also publish a version-free asset so releases/latest/download/dsh-cortex-cv.tgz never 404s
+          LATEST_TARBALL="dsh-cortex-cv.tgz"
+          cp "${TARBALL}" "${LATEST_TARBALL}"
+
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "tarball=${TARBALL}" >> "${GITHUB_OUTPUT}"
+          echo "latest_tarball=${LATEST_TARBALL}" >> "${GITHUB_OUTPUT}"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.pack.outputs.tag }}
+          TARBALL: ${{ steps.pack.outputs.tarball }}
+          LATEST_TARBALL: ${{ steps.pack.outputs.latest_tarball }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${TARBALL}" "${LATEST_TARBALL}" --clobber
+          else
+            gh release create "${TAG}" "${TARBALL}" "${LATEST_TARBALL}" \
+              --title "${TAG}" \
+              --generate-notes
+          fi
