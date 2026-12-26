@@ -4,6 +4,12 @@
   "private": true,
   "type": "module",
   "description": "DSHCortexCV — CORTEX.CV 图状会话插件工程与提示词全生命周期治理基线",
+  "license": "SEE LICENSE IN LICENSE",
+  "author": "EpocheRan",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/EpocheRan/DSHCortexCV.git"
+  },
   "icon": "./icon.svg",
   "engines": {
     "node": ">=22.0.0",
@@ -28,6 +34,7 @@
     "./package.json": "./package.json"
   },
   "files": [
+    "LICENSE",
     "dist",
     "locale/*.json",
     "icon.svg",

@@ -10,6 +10,7 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9-060a0e?style=flat-square&labelColor=0a0f14&color=2ce6a8)](tsconfig.json)
 [![Storage](https://img.shields.io/badge/Storage-Local_JSON-060a0e?style=flat-square&labelColor=0a0f14&color=ff881a)](docs/dsh-cortex-cv-design-spec.md)
 [![Governance](https://img.shields.io/badge/Governance-OpenSpec_%7C_TypeBox_%7C_ast--grep_%7C_Knip-060a0e?style=flat-square&labelColor=0a0f14&color=e8ece6)](AGENTS.md)
+[![License](https://img.shields.io/badge/License-MITNC--1.0-060a0e?style=flat-square&labelColor=0a0f14&color=ff334b)](LICENSE)
 
 </div>
 
@@ -165,3 +166,14 @@ pnpm hooks:install  # 安装 Lefthook Git 钩子
 - 完整产品与视觉设计规格：[docs/dsh-cortex-cv-design-spec.md](docs/dsh-cortex-cv-design-spec.md)
 - OpenSpec 权威行为规范：[openspec/specs/cortex-cv/spec.md](openspec/specs/cortex-cv/spec.md)
 - Agent 协作与提示词注册清单：[AGENTS.md](AGENTS.md)
+
+---
+
+## 许可协议与声明
+
+本项目采用 **MIT + NO CLAUDE License (MITNC-1.0)**（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`），完整条款见 [LICENSE](LICENSE)。
+
+- **对除受排主体外的所有个人与组织**：按标准 MIT 风格宽松授权，可自由使用、修改、分发与商用，仅需保留版权声明、本许可声明及第 2 条排他条款。
+- **受排主体（Excluded Party）**：明确排除 Anthropic, PBC 及其关联实体、代表其行事的人员，以及由其拥有/运营/控制的系统、爬虫与模型（包括但不限于 Claude、Claude Code、ClaudeBot 及训练/评测管线）；对其保留全部权利，不授予任何许可。
+- **协议性质说明**：由于包含特定实体排他条款，MITNC-1.0 属于源码可用协议（Source-Available License），而非 OSI 认证的标准开源协议。
+- **独立性声明**：本项目为社区独立开发的第三方插件，与 DeepSeek 官方无隶属或背书关系。
