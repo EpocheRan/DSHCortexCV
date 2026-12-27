@@ -15,6 +15,7 @@ import {
   LocalFallbackHostAdapter,
   MACRO_NODE_H,
   MACRO_NODE_W,
+  SidebarWidthSyncController,
   computeAutoFitCamera,
   computeEdgePhotonSpec,
   computeFractalLOD,
@@ -25,6 +26,7 @@ import {
   createCortexHostController,
   createSeedWorkspace,
   findComposerMeasureTarget,
+  isHostManagedRightbar,
   isMacroBeaconMode,
   observeComposerCompact,
   renderPhysicalCVEdgeSvg,
@@ -498,4 +500,107 @@ test('Stage 4: composer compact detector skips display:contents wrappers and mea
 
   dispose();
   assert.equal(resizeListeners.size, 0);
+});
+
+test('Stage 4: SidebarWidthSyncController yields to DSH 0.4+ frame-managed rightbar without mutating panel width or intercepting pointer events', () => {
+  const makeStyle = (initialProps = {}) => {
+    const map = new Map(Object.entries(initialProps));
+    const keys = () => [...map.keys()];
+    return {
+      get length() {
+        return map.size;
+      },
+      item(i) {
+        return keys()[i] ?? '';
+      },
+      getPropertyValue(prop) {
+        return map.get(prop) ?? '';
+      },
+      setProperty(prop, value) {
+        map.set(prop, value);
+      },
+      width: '',
+      flexBasis: '',
+      gridTemplateColumns: '',
+    };
+  };
+
+  const makeNode = ({ width = 648, attrs = [], styleProps = {}, parent = null, doc = null }) => {
+    const attrSet = new Set(attrs);
+    return {
+      isConnected: true,
+      clientWidth: width,
+      parentElement: parent,
+      ownerDocument: doc,
+      style: makeStyle(styleProps),
+      hasAttribute: (name) => attrSet.has(name),
+      getBoundingClientRect: () => ({ width }),
+    };
+  };
+
+  const docListeners = [];
+  let roCreated = 0;
+  class SpyRO {
+    constructor() {
+      roCreated += 1;
+    }
+    observe() {}
+    disconnect() {}
+  }
+
+  const win = {
+    innerWidth: 1440,
+    ResizeObserver: SpyRO,
+    getComputedStyle: () => ({ display: 'flex' }),
+    setTimeout: (fn) => {
+      fn();
+      return 0;
+    },
+  };
+  const doc = {
+    defaultView: win,
+    body: { style: makeStyle() },
+    documentElement: { style: makeStyle() },
+    addEventListener: (type) => docListeners.push(type),
+    removeEventListener: () => {},
+  };
+
+  // DSH 0.4 DOM hierarchy: AppFrame -> RightbarColumn -> SidebarPanel -> DockKit -> TabBody -> mountEl
+  const rightbarCol = makeNode({ width: 648, attrs: ['data-rightbar-col'], parent: doc.body, doc });
+  const sidebarPanel = makeNode({
+    width: 648,
+    attrs: ['data-sidebar-right-panel'],
+    styleProps: { '--dsh-sidebar-right-panel-width': '648px' },
+    parent: rightbarCol,
+    doc,
+  });
+  const dockHost = makeNode({ width: 648, attrs: ['data-dockkit-host'], parent: sidebarPanel, doc });
+  const mountEl = makeNode({ width: 648, parent: dockHost, doc });
+
+  assert.equal(isHostManagedRightbar(mountEl), true);
+
+  const ctrl = new SidebarWidthSyncController();
+  ctrl.setSharedWidth(496, doc);
+  const detach = ctrl.attach(mountEl);
+
+  // Must leave DSH 0.4's --dsh-sidebar-right-panel-width untouched and register zero pointer/resize hooks
+  assert.equal(sidebarPanel.style.getPropertyValue('--dsh-sidebar-right-panel-width'), '648px');
+  assert.equal(docListeners.length, 0);
+  assert.equal(roCreated, 0);
+  detach();
+
+  // Legacy DSH 0.3 DOM hierarchy (no DSH 0.4 markers) still syncs custom width var
+  const legacyShell = makeNode({
+    width: 600,
+    styleProps: { '--right-sidebar-width': '600px' },
+    parent: doc.body,
+    doc,
+  });
+  const legacyMount = makeNode({ width: 600, parent: legacyShell, doc });
+  assert.equal(isHostManagedRightbar(legacyMount), false);
+
+  const detachLegacy = ctrl.attach(legacyMount);
+  assert.equal(legacyShell.style.getPropertyValue('--right-sidebar-width'), '496px');
+  assert.ok(docListeners.includes('pointerdown'));
+  detachLegacy();
 });

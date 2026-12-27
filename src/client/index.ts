@@ -2423,7 +2423,7 @@ export function apply(ctx: DshClientContextLike): void {
         tabs.register({
           id: SIDEBAR_TAB_ID,
           kind: SIDEBAR_TAB_KIND,
-          priority: 'main',
+          priority: 'extension',
           keepMounted: false,
           title: () => t('panel.tab'),
           guide: [

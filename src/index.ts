@@ -292,6 +292,12 @@ export {
 } from './ui/composer-compact.js';
 
 export {
+  SidebarWidthSyncController,
+  isHostManagedRightbar,
+  type SidebarRightWidthApiLike,
+} from './ui/sidebar-width-sync.js';
+
+export {
   PromptDefinitionSchema,
   PromptModelTierSchema,
   PromptOutputContractSchema,

@@ -41,6 +41,43 @@ function writeStoredWidth(width: number): void {
   }
 }
 
+function isHostManagedCssVar(prop: string): boolean {
+  return prop === '--dsh-sidebar-right-panel-width' || prop.startsWith('--dsh-dockkit-');
+}
+
+/**
+ * Detects DSH 0.4+ frame-managed right sidebar (`@deepseek-ai/dsh-client-ui-layout`
+ * `AppFrame` + `@deepseek-ai/dsh-client-ui-sidebar-right` + DockKit).
+ *
+ * In DSH 0.4+, `AppFrame` globally owns, persists, and shares the rightbar width
+ * across sessions (`dsh.layout.widths`) and positions the outer `<DragHandle>`
+ * from React state (`normal.rightbar`). Mutating `--dsh-sidebar-right-panel-width`
+ * directly on the DOM detaches the panel edge from both the grid track and the
+ * drag handle, breaking horizontal resizing.
+ */
+export function isHostManagedRightbar(mountEl: HTMLElement): boolean {
+  const doc = mountEl.ownerDocument;
+  let cur: HTMLElement | null = mountEl;
+  for (let depth = 0; cur && depth < 16 && cur !== doc?.body && cur !== doc?.documentElement; depth++) {
+    if (
+      typeof cur.hasAttribute === 'function' &&
+      (cur.hasAttribute('data-sidebar-right-panel') ||
+        cur.hasAttribute('data-rightbar-col') ||
+        cur.hasAttribute('data-dockkit-host') ||
+        cur.hasAttribute('data-dockkit-float') ||
+        cur.hasAttribute('data-dockkit-pane'))
+    ) {
+      return true;
+    }
+    const panelWidthVar = cur.style?.getPropertyValue?.('--dsh-sidebar-right-panel-width')?.trim();
+    if (panelWidthVar) {
+      return true;
+    }
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
 function findMatchingInlineCssVar(
   el: HTMLElement,
   paneWidth: number,
@@ -49,6 +86,7 @@ function findMatchingInlineCssVar(
   for (let i = 0; i < style.length; i++) {
     const prop = style.item(i);
     if (!prop.startsWith('--')) continue;
+    if (isHostManagedCssVar(prop)) continue;
     if (!/(right|sidebar|panel|aside|pane|width)/i.test(prop)) continue;
     const val = style.getPropertyValue(prop).trim();
     if (!val.endsWith('px')) continue;
@@ -147,6 +185,12 @@ export class SidebarWidthSyncController {
   }
 
   attach(mountEl: HTMLElement, sidebarRightApi?: SidebarRightWidthApiLike): () => void {
+    // DSH 0.4+ AppFrame natively shares, persists, and resizes rightbar width globally.
+    // Mutating its inline CSS custom properties desyncs the panel from the grid track and DragHandle.
+    if (isHostManagedRightbar(mountEl)) {
+      return () => {};
+    }
+
     const doc = mountEl.ownerDocument;
     const win = doc.defaultView ?? globalThis;
     const attachedAt = Date.now();
@@ -160,7 +204,7 @@ export class SidebarWidthSyncController {
     const timers: ReturnType<typeof setTimeout>[] = [];
 
     const applyWidth = (rawWidth: number): void => {
-      if (isDragging || !mountEl.isConnected) return;
+      if (isDragging || !mountEl.isConnected || isHostManagedRightbar(mountEl)) return;
       const targetW = clampSidebarWidth(rawWidth, doc);
       const currentW = mountEl.clientWidth;
       if (currentW > 0 && Math.abs(currentW - targetW) <= 2) {
@@ -239,7 +283,7 @@ export class SidebarWidthSyncController {
 
     // Sync initial width in rAF (non-blocking during React commit); skip DOM ancestor walk if already synced
     const runInitialSync = () => {
-      if (!mountEl.isConnected) return;
+      if (!mountEl.isConnected || isHostManagedRightbar(mountEl)) return;
       const w = mountEl.clientWidth;
       if (w < 120) return;
       if (this.sharedWidthPx !== null) {

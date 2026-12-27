@@ -321,7 +321,7 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
       #19232b 8px, #19232b 9px,
       #070a0d 9px, #070a0d 24px
     );
-  border-right: 1px solid #151e26; z-index: 40;
+  border-right: 1px solid #151e26; z-index: 40; pointer-events: none;
 }
 
 .m-editorial-head {
