@@ -1,6 +1,6 @@
 {
   "name": "dsh-cortex-cv",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "DSHCortexCV — CORTEX.CV 图状会话插件工程与提示词全生命周期治理基线",
