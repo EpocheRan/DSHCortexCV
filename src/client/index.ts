@@ -334,7 +334,12 @@ async function archiveHostSessions(
 
 async function checkHostSessionAlive(
   targetSessionId: string,
-): Promise<{ readonly alive: boolean; readonly snapshot?: HostGraphSnapshot }> {
+): Promise<{
+  readonly alive: boolean;
+  readonly sessionId?: string;
+  readonly reason?: 'archived' | 'missing';
+  readonly snapshot?: HostGraphSnapshot;
+}> {
   if (!targetSessionId || targetSessionId.startsWith('sess-')) {
     return { alive: true };
   }
@@ -354,11 +359,21 @@ async function checkHostSessionAlive(
     const data = (await res.json()) as {
       ok?: boolean;
       alive?: boolean;
+      sessionId?: string;
+      reason?: string;
       snapshot?: HostGraphSnapshot;
     };
-    if (data.ok && data.alive === false) {
+    if (data.ok) {
+      const sessionId =
+        typeof data.sessionId === 'string' && data.sessionId.trim().length > 0
+          ? data.sessionId
+          : undefined;
+      const reason =
+        data.reason === 'archived' || data.reason === 'missing' ? data.reason : undefined;
       return {
-        alive: false,
+        alive: data.alive !== false,
+        ...(sessionId ? { sessionId } : {}),
+        ...(reason ? { reason } : {}),
         ...(data.snapshot ? { snapshot: data.snapshot } : {}),
       };
     }
@@ -1273,7 +1288,7 @@ export function apply(ctx: DshClientContextLike): void {
 
     const parentCluster = store.getCluster(sourceParent.cluster);
     if (parentCluster?.signalLost) {
-      showFloatingNotice(hostDoc, 'SIGNAL LOST // 根会话已删除，当前扇区仅支持只读检视');
+      showFloatingNotice(hostDoc, 'SIGNAL LOST // 根会话已归档或删除，当前扇区仅支持只读检视');
       return;
     }
 
@@ -1291,7 +1306,7 @@ export function apply(ctx: DshClientContextLike): void {
         }
       } else {
         openCortexSidebar();
-        showFloatingNotice(hostDoc, 'SIGNAL LOST // 目标扇区根会话已删除，无法返回原会话');
+        showFloatingNotice(hostDoc, 'SIGNAL LOST // 目标扇区根会话已归档或删除，无法返回原会话');
       }
       return;
     }
@@ -1458,10 +1473,14 @@ export function apply(ctx: DshClientContextLike): void {
           mode: 'sidebar-panel',
           onVerifySessionAlive: async (targetSessionId) => {
             const res = await checkHostSessionAlive(targetSessionId);
-            if (!res.alive && res.snapshot) {
+            if (res.snapshot) {
               store.hydrate(res.snapshot.graph, res.snapshot.transcripts);
             }
-            return res.alive;
+            return {
+              alive: res.alive,
+              ...(res.sessionId ? { sessionId: res.sessionId } : {}),
+              ...(res.reason ? { reason: res.reason } : {}),
+            };
           },
           onHostSessionSwitch: switchHostSession,
           onArchiveSessions: (sessionIds) => {

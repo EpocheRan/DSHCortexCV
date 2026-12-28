@@ -34,6 +34,25 @@ export interface CreateChildSessionParams {
   readonly workspacePath?: string;
 }
 
+export interface EnsureSideChildSessionParams {
+  readonly sessionId: string;
+  readonly rootSessionId: string;
+  readonly title: string;
+  readonly workspacePath?: string;
+}
+
+export interface EnsuredSideChildSession {
+  /** The session that now owns the child's conversation (a new side fork when `migrated`). */
+  readonly sessionId: string;
+  /** Whether a legacy child was re-forked with proper side metadata. */
+  readonly migrated: boolean;
+  /**
+   * Whether the session can safely be (re)exposed as a live graph child.
+   * False when the session is missing or a legacy migration failed.
+   */
+  readonly healthy: boolean;
+}
+
 export interface CordisDshHostAdapterOptions {
   readonly dataDir?: string;
   readonly legacyWorkspaceSources?: () =>
@@ -57,9 +76,10 @@ export interface DshSessionHostAdapter {
   ): Promise<void>;
   persistGraphOnly(graph: WorkspaceGraph): Promise<void>;
   backupGraph?(graph: WorkspaceGraph): Promise<void>;
-  checkSessionAlive?(
+  checkSessionAlive(
     sessionId: string,
   ): Promise<{ readonly alive: boolean; readonly reason?: 'archived' | 'missing' }>;
+  ensureSideChildSession(params: EnsureSideChildSessionParams): Promise<EnsuredSideChildSession>;
   createChildSession(params: CreateChildSessionParams): Promise<{ sessionId: string }>;
   switchSession(sessionId: string): Promise<void>;
   archiveSessions(sessionIds: readonly string[]): Promise<string[]>;
@@ -80,7 +100,10 @@ export interface CordisHostContextLike {
 interface DshSessionControllerLike {
   forkSession?(
     sessionId: string,
-    plan: (source: { readonly events?: readonly { readonly seq?: number }[] }) => {
+    plan: (source: {
+      readonly events?: readonly { readonly seq?: number }[];
+      readonly persistedEventCount?: number;
+    }) => {
       readonly cut:
         | { readonly kind: 'exact'; readonly seq: number }
         | { readonly kind: 'latest-completed-turn' }
@@ -129,7 +152,16 @@ interface DshWorkspaceRegistryLike {
 interface DshSessionsServiceLike {
   create?(options: { title?: string; cwd?: string }): Promise<{ id?: string } | string> | { id?: string } | string;
   select?(sessionId: string): Promise<void> | void;
-  get?(sessionId: string): { header?: { cwd?: string } } | undefined;
+  get?(sessionId: string):
+    | {
+        title?: string;
+        header?: {
+          cwd?: string;
+          origin?: string;
+          parentSession?: string;
+        };
+      }
+    | undefined;
 }
 
 interface DshLlmStreamChunkLike {
@@ -323,6 +355,10 @@ export class LocalFallbackHostAdapter implements DshSessionHostAdapter {
     return { alive: true };
   }
 
+  async ensureSideChildSession(params: EnsureSideChildSessionParams): Promise<EnsuredSideChildSession> {
+    return { sessionId: params.sessionId, migrated: false, healthy: true };
+  }
+
   async createChildSession(params: CreateChildSessionParams): Promise<{ sessionId: string }> {
     const slug = params.title.slice(0, 12).replace(/\s+/g, '-');
     const sessionId = `sess-local-${this.sessionSeq++}-${Date.now()}-${slug}`;
@@ -450,22 +486,8 @@ export class CordisDshHostAdapter extends LocalFallbackHostAdapter {
       return { alive: true };
     }
 
-    const registry = this.getWorkspaceRegistry();
-    if (registry) {
-      try {
-        if (typeof registry.isSessionArchived === 'function' && registry.isSessionArchived(sessionId)) {
-          return { alive: false, reason: 'archived' };
-        }
-        const archivedIds = registry.archivedSessionIds;
-        if (archivedIds instanceof Set && archivedIds.has(sessionId)) {
-          return { alive: false, reason: 'archived' };
-        }
-        if (Array.isArray(archivedIds) && archivedIds.includes(sessionId)) {
-          return { alive: false, reason: 'archived' };
-        }
-      } catch {
-        // Continue checking fallback sources
-      }
+    if (this.isRegistryArchived(sessionId)) {
+      return { alive: false, reason: 'archived' };
     }
 
     if (!this.dataDir) {
@@ -501,6 +523,173 @@ export class CordisDshHostAdapter extends LocalFallbackHostAdapter {
     }
 
     return { alive: true };
+  }
+
+  /**
+   * Make sure a graph child is backed by a proper DSH side session under its sector root.
+   *
+   * Sessions created by the pre-DSH-0.4 adapter path carry no `origin: 'side'` /
+   * `parentSession` header fields, so DSH lists them as ordinary conversations after a
+   * restart. Such sessions are re-forked with proper metadata (keeping their history),
+   * the graph is remapped by the caller, and the legacy session is archived.
+   */
+  override async ensureSideChildSession(
+    params: EnsureSideChildSessionParams,
+  ): Promise<EnsuredSideChildSession> {
+    const { sessionId, rootSessionId } = params;
+    if (!sessionId || sessionId.startsWith('sess-')) {
+      return { sessionId, migrated: false, healthy: true };
+    }
+
+    const lookup = this.findWorkspaceSessionHeader(sessionId);
+    if (!lookup.supported) {
+      // No workspace header API available (local/fallback hosts): preserve legacy behavior.
+      return { sessionId, migrated: false, healthy: true };
+    }
+
+    let header = lookup.header;
+    if (!header) {
+      // A live session may exist outside the workspace index; its header still classifies it.
+      try {
+        header = this.getSessionsService()?.get?.(sessionId)?.header;
+      } catch {
+        header = undefined;
+      }
+    }
+    if (!header) {
+      return { sessionId, migrated: false, healthy: false };
+    }
+    if (header.origin === 'side' && header.parentSession === rootSessionId) {
+      return { sessionId, migrated: false, healthy: true };
+    }
+
+    const migratedId = await this.migrateLegacyChildSession(params);
+    if (migratedId) {
+      return { sessionId: migratedId, migrated: true, healthy: true };
+    }
+    return { sessionId, migrated: false, healthy: false };
+  }
+
+  private isRegistryArchived(sessionId: string): boolean {
+    const registry = this.getWorkspaceRegistry();
+    if (!registry) return false;
+    try {
+      if (typeof registry.isSessionArchived === 'function' && registry.isSessionArchived(sessionId)) {
+        return true;
+      }
+      const archivedIds = registry.archivedSessionIds;
+      if (archivedIds instanceof Set && archivedIds.has(sessionId)) return true;
+      if (Array.isArray(archivedIds) && archivedIds.includes(sessionId)) return true;
+    } catch {
+      // Continue with fallback sources
+    }
+    return false;
+  }
+
+  private findWorkspaceSessionHeader(sessionId: string): {
+    readonly supported: boolean;
+    readonly header?: DshWorkspaceSessionHeaderLike;
+  } {
+    const registry = this.getWorkspaceRegistry();
+    if (!registry || typeof registry.list !== 'function') {
+      return { supported: false };
+    }
+    let supported = false;
+    try {
+      for (const ws of registry.list()) {
+        if (!ws || typeof ws.getSessionHeaders !== 'function') continue;
+        supported = true;
+        let headers: readonly DshWorkspaceSessionHeaderLike[];
+        try {
+          headers = ws.getSessionHeaders();
+        } catch {
+          continue;
+        }
+        const hit = headers.find((header) => header.id === sessionId);
+        if (hit) return { supported: true, header: hit };
+      }
+    } catch {
+      return { supported: false };
+    }
+    return { supported };
+  }
+
+  /**
+   * Re-fork a legacy graph child so its header carries `origin: 'side'` and
+   * `parentSession: <root>`. Falls back to unarchiving the source when needed,
+   * and restores the source's archived state if migration ultimately fails.
+   */
+  private async migrateLegacyChildSession(
+    params: EnsureSideChildSessionParams,
+  ): Promise<string | null> {
+    const ctrl = this.getSessionController();
+    if (typeof ctrl?.forkSession !== 'function') return null;
+    const wasArchived = this.isRegistryArchived(params.sessionId);
+    let temporarilyUnarchived = false;
+    let lastStoredSeq: number | undefined;
+
+    const attempt = async (
+      cutKind: 'latest-completed-turn' | 'exact',
+    ): Promise<string | undefined> => {
+      try {
+        const forked = await ctrl.forkSession!(params.sessionId, (source) => {
+          const events = source?.events ?? [];
+          const storedCount =
+            typeof source?.persistedEventCount === 'number'
+              ? Math.min(events.length, source.persistedEventCount)
+              : events.length;
+          const lastEvent = events[Math.max(0, storedCount - 1)];
+          if (typeof lastEvent?.seq === 'number' && Number.isFinite(lastEvent.seq)) {
+            lastStoredSeq = lastEvent.seq;
+          }
+          const cut =
+            cutKind === 'exact' && typeof lastStoredSeq === 'number'
+              ? ({ kind: 'exact', seq: lastStoredSeq } as const)
+              : ({ kind: 'latest-completed-turn' } as const);
+          return {
+            cut,
+            meta: { origin: 'side' as const, parentSession: params.rootSessionId },
+          };
+        });
+        return typeof forked?.sessionId === 'string' && forked.sessionId.length > 0
+          ? forked.sessionId
+          : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+
+    let createdId = await attempt('latest-completed-turn');
+    if (!createdId && wasArchived && !temporarilyUnarchived) {
+      // Archived sessions can still be forked on current DSH; if that fails, make the
+      // source available again briefly and retry before giving up.
+      const unarchived = await this.unarchiveSessions([params.sessionId]);
+      temporarilyUnarchived = unarchived.includes(params.sessionId);
+      if (temporarilyUnarchived) {
+        createdId = await attempt('latest-completed-turn');
+      }
+    }
+    if (!createdId && typeof lastStoredSeq === 'number') {
+      createdId = await attempt('exact');
+    }
+
+    if (!createdId) {
+      if (temporarilyUnarchived) {
+        await this.archiveSessions([params.sessionId]);
+      }
+      return null;
+    }
+
+    if (typeof ctrl.rename === 'function' && params.title.trim()) {
+      try {
+        await ctrl.rename({ sessionId: createdId, title: params.title.trim() });
+      } catch {
+        // Best-effort title pin
+      }
+    }
+    // The legacy child must not keep appearing as an ordinary conversation.
+    await this.archiveSessions([params.sessionId]);
+    return createdId;
   }
 
   private getSessionController(): DshSessionControllerLike | undefined {

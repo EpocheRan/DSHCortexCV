@@ -12,6 +12,11 @@ import { LocalVisorView } from './local-visor.js';
 import { MacroArrayView } from './macro-array.js';
 import { OpticalFieldEngine } from './optical-field.js';
 import { mountFluidSplitters, type SplitterController } from './shell-splitters.js';
+import {
+  formatSignalLostNotice,
+  normalizeSessionAliveResult,
+  type SessionAliveProbe,
+} from './session-probe.js';
 import { ensureCortexStylesInjected } from './styles.js';
 import { escapeHtml } from './svg-icons.js';
 
@@ -25,7 +30,7 @@ export interface CortexAppOptions {
     transcripts: Record<string, SessionTranscript>,
   ) => void;
   readonly onHostSessionSwitch?: (sessionId: string) => void;
-  readonly onVerifySessionAlive?: (sessionId: string) => Promise<boolean> | boolean;
+  readonly onVerifySessionAlive?: SessionAliveProbe;
   readonly onArchiveSessions?: (sessionIds: readonly string[]) => void;
   readonly onDeleteSector?: (clusterId: string) => void;
   readonly onPowerChange?: (enabled: boolean) => void;
@@ -211,7 +216,7 @@ export class CortexApp {
       ...(this.options.onVerifySessionAlive
         ? { onVerifySessionAlive: this.options.onVerifySessionAlive }
         : {}),
-      onTeleportClose: (nodeId) => {
+      onTeleportClose: (nodeId, resolvedSessionId) => {
         const prev = this.store.getActiveNodeOrNull();
         const res = this.store.teleportTo(nodeId);
         if (res.switchedCluster) {
@@ -222,14 +227,14 @@ export class CortexApp {
         if (!next) return;
         const cl = this.store.getCluster(next.cluster);
         if (!cl?.signalLost) {
-          this.options.onHostSessionSwitch?.(next.sessionId);
+          this.options.onHostSessionSwitch?.(resolvedSessionId ?? next.sessionId);
         }
         this.localVisor.render(true);
         this.localVisor.launchReticleTo(prev, next);
         this.renderWorkbenchChrome(true);
         this.showToast(
           cl?.signalLost
-            ? `SIGNAL LOST // 原会话已删除，无法跳转（【${next.id}】保留只读检视与笔记）`
+            ? formatSignalLostNotice(next.id)
             : `TELEPORTED // 已从星域迁入 【${next.id}】`,
           cl?.signalLost ? 'warn' : 'info',
         );
@@ -488,17 +493,15 @@ export class CortexApp {
       return;
     }
     void Promise.resolve(verify(sessionId))
-      .then((alive) => {
-        if (!alive) {
+      .then((result) => {
+        const probe = normalizeSessionAliveResult(result);
+        if (!probe.alive) {
           this.localVisor.render(true);
           if (this.macroArray.isOpen()) this.macroArray.render();
-          this.showToast(
-            `SIGNAL LOST // 原会话已删除，无法跳转（【${nodeLabel}】保留只读检视与笔记）`,
-            'warn',
-          );
+          this.showToast(formatSignalLostNotice(nodeLabel, probe.reason), 'warn');
           return;
         }
-        this.options.onHostSessionSwitch?.(sessionId);
+        this.options.onHostSessionSwitch?.(probe.sessionId ?? sessionId);
       })
       .catch(() => {
         this.options.onHostSessionSwitch?.(sessionId);
@@ -515,10 +518,7 @@ export class CortexApp {
     const next = this.store.getActiveNode();
     const cl = this.store.getCluster(next.cluster);
     if (cl?.signalLost) {
-      this.showToast(
-        `SIGNAL LOST // 原会话已删除，无法跳转（【${next.id}】保留只读检视与笔记）`,
-        'warn',
-      );
+      this.showToast(formatSignalLostNotice(next.id), 'warn');
     } else {
       this.switchHostSessionIfAlive(next.sessionId, next.id);
     }

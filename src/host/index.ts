@@ -101,6 +101,7 @@ export interface CortexHostController {
   checkSessionAlive(sessionId: string): Promise<{
     readonly alive: boolean;
     readonly reason?: 'archived' | 'missing';
+    readonly sessionId?: string;
     readonly snapshot?: HostGraphSnapshot;
   }>;
   sweepOrphanedChildSessions(): Promise<string[]>;
@@ -147,6 +148,9 @@ export function createCortexHostController(
   let storePromise: Promise<CortexStore> | null = null;
   let loadedStore: CortexStore | null = null;
   let startupSweepStarted = false;
+  let startupSweepPromise: Promise<string[]> | null = null;
+  // Old session id -> the side fork that now owns that graph node (legacy child migration)
+  const repairedSessionAliases = new Map<string, string>();
 
   const renderAnchorForStoreSession = (store: CortexStore, sessionId: string): string | null => {
     if (!sessionId || sessionId.startsWith('sess-')) return null;
@@ -201,12 +205,68 @@ export function createCortexHostController(
     return changed;
   };
 
+  const reconcileLiveChildSessions = async (store: CortexStore): Promise<{
+    changed: boolean;
+    unarchiveIds: string[];
+    repairedOldSessionIds: string[];
+  }> => {
+    let changed = false;
+    const unarchiveIds: string[] = [];
+    const repairedOldSessionIds: string[] = [];
+    const graph = store.getGraph();
+    for (const cluster of Object.values(graph.clusters)) {
+      if (cluster.signalLost) continue;
+      const rootNode = store.getNode(cluster.rootId);
+      if (!rootNode || !rootNode.sessionId || rootNode.sessionId.startsWith('sess-')) continue;
+      const childNodes = store
+        .getClusterNodes(cluster.id)
+        .filter((node) => !node.isRoot && node.sessionId && !node.sessionId.startsWith('sess-'));
+      for (const child of childNodes) {
+        let ensured;
+        try {
+          ensured = await adapter.ensureSideChildSession({
+            sessionId: child.sessionId,
+            rootSessionId: rootNode.sessionId,
+            title: child.id || child.title,
+            ...(cluster.workspacePath ? { workspacePath: cluster.workspacePath } : {}),
+          });
+        } catch {
+          continue;
+        }
+        if (ensured.migrated && ensured.sessionId !== child.sessionId) {
+          const oldSessionId = child.sessionId;
+          if (store.reassignNodeSessionId(oldSessionId, ensured.sessionId)) {
+            repairedSessionAliases.set(oldSessionId, ensured.sessionId);
+            repairedOldSessionIds.push(oldSessionId);
+            changed = true;
+          }
+        }
+        if (ensured.healthy) {
+          unarchiveIds.push(ensured.sessionId);
+        }
+      }
+    }
+    return { changed, unarchiveIds, repairedOldSessionIds };
+  };
+
   const runOrphanSweep = async (store: CortexStore): Promise<string[]> => {
     await reconcileArchivedRootSessions(store);
+    const reconciled = await reconcileLiveChildSessions(store);
+    if (reconciled.changed) {
+      const updated = store.getSnapshot();
+      await adapter.persistSnapshot(updated.graph, updated.transcripts).catch(() => undefined);
+      await Promise.all(
+        reconciled.repairedOldSessionIds.map((sid) =>
+          clearSessionConceptCache(sid, options.dataDir),
+        ),
+      );
+    }
+    if (reconciled.unarchiveIds.length > 0) {
+      await adapter.unarchiveSessions(reconciled.unarchiveIds);
+    }
     const graph = store.getGraph();
     const cortexRootSessionIds = new Set<string>();
     const liveGraphSessionIds = new Set<string>();
-    const liveActiveChildSessionIds: string[] = [];
     for (const node of graph.nodes) {
       if (!node.sessionId || node.sessionId.startsWith('sess-')) continue;
       liveGraphSessionIds.add(node.sessionId);
@@ -214,16 +274,9 @@ export function createCortexHostController(
         if (!graph.clusters[node.cluster]?.signalLost) {
           cortexRootSessionIds.add(node.sessionId);
         }
-      } else if (!graph.clusters[node.cluster]?.signalLost) {
-        liveActiveChildSessionIds.push(node.sessionId);
       }
     }
     if (cortexRootSessionIds.size === 0) return [];
-    // Ensure all live non-signalLost child sessions in graph.json are unarchived in DSH
-    // (idempotent no-op when already unarchived; repairs restored/reconstructed graphs).
-    if (liveActiveChildSessionIds.length > 0) {
-      await adapter.unarchiveSessions(liveActiveChildSessionIds);
-    }
     const archived = await adapter.sweepOrphanedChildSessions(
       cortexRootSessionIds,
       liveGraphSessionIds,
@@ -242,12 +295,20 @@ export function createCortexHostController(
         loadedStore = store;
         if (!startupSweepStarted) {
           startupSweepStarted = true;
-          void runOrphanSweep(store).catch(() => undefined);
+          startupSweepPromise = runOrphanSweep(store).catch(() => []);
         }
         return store;
       });
     }
     return storePromise;
+  };
+
+  const awaitStartupSweep = async (): Promise<CortexStore> => {
+    const store = await ensureStore();
+    if (startupSweepPromise) {
+      await startupSweepPromise.catch(() => []);
+    }
+    return store;
   };
 
   const buildSnapshot = (store: CortexStore): HostGraphSnapshot => {
@@ -383,7 +444,7 @@ export function createCortexHostController(
     },
 
     async getSnapshot(sessionMeta): Promise<HostGraphSnapshot> {
-      const store = await ensureStore();
+      const store = await awaitStartupSweep();
       await reconcileArchivedRootSessions(store);
       // Never passively auto-create sectors for ordinary sessions; only focus if already cortexified.
       if (sessionMeta?.sessionId) {
@@ -477,60 +538,129 @@ export function createCortexHostController(
       if (!sessionId || sessionId.startsWith('sess-')) {
         return { alive: true };
       }
-      const status =
-        typeof adapter.checkSessionAlive === 'function'
-          ? await adapter.checkSessionAlive(sessionId)
-          : { alive: true as const };
+      const store = await awaitStartupSweep();
+      let effectiveSessionId = repairedSessionAliases.get(sessionId) ?? sessionId;
+      let resolvedSessionId = effectiveSessionId;
+      let status = await adapter.checkSessionAlive(effectiveSessionId);
       if (status.alive) {
-        return { alive: true };
+        return {
+          alive: true,
+          sessionId: effectiveSessionId,
+          ...(effectiveSessionId !== sessionId ? { snapshot: buildSnapshot(store) } : {}),
+        };
       }
-      const store = await ensureStore();
+
       let mutated = false;
-      const node = store.getNodeBySessionId(sessionId);
+      let finalStatus: { readonly alive: boolean; readonly reason?: 'archived' | 'missing' } = status;
+      const node = store.getNodeBySessionId(effectiveSessionId);
       if (node) {
         const cl = store.getCluster(node.cluster);
         const rootNode = cl ? store.getNode(cl.rootId) : undefined;
         if (node.isRoot) {
-          const hit = store.markSectorSignalLostByRootSession(sessionId);
-          if (hit) {
-            mutated = true;
-            if (hit.childSessionIds.length > 0) {
-              await adapter.archiveSessions(hit.childSessionIds).catch(() => undefined);
+          if (!cl?.signalLost) {
+            const hit = store.markSectorSignalLostByRootSession(effectiveSessionId);
+            if (hit) {
+              mutated = true;
+              if (hit.childSessionIds.length > 0) {
+                await adapter.archiveSessions(hit.childSessionIds).catch(() => undefined);
+              }
             }
           }
-        } else if (rootNode && !cl?.signalLost && typeof adapter.checkSessionAlive === 'function') {
+        } else if (rootNode && cl && !cl.signalLost) {
           const rootStatus = await adapter.checkSessionAlive(rootNode.sessionId).catch(() => ({
             alive: true,
           }));
           if (!rootStatus.alive) {
-            const hit = store.markSectorSignalLostByRootSession(rootNode.sessionId);
-            if (hit) mutated = true;
+            if (!cl.signalLost) {
+              const hit = store.markSectorSignalLostByRootSession(rootNode.sessionId);
+              if (hit) mutated = true;
+            }
+          } else {
+            let ensured;
+            try {
+              ensured = await adapter.ensureSideChildSession({
+                sessionId: effectiveSessionId,
+                rootSessionId: rootNode.sessionId,
+                title: node.id || node.title,
+                ...(cl.workspacePath ? { workspacePath: cl.workspacePath } : {}),
+              });
+            } catch {
+              ensured = undefined;
+            }
+            if (ensured) {
+              let migratedAway = false;
+              if (ensured.migrated && ensured.sessionId !== effectiveSessionId) {
+                migratedAway = true;
+                const oldSessionId = effectiveSessionId;
+                if (store.reassignNodeSessionId(oldSessionId, ensured.sessionId)) {
+                  repairedSessionAliases.set(oldSessionId, ensured.sessionId);
+                  repairedSessionAliases.set(sessionId, ensured.sessionId);
+                  effectiveSessionId = ensured.sessionId;
+                  resolvedSessionId = ensured.sessionId;
+                  mutated = true;
+                  migratedAway = false;
+                  await clearSessionConceptCache(oldSessionId, options.dataDir).catch(() => false);
+                }
+              }
+              finalStatus = await adapter.checkSessionAlive(resolvedSessionId);
+              if (!finalStatus.alive && ensured.healthy && !migratedAway) {
+                // A live sector's child was archived individually. Archival is reversible;
+                // restore it instead of claiming the original session was deleted.
+                const unarchived = await adapter
+                  .unarchiveSessions([resolvedSessionId])
+                  .catch((): string[] => []);
+                if (unarchived.includes(resolvedSessionId)) {
+                  finalStatus = { alive: true };
+                } else {
+                  finalStatus = await adapter.checkSessionAlive(resolvedSessionId);
+                }
+              }
+              if (finalStatus.alive) {
+                if (mutated) {
+                  const updated = store.getSnapshot();
+                  await adapter
+                    .persistSnapshot(updated.graph, updated.transcripts)
+                    .catch(() => undefined);
+                  return {
+                    alive: true,
+                    sessionId: resolvedSessionId,
+                    snapshot: buildSnapshot(store),
+                  };
+                }
+                return {
+                  alive: true,
+                  sessionId: resolvedSessionId,
+                  ...(resolvedSessionId !== sessionId ? { snapshot: buildSnapshot(store) } : {}),
+                };
+              }
+            }
           }
         }
       }
       if (mutated) {
         const updated = store.getSnapshot();
-        await adapter.persistGraphOnly(updated.graph).catch(() => undefined);
+        await adapter.persistSnapshot(updated.graph, updated.transcripts).catch(() => undefined);
         return {
           alive: false,
-          ...(status.reason ? { reason: status.reason } : {}),
+          ...(finalStatus.reason ? { reason: finalStatus.reason } : {}),
+          ...(resolvedSessionId !== sessionId ? { sessionId: resolvedSessionId } : {}),
           snapshot: buildSnapshot(store),
         };
       }
       return {
         alive: false,
-        ...(status.reason ? { reason: status.reason } : {}),
+        ...(finalStatus.reason ? { reason: finalStatus.reason } : {}),
+        ...(resolvedSessionId !== sessionId ? { sessionId: resolvedSessionId } : {}),
       };
     },
 
     async sweepOrphanedChildSessions() {
-      startupSweepStarted = true;
-      const store = await ensureStore();
+      const store = await awaitStartupSweep();
       return runOrphanSweep(store);
     },
 
     async handleExternalSessionArchived(sessionId) {
-      const store = await ensureStore();
+      const store = await awaitStartupSweep();
       const hit = store.markSectorSignalLostByRootSession(sessionId);
       if (!hit) {
         return { archivedChildSessionIds: [] };
@@ -1070,6 +1200,7 @@ export function apply(
                   ok: true,
                   alive: result.alive,
                   ...(result.reason ? { reason: result.reason } : {}),
+                  ...(result.sessionId ? { sessionId: result.sessionId } : {}),
                   ...(result.snapshot ? { snapshot: shapeSnap(result.snapshot) } : {}),
                 });
               }

@@ -11,6 +11,11 @@ import {
 import type { CortexStore } from '../core/store.js';
 import { clusterHasBridge, getClusterBridgePartners } from '../core/wafer.js';
 import type { GlobalOpticSource } from './optical-field.js';
+import {
+  formatSignalLostNotice,
+  normalizeSessionAliveResult,
+  type SessionAliveProbe,
+} from './session-probe.js';
 import { bridgeIconHtml, bridgeIconSvgShapes, escapeHtml } from './svg-icons.js';
 
 export const MACRO_BEACON_LOD_THRESHOLD = 0.52;
@@ -20,8 +25,8 @@ export function isMacroBeaconMode(k: number): boolean {
 }
 
 export interface MacroArrayCallbacks {
-  readonly onTeleportClose: (nodeId: string) => void;
-  readonly onVerifySessionAlive?: (sessionId: string) => Promise<boolean> | boolean;
+  readonly onTeleportClose: (nodeId: string, resolvedSessionId?: string) => void;
+  readonly onVerifySessionAlive?: SessionAliveProbe;
   readonly onDeleteSector?: (clusterId: string) => void;
   readonly onToast: (msg: string, tone?: 'info' | 'warn') => void;
   readonly onInteract: () => void;
@@ -871,7 +876,7 @@ export class MacroArrayView implements GlobalOpticSource {
 
         parts.push(`
           <g class="gl-sector-g" data-cid="${escapeHtml(cl.id)}" opacity="${dimOp}">
-            <g data-interactive="1" data-gl-fold="${escapeHtml(cl.id)}" data-probe="CASSETTE [${escapeHtml(cl.code)} ${escapeHtml(cl.shortName)}]${isSignalLost ? ' · SIGNAL LOST (根会话已删除)' : ''} · 点击解封展开内部 ${cNodes.length} 个节点" style="cursor:pointer;">
+            <g data-interactive="1" data-gl-fold="${escapeHtml(cl.id)}" data-probe="CASSETTE [${escapeHtml(cl.code)} ${escapeHtml(cl.shortName)}]${isSignalLost ? ' · SIGNAL LOST (根会话已归档或删除)' : ''} · 点击解封展开内部 ${cNodes.length} 个节点" style="cursor:pointer;">
               <rect x="${x0.toFixed(1)}" y="${y0.toFixed(1)}" width="${w}" height="${h}" fill="${isSignalLost ? '#16090d' : '#091017'}" stroke="${borderCol}" stroke-width="${isCurCluster || isSignalLost ? 2 : 1.2}" ${isSignalLost ? 'stroke-dasharray="8 3"' : ''}/>
               <rect x="${x0.toFixed(1)}" y="${y0.toFixed(1)}" width="4" height="${h}" fill="${borderCol}"/>
               <text x="${(x0 + 11).toFixed(1)}" y="${(y0 + 17).toFixed(1)}" font-family="JetBrains Mono, monospace" font-size="9" font-weight="900" fill="${isSignalLost ? '#ff334b' : isCurCluster ? '#c8ff00' : '#e8ece6'}">${escapeHtml(cl.code)} // ${isSignalLost ? 'SIGNAL LOST' : escapeHtml(cl.enTag)}</text>
@@ -880,7 +885,7 @@ export class MacroArrayView implements GlobalOpticSource {
               ${
                 beaconMode
                   ? ''
-                  : `<text x="${(x0 + 11).toFixed(1)}" y="${(y0 + 56).toFixed(1)}" font-family="JetBrains Mono, monospace" font-size="8.2" fill="${isSignalLost ? '#ff6b7d' : '#8297a8'}">${isSignalLost ? '丢失信号 · 根会话已删除，无法返回' : `ORIGIN: ${escapeHtml(cl.rootId)}`}</text>`
+                  : `<text x="${(x0 + 11).toFixed(1)}" y="${(y0 + 56).toFixed(1)}" font-family="JetBrains Mono, monospace" font-size="8.2" fill="${isSignalLost ? '#ff6b7d' : '#8297a8'}">${isSignalLost ? '丢失信号 · 根会话已归档或删除，无法返回' : `ORIGIN: ${escapeHtml(cl.rootId)}`}</text>`
               }
               ${
                 brCnt > 0
@@ -1086,7 +1091,7 @@ export class MacroArrayView implements GlobalOpticSource {
     }
     if (cardEl) {
       const primaryBtn = isSignalLost
-        ? `<span class="gls-signal-lost-pill mono">SIGNAL LOST · 根会话已删，无法返回</span>`
+        ? `<span class="gls-signal-lost-pill mono">SIGNAL LOST · 根会话已归档或删除，无法返回</span>`
         : `<button type="button" class="gls-teleport-btn mono" data-gl-act="teleport">迁入此独立会话 ↗</button>`;
       const deleteBtn = `<button type="button" class="gls-del-btn mono" data-gl-del-req="${escapeHtml(cl.id)}">删除此区</button>`;
 
@@ -1316,7 +1321,7 @@ export class MacroArrayView implements GlobalOpticSource {
       this.syncSelectedNodeHighlight();
       this.renderInspector();
       this.callbacks.onToast(
-        `SIGNAL LOST // 原会话已删除，无法跳转（【${node.id}】保留只读检视与笔记）`,
+        formatSignalLostNotice(node.id),
         'warn',
       );
       return;
@@ -1331,19 +1336,17 @@ export class MacroArrayView implements GlobalOpticSource {
 
     const seq = ++this.teleportVerifySeq;
     void Promise.resolve(verify(node.sessionId))
-      .then((alive) => {
+      .then((result) => {
         if (seq !== this.teleportVerifySeq || !this.isOpen()) return;
-        if (!alive) {
+        const probe = normalizeSessionAliveResult(result);
+        if (!probe.alive) {
           this.selectedNodeId = nid;
           this.render();
-          this.callbacks.onToast(
-            `SIGNAL LOST // 原会话已删除，无法跳转（【${node.id}】保留只读检视与笔记）`,
-            'warn',
-          );
+          this.callbacks.onToast(formatSignalLostNotice(node.id, probe.reason), 'warn');
           return;
         }
         this.close();
-        this.callbacks.onTeleportClose(nid);
+        this.callbacks.onTeleportClose(nid, probe.sessionId);
       })
       .catch(() => {
         if (seq !== this.teleportVerifySeq || !this.isOpen()) return;

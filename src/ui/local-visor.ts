@@ -974,7 +974,7 @@ export class LocalVisorView {
           <div class="topology-outline mono"></div>
 
           <div class="signal-lost-banner mono">
-            <span>SIGNAL LOST // 根会话已删除 · 信号丢失 — 过去会话无法返回（图谱节点只读留存）</span>
+            <span>SIGNAL LOST // 根会话已归档或删除 · 信号丢失 — 过去会话无法返回（图谱节点只读留存）</span>
           </div>
 
           <div class="link-mode-banner mono">MANUAL_LINK // 点击目标节点建立连线（ESC 取消）</div>
@@ -1365,7 +1365,7 @@ export class LocalVisorView {
     this.callbacks.onNodeActivated?.(targetNode.id, prevNode?.id ?? null);
     if (cl?.signalLost) {
       this.callbacks.onToast(
-        `SIGNAL LOST // [${cl.code}] 根会话已删除，过去会话无法返回（只读检视 【${targetNode.id}】）`,
+        `SIGNAL LOST // [${cl.code}] 根会话已归档或删除，过去会话无法返回（只读检视 【${targetNode.id}】）`,
       );
     } else {
       this.callbacks.onToast(`SWITCHED // 已切入 [${cl?.code ?? targetNode.cluster}] 【${targetNode.id}】`);
@@ -2021,7 +2021,7 @@ export class LocalVisorView {
     if (codeEl) codeEl.textContent = `[${cur.code}]`;
     if (subEl) {
       subEl.textContent = cl?.signalLost
-        ? `L${metrics.depth} · 根会话已删除 · 过去会话无法返回（只读拓扑）`
+        ? `L${metrics.depth} · 根会话已归档或删除 · 过去会话无法返回（只读拓扑）`
         : `L${metrics.depth} · ${cur.userTurns}轮(${metrics.messageCount}条) · 下级:${metrics.childrenCount} · 跨区:${metrics.crossCount}`;
     }
     if (badgeEl) {

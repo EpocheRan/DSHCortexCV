@@ -25,6 +25,7 @@ import {
   resolveResponsiveTier,
   saveGlobalGraph,
 } from '../dist/index.js';
+import { formatSignalLostNotice } from '../dist/ui/session-probe.js';
 
 test('Stage 1: seed workspace satisfies WorkspaceGraph TypeBox contract & ORIGIN convergence', () => {
   const { graph, transcripts } = createSeedWorkspace('test-ws');
@@ -409,7 +410,7 @@ test('Stage 1: orphan side-child sweep archives stale CORTEX forks without touch
   }
 });
 
-test('Stage 1: checkSessionAlive detects archived sessions and reconciles offline-deleted root sectors to signalLost without unarchiving children', async () => {
+test('Stage 1: checkSessionAlive restores a live sector child archived alone, reconciles offline-deleted roots to signalLost, and never unarchives dead-root children', async () => {
   const tmpWs = await fs.mkdtemp(path.join(os.tmpdir(), 'cortex-cv-dead-sess-'));
   const tmpDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cortex-cv-dead-data-'));
   try {
@@ -458,18 +459,22 @@ test('Stage 1: checkSessionAlive detects archived sessions and reconciles offlin
     archivedSet.add('dsh-child-horizon');
     archivedSet.add('dsh-child-flx');
 
-    // 1. Live root returns alive=true; deleted child returns alive=false without marking live sector signalLost
+    // 1. Live root returns alive=true; an individually archived child of a live root is restored instead of
+    //    being reported as deleted, and the live sector stays signalLost=false.
     const liveRes = await ctrl.checkSessionAlive('dsh-root-live');
     assert.equal(liveRes.alive, true);
-    const deadChildRes = await ctrl.checkSessionAlive('dsh-child-flx');
-    assert.equal(deadChildRes.alive, false);
-    assert.equal(deadChildRes.reason, 'archived');
+    const restoredChildRes = await ctrl.checkSessionAlive('dsh-child-flx');
+    assert.equal(restoredChildRes.alive, true);
+    assert.equal(restoredChildRes.sessionId, 'dsh-child-flx');
+    assert.equal(archivedSet.has('dsh-child-flx'), false);
+    assert.equal(unarchivedCalls.includes('dsh-child-flx'), true);
 
     // 2. Cold controller load reconciles offline-deleted 黑洞 root -> signalLost=true and NEVER unarchives its child
     const coldCtrl = createCortexHostController(
       new CordisDshHostAdapter(mockCtx, tmpWs, { dataDir: tmpDataDir }),
       { dataDir: tmpDataDir },
     );
+    await coldCtrl.sweepOrphanedChildSessions();
     const snap = await coldCtrl.getSnapshot();
     const deadCluster = Object.values(snap.graph.clusters).find((c) => c.shortName === '黑洞');
     const liveCluster = Object.values(snap.graph.clusters).find((c) => c.shortName === '热玛吉');
@@ -542,4 +547,211 @@ test('Stage 1: DSH 0.4 createChildSession uses Host sessionController.forkSessio
     await fs.rm(tmpWs, { recursive: true, force: true });
     await fs.rm(tmpDataDir, { recursive: true, force: true });
   }
+});
+
+test('Stage 1: startup migration re-forks legacy graph children as side conversations and remaps graph and transcripts', async () => {
+  const tmpWs = await fs.mkdtemp(path.join(os.tmpdir(), 'cortex-cv-legacy-side-ws-'));
+  const tmpDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cortex-cv-legacy-side-data-'));
+  try {
+    const rootId = 'dsh-root-legacy';
+    const legacyId = 'dsh-legacy-child';
+    const healthyId = 'dsh-healthy-side';
+    const migratedId = 'dsh-migrated-side-1';
+    const archivedSet = new Set([legacyId]);
+    const archivedCalls = [];
+    const unarchivedCalls = [];
+    const forkCalls = [];
+    const renamedCalls = [];
+    const workspaceEntity = {
+      id: 'ws-legacy',
+      path: tmpWs,
+      getSessionHeaders() {
+        return [
+          { id: rootId },
+          // Historical DSH 0.4 fork created before meta support: no origin/parentSession
+          { id: legacyId },
+          { id: healthyId, origin: 'side', parentSession: rootId },
+        ];
+      },
+    };
+    const registry = {
+      archivedSessionIds: archivedSet,
+      list() {
+        return [workspaceEntity];
+      },
+      async resolveByPath(p) {
+        return p === tmpWs ? workspaceEntity : undefined;
+      },
+      async archiveSession(sid, options) {
+        archivedCalls.push({ sid, options });
+        archivedSet.add(sid);
+      },
+      async unarchiveSession(sid) {
+        unarchivedCalls.push(sid);
+        archivedSet.delete(sid);
+      },
+    };
+    const mockCtx = {
+      get(serviceName) {
+        if (serviceName === 'workspaceRegistry') return registry;
+        if (serviceName === 'sessionController') {
+          return {
+            async forkSession(sessionId, planFn) {
+              const plan = await planFn({
+                events: [{ seq: 0 }, { seq: 1 }, { seq: 2 }],
+                persistedEventCount: 3,
+              });
+              forkCalls.push({ sessionId, plan });
+              return { sessionId: migratedId };
+            },
+            async rename(req) {
+              renamedCalls.push(req);
+              return { ok: true };
+            },
+          };
+        }
+        return undefined;
+      },
+    };
+
+    const adapter = new CordisDshHostAdapter(mockCtx, tmpWs, { dataDir: tmpDataDir });
+    const ctrl = createCortexHostController(adapter, { dataDir: tmpDataDir });
+    await ctrl.cortexifySession({ sessionId: rootId, rootTerm: 'CI 校验' });
+    const legacySpawn = await ctrl.spawnChildNode({
+      term: '语义化版本',
+      spawnKind: '点词分化',
+      parentNodeId: 'CI 校验',
+      childSessionId: legacyId,
+    });
+    const healthySpawn = await ctrl.spawnChildNode({
+      term: '门禁',
+      spawnKind: '点词分化',
+      parentNodeId: 'CI 校验',
+      childSessionId: healthyId,
+    });
+    // The user already archived the legacy child to hide it from the DSH session list.
+    assert.equal(archivedSet.has(legacyId), true);
+
+    const coldCtrl = createCortexHostController(
+      new CordisDshHostAdapter(mockCtx, tmpWs, { dataDir: tmpDataDir }),
+      { dataDir: tmpDataDir },
+    );
+    await coldCtrl.sweepOrphanedChildSessions();
+    const snap = await coldCtrl.getSnapshot();
+
+    // Only the legacy child was re-forked; the healthy side child was left untouched.
+    assert.equal(forkCalls.length, 1);
+    assert.equal(forkCalls[0].sessionId, legacyId);
+    assert.deepEqual(forkCalls[0].plan.meta, { origin: 'side', parentSession: rootId });
+    assert.equal(forkCalls[0].plan.cut.kind, 'latest-completed-turn');
+    assert.equal(archivedSet.has(legacyId), true);
+    assert.equal(archivedCalls.some((c) => c.sid === legacyId), true);
+    assert.equal(unarchivedCalls.includes(legacyId), false);
+    assert.equal(renamedCalls.length, 1);
+    assert.equal(renamedCalls[0].sessionId, migratedId);
+    assert.equal(renamedCalls[0].title, legacySpawn.nodeId);
+
+    const legacyNode = snap.graph.nodes.find((n) => n.id === legacySpawn.nodeId);
+    const healthyNode = snap.graph.nodes.find((n) => n.id === healthySpawn.nodeId);
+    assert.equal(legacyNode?.sessionId, migratedId);
+    assert.equal(healthyNode?.sessionId, healthyId);
+    // Transcript cache follows the remapped node; legacy id is gone.
+    assert.equal(snap.transcripts[legacyId], undefined);
+    assert.equal(snap.transcripts[migratedId]?.sessionId, migratedId);
+    assert.equal(snap.transcripts[migratedId]?.messages.length > 0, true);
+
+    // A stale click carrying the old id resolves to the migrated session.
+    const resolved = await coldCtrl.checkSessionAlive(legacyId);
+    assert.equal(resolved.alive, true);
+    assert.equal(resolved.sessionId, migratedId);
+    assert.ok(resolved.snapshot);
+    assert.equal(
+      resolved.snapshot.graph.nodes.find((n) => n.id === legacySpawn.nodeId)?.sessionId,
+      migratedId,
+    );
+    const healthyRes = await coldCtrl.checkSessionAlive(healthyId);
+    assert.equal(healthyRes.alive, true);
+    assert.equal(healthyRes.sessionId, healthyId);
+  } finally {
+    await fs.rm(tmpWs, { recursive: true, force: true });
+    await fs.rm(tmpDataDir, { recursive: true, force: true });
+  }
+});
+
+test('Stage 1: legacy child migration unarchives an archived source when direct fork fails and re-archives it after success', async () => {
+  const tmpWs = await fs.mkdtemp(path.join(os.tmpdir(), 'cortex-cv-legacy-retry-ws-'));
+  const tmpDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cortex-cv-legacy-retry-data-'));
+  try {
+    const rootId = 'dsh-root-retry';
+    const legacyId = 'dsh-legacy-archived';
+    const migratedId = 'dsh-migrated-retry';
+    const archivedSet = new Set([legacyId]);
+    const unarchivedCalls = [];
+    const forkAttempts = [];
+    const workspaceEntity = {
+      id: 'ws-retry',
+      path: tmpWs,
+      getSessionHeaders() {
+        return [{ id: rootId }, { id: legacyId }];
+      },
+    };
+    const registry = {
+      archivedSessionIds: archivedSet,
+      list() {
+        return [workspaceEntity];
+      },
+      async archiveSession(sid) {
+        archivedSet.add(sid);
+      },
+      async unarchiveSession(sid) {
+        unarchivedCalls.push(sid);
+        archivedSet.delete(sid);
+      },
+    };
+    const mockCtx = {
+      get(serviceName) {
+        if (serviceName === 'workspaceRegistry') return registry;
+        if (serviceName === 'sessionController') {
+          return {
+            async forkSession(sessionId, planFn) {
+              // Simulate a DSH build that refuses to fork a still-archived source.
+              forkAttempts.push({ sessionId, archived: archivedSet.has(sessionId) });
+              if (archivedSet.has(sessionId)) throw new Error('source is archived');
+              const plan = await planFn({ events: [{ seq: 0 }, { seq: 1 }], persistedEventCount: 2 });
+              assert.deepEqual(plan.meta, { origin: 'side', parentSession: rootId });
+              return { sessionId: migratedId };
+            },
+          };
+        }
+        return undefined;
+      },
+    };
+    const adapter = new CordisDshHostAdapter(mockCtx, tmpWs, { dataDir: tmpDataDir });
+    const ensured = await adapter.ensureSideChildSession({
+      sessionId: legacyId,
+      rootSessionId: rootId,
+      title: '语义化版本',
+    });
+    assert.equal(ensured.migrated, true);
+    assert.equal(ensured.healthy, true);
+    assert.equal(ensured.sessionId, migratedId);
+    assert.deepEqual(forkAttempts, [
+      { sessionId: legacyId, archived: true },
+      { sessionId: legacyId, archived: false },
+    ]);
+    assert.deepEqual(unarchivedCalls, [legacyId]);
+    // The legacy conversation is retired again after the side fork succeeds.
+    assert.equal(archivedSet.has(legacyId), true);
+  } finally {
+    await fs.rm(tmpWs, { recursive: true, force: true });
+    await fs.rm(tmpDataDir, { recursive: true, force: true });
+  }
+});
+
+test('Stage 1: signal-lost notices distinguish archived sessions from deleted ones', () => {
+  assert.match(formatSignalLostNotice('语义化版本', 'archived'), /原会话已归档，无法跳转/);
+  assert.doesNotMatch(formatSignalLostNotice('语义化版本', 'archived'), /原会话已删除/);
+  assert.match(formatSignalLostNotice('语义化版本', 'missing'), /原会话已删除，无法跳转/);
+  assert.match(formatSignalLostNotice('语义化版本'), /原会话已归档或删除，无法跳转/);
+  assert.match(formatSignalLostNotice('语义化版本'), /【语义化版本】保留只读检视与笔记/);
 });

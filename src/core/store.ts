@@ -305,6 +305,30 @@ export class CortexStore {
     return this.sessionMapCache.get(sessionId);
   }
 
+  /**
+   * Point a graph node at a replacement DSH session and carry its cached transcript along.
+   * Used when a legacy graph child is re-forked as a proper side session under its root.
+   * @returns true when the old session id belonged to a node and the new id is free.
+   */
+  reassignNodeSessionId(oldSessionId: string, newSessionId: string): boolean {
+    if (!oldSessionId || !newSessionId || oldSessionId === newSessionId) return false;
+    const node = this.getNodeBySessionId(oldSessionId);
+    if (!node) return false;
+    const conflicting = this.getNodeBySessionId(newSessionId);
+    if (conflicting && conflicting !== node) return false;
+
+    node.sessionId = newSessionId;
+    const transcript = this.transcripts.get(oldSessionId);
+    this.transcripts.delete(oldSessionId);
+    this.transcripts.set(
+      newSessionId,
+      transcript ? { ...transcript, sessionId: newSessionId } : { sessionId: newSessionId, messages: [] },
+    );
+    this.invalidateDerivedCaches();
+    this.emit({ kind: 'hydrate', activeNodeId: this.graph.activeNodeId, affectedIds: [node.id] });
+    return true;
+  }
+
   renameNode(oldId: string, desiredName: string, fullTitle?: string): GraphNode | undefined {
     const node = this.getNode(oldId);
     if (!node) return undefined;
