@@ -28,7 +28,6 @@ import {
   resolveSessionConceptCachePath,
   runConceptExtractPrompt,
   saveMessageConceptsToCache,
-  saveWorkspaceGraph,
   segmentHighlightedText,
 } from '../dist/index.js';
 
@@ -382,8 +381,8 @@ test('Stage 3: host CORTEX settings persist and route semantic extraction to sel
       },
     };
 
-    const adapter = new CordisDshHostAdapter(mockCtx, tmpDir);
-    const ctrl = createCortexHostController(adapter, { settingsPath });
+    const adapter = new CordisDshHostAdapter(mockCtx, tmpDir, { dataDir: tmpDir });
+    const ctrl = createCortexHostController(adapter, { settingsPath, dataDir: tmpDir });
 
     // 1. Default settings expose live host catalog and follow-default mode
     const initial = await ctrl.getSettings();
@@ -541,7 +540,7 @@ test('Stage 3: ~/.dsh/cortex-cv/ directory auto-migrates legacy settings and sha
     assert.equal(fs.existsSync(path.join(dataDir, 'settings.json')), true);
 
     // 5. Host controller persists extracted concepts into shard and cleans shard on archiveSessions
-    const adapter = new CordisDshHostAdapter({ get: () => undefined }, tmpRoot);
+    const adapter = new CordisDshHostAdapter({ get: () => undefined }, tmpRoot, { dataDir });
     const ctrl = createCortexHostController(adapter, { dataDir });
     await ctrl.saveSettings({
       version: 1,
@@ -692,8 +691,14 @@ test('Stage 3: global unified graph merges multi-workspace sectors, remaps colli
   const tmpWsB = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-cv-ws-b-'));
   const tmpGlobalDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cortex-cv-global-'));
   try {
+    const writeLegacyFixture = (wsDir, payload) => {
+      const legacyDir = path.join(wsDir, '.dsh-knowledge');
+      fs.mkdirSync(legacyDir, { recursive: true });
+      fs.writeFileSync(path.join(legacyDir, 'graph.json'), JSON.stringify(payload, null, 2), 'utf8');
+    };
+
     // Workspace A: C-01 大型青贮牧场 (with note + colliding edge id e-004 + colliding child term 能量)
-    await saveWorkspaceGraph(tmpWsA, {
+    writeLegacyFixture(tmpWsA, {
       version: 1,
       workspaceId: 'DSHCortexCV',
       activeNodeId: '大型青贮牧场',
@@ -758,7 +763,7 @@ test('Stage 3: global unified graph merges multi-workspace sectors, remaps colli
     });
 
     // Workspace B: also C-01 热玛吉 (colliding cluster id c1, edge id e-004, child node id 能量, plus rich notes)
-    await saveWorkspaceGraph(tmpWsB, {
+    writeLegacyFixture(tmpWsB, {
       version: 1,
       workspaceId: 'Downloads',
       activeNodeId: '热玛吉',

@@ -240,11 +240,16 @@ test('Stage 4: large-graph O(1) store indexes, compact zoom LOD SVG reduction, a
     `Expected compact edge SVG < 35% of full (${compactEdgeSvg.length} vs ${fullEdgeSvg.length})`,
   );
 
-  // saveGraphOnly writes graph.json without wiping existing host transcripts
+  // saveGraphOnly writes graph.json in global dataDir without wiping existing host transcripts or creating workspace .dsh-knowledge
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cortex-cv-graphonly-'));
+  const tmpDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cortex-cv-graphonly-data-'));
   try {
-    const adapter = new LocalFallbackHostAdapter(tmpDir, { persistToDisk: true, seedMode: 'demo' });
-    const ctrl = createCortexHostController(adapter);
+    const adapter = new LocalFallbackHostAdapter(tmpDir, {
+      persistToDisk: true,
+      seedMode: 'demo',
+      dataDir: tmpDataDir,
+    });
+    const ctrl = createCortexHostController(adapter, { dataDir: tmpDataDir });
     const snapBefore = await ctrl.getSnapshot();
     const transcriptCountBefore = Object.keys(snapBefore.transcripts).length;
     assert.ok(transcriptCountBefore > 0);
@@ -254,8 +259,10 @@ test('Stage 4: large-graph O(1) store indexes, compact zoom LOD SVG reduction, a
     const snapAfter = await ctrl.getSnapshot();
     assert.equal(snapAfter.graph.nodes.length, updatedGraph.nodes.length);
     assert.equal(Object.keys(snapAfter.transcripts).length, transcriptCountBefore);
+    await assert.rejects(() => fs.stat(path.join(tmpDir, '.dsh-knowledge')), { code: 'ENOENT' });
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDataDir, { recursive: true, force: true });
   }
 });
 

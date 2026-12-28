@@ -8,17 +8,12 @@ import type { SessionTranscript, WorkspaceGraph } from '../contracts/graph.schem
 import { createBlankWorkspace, createEmptyWorkspace, createSeedWorkspace } from '../core/seed.js';
 import {
   backupGlobalGraph,
-  backupWorkspaceGraph,
   loadDshArchivedSessionIdsFromDisk,
   loadGlobalGraph,
   loadGlobalTranscripts,
-  loadSessionTranscripts,
-  loadWorkspaceGraph,
   migrateLegacyWorkspacesIntoGlobal,
   saveGlobalGraph,
   saveGlobalTranscripts,
-  saveSessionTranscripts,
-  saveWorkspaceGraph,
   type LegacyWorkspaceSource,
 } from './persistence.js';
 import type { LlmInvokeFn } from './prompt-pipeline.js';
@@ -40,7 +35,6 @@ export interface CreateChildSessionParams {
 }
 
 export interface CordisDshHostAdapterOptions {
-  readonly storageMode?: 'workspace' | 'global';
   readonly dataDir?: string;
   readonly legacyWorkspaceSources?: () =>
     | Promise<readonly LegacyWorkspaceSource[]>
@@ -84,6 +78,19 @@ export interface CordisHostContextLike {
 }
 
 interface DshSessionControllerLike {
+  forkSession?(
+    sessionId: string,
+    plan: (source: { readonly events?: readonly { readonly seq?: number }[] }) => {
+      readonly cut:
+        | { readonly kind: 'exact'; readonly seq: number }
+        | { readonly kind: 'latest-completed-turn' }
+        | { readonly kind: 'latest-started' };
+      readonly meta?: {
+        readonly origin?: 'side';
+        readonly parentSession?: string;
+      };
+    },
+  ): Promise<{ sessionId?: string }>;
   fork?(request: {
     sessionId: string;
     atSeq?: number;
@@ -229,24 +236,30 @@ export class LocalFallbackHostAdapter implements DshSessionHostAdapter {
   };
   private readonly persistToDisk: boolean;
   private readonly seedMode: 'demo' | 'empty' | 'blank';
+  private readonly fallbackDataDir?: string;
   private memoryGraph: WorkspaceGraph | null = null;
   private memoryTranscripts: Record<string, SessionTranscript> = {};
   private sessionSeq = 1;
 
   constructor(
     workspaceRoot: string,
-    options?: { persistToDisk?: boolean; seedMode?: 'demo' | 'empty' | 'blank' },
+    options?: {
+      persistToDisk?: boolean;
+      seedMode?: 'demo' | 'empty' | 'blank';
+      dataDir?: string;
+    },
   ) {
     this.workspaceRoot = workspaceRoot;
-    this.persistToDisk = options?.persistToDisk ?? true;
+    if (options?.dataDir) this.fallbackDataDir = options.dataDir;
+    this.persistToDisk = options?.persistToDisk ?? Boolean(options?.dataDir);
     this.seedMode = options?.seedMode ?? 'demo';
   }
 
   async loadSnapshot(): Promise<HostGraphSnapshot> {
     if (this.persistToDisk) {
-      const diskGraph = await loadWorkspaceGraph(this.workspaceRoot);
+      const diskGraph = await loadGlobalGraph(this.fallbackDataDir);
       if (diskGraph) {
-        const diskTranscripts = await loadSessionTranscripts(this.workspaceRoot);
+        const diskTranscripts = await loadGlobalTranscripts(this.fallbackDataDir);
         this.memoryGraph = diskGraph;
         this.memoryTranscripts = diskTranscripts;
         return {
@@ -286,21 +299,21 @@ export class LocalFallbackHostAdapter implements DshSessionHostAdapter {
     this.memoryGraph = graph;
     this.memoryTranscripts = { ...transcripts };
     if (this.persistToDisk) {
-      await saveWorkspaceGraph(this.workspaceRoot, graph);
-      await saveSessionTranscripts(this.workspaceRoot, transcripts);
+      await saveGlobalGraph(graph, this.fallbackDataDir);
+      await saveGlobalTranscripts(transcripts, this.fallbackDataDir);
     }
   }
 
   async persistGraphOnly(graph: WorkspaceGraph): Promise<void> {
     this.memoryGraph = graph;
     if (this.persistToDisk) {
-      await saveWorkspaceGraph(this.workspaceRoot, graph);
+      await saveGlobalGraph(graph, this.fallbackDataDir);
     }
   }
 
   async backupGraph(graph: WorkspaceGraph): Promise<void> {
-    if (this.persistToDisk && this.workspaceRoot) {
-      await backupWorkspaceGraph(this.workspaceRoot, graph);
+    if (this.persistToDisk) {
+      await backupGlobalGraph(graph, this.fallbackDataDir);
     }
   }
 
@@ -346,7 +359,6 @@ export class LocalFallbackHostAdapter implements DshSessionHostAdapter {
 
 export class CordisDshHostAdapter extends LocalFallbackHostAdapter {
   private readonly ctx: CordisHostContextLike;
-  private readonly storageMode: 'workspace' | 'global';
   private readonly dataDir?: string;
   private readonly legacyWorkspaceSources?: () =>
     | Promise<readonly LegacyWorkspaceSource[]>
@@ -358,9 +370,12 @@ export class CordisDshHostAdapter extends LocalFallbackHostAdapter {
     workspaceRoot: string,
     options?: CordisDshHostAdapterOptions,
   ) {
-    super(workspaceRoot, { persistToDisk: true, seedMode: 'blank' });
+    super(workspaceRoot, {
+      persistToDisk: true,
+      seedMode: 'blank',
+      ...(options?.dataDir ? { dataDir: options.dataDir } : {}),
+    });
     this.ctx = ctx;
-    this.storageMode = options?.storageMode ?? 'workspace';
     if (options?.dataDir) this.dataDir = options.dataDir;
     if (options?.legacyWorkspaceSources) {
       this.legacyWorkspaceSources = options.legacyWorkspaceSources;
@@ -370,6 +385,7 @@ export class CordisDshHostAdapter extends LocalFallbackHostAdapter {
     const llm = this.getLlmService();
     this.capabilities = {
       nativeSessionApi:
+        typeof sessionCtrl?.forkSession === 'function' ||
         typeof sessionCtrl?.fork === 'function' ||
         typeof sessionCtrl?.create === 'function' ||
         typeof sessions?.create === 'function' ||
@@ -382,10 +398,6 @@ export class CordisDshHostAdapter extends LocalFallbackHostAdapter {
   }
 
   override async loadSnapshot(): Promise<HostGraphSnapshot> {
-    if (this.storageMode !== 'global') {
-      return super.loadSnapshot();
-    }
-
     if (this.legacyWorkspaceSources) {
       try {
         const sources = await this.legacyWorkspaceSources();
@@ -419,24 +431,15 @@ export class CordisDshHostAdapter extends LocalFallbackHostAdapter {
     graph: WorkspaceGraph,
     transcripts: Readonly<Record<string, SessionTranscript>>,
   ): Promise<void> {
-    if (this.storageMode !== 'global') {
-      return super.persistSnapshot(graph, transcripts);
-    }
     await saveGlobalGraph(graph, this.dataDir);
     await saveGlobalTranscripts(transcripts, this.dataDir);
   }
 
   override async persistGraphOnly(graph: WorkspaceGraph): Promise<void> {
-    if (this.storageMode !== 'global') {
-      return super.persistGraphOnly(graph);
-    }
     await saveGlobalGraph(graph, this.dataDir);
   }
 
   override async backupGraph(graph: WorkspaceGraph): Promise<void> {
-    if (this.storageMode !== 'global') {
-      return super.backupGraph(graph);
-    }
     await backupGlobalGraph(graph, this.dataDir);
   }
 
@@ -465,7 +468,7 @@ export class CordisDshHostAdapter extends LocalFallbackHostAdapter {
       }
     }
 
-    if (this.storageMode === 'global' && !this.dataDir) {
+    if (!this.dataDir) {
       const diskArchived = await loadDshArchivedSessionIdsFromDisk();
       if (diskArchived.has(sessionId)) {
         return { alive: false, reason: 'archived' };
@@ -539,7 +542,44 @@ export class CordisDshHostAdapter extends LocalFallbackHostAdapter {
 
     if (ctrl) {
       let createdId: string | undefined;
-      if (isRealParent && typeof ctrl.fork === 'function') {
+      // DSH 0.3.0-rc.3+ / 0.4.x: `session.fork` stripped `origin`; only Host `sessionController.forkSession`
+      // can stamp `meta: { origin: 'side', parentSession }` so child sessions stay hidden from the left sidebar.
+      if (isRealParent && typeof ctrl.forkSession === 'function') {
+        try {
+          const forked = await ctrl.forkSession(params.parentSessionId, (source) => {
+            const firstSeq = source?.events?.[0]?.seq;
+            return {
+              cut:
+                typeof firstSeq === 'number' && Number.isFinite(firstSeq)
+                  ? { kind: 'exact', seq: firstSeq }
+                  : { kind: 'exact', seq: 0 },
+              meta: {
+                origin: 'side',
+                parentSession: params.parentSessionId,
+              },
+            };
+          });
+          if (typeof forked?.sessionId === 'string' && forked.sessionId.length > 0) {
+            createdId = forked.sessionId;
+          }
+        } catch {
+          try {
+            const forked = await ctrl.forkSession(params.parentSessionId, () => ({
+              cut: { kind: 'latest-started' },
+              meta: {
+                origin: 'side',
+                parentSession: params.parentSessionId,
+              },
+            }));
+            if (typeof forked?.sessionId === 'string' && forked.sessionId.length > 0) {
+              createdId = forked.sessionId;
+            }
+          } catch {
+            // Fall through to sessionController.create
+          }
+        }
+      } else if (isRealParent && typeof ctrl.fork === 'function') {
+        // Legacy DSH 0.2.x / 0.3.0-rc.2 compatibility
         try {
           const forked = await ctrl.fork({
             sessionId: params.parentSessionId,
@@ -658,7 +698,7 @@ export class CordisDshHostAdapter extends LocalFallbackHostAdapter {
     }
 
     const targetWorkspaces: DshWorkspaceEntityLike[] = [];
-    if (this.storageMode === 'global' && typeof registry.list === 'function') {
+    if (typeof registry.list === 'function') {
       for (const ws of registry.list()) {
         if (ws) targetWorkspaces.push(ws);
       }

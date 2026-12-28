@@ -879,7 +879,7 @@ export class LocalVisorView {
           <div class="native-card-title">DSH 原生工作区环境面板</div>
           <div class="native-row"><span>状态</span><span class="mono">CORTEX.CV HIBERNATED</span></div>
           <div class="native-row"><span>画布渲染开销</span><span class="mono">0% (IDLE)</span></div>
-          <div class="native-row"><span>持久化路径</span><span class="mono">.dsh-knowledge/graph.json</span></div>
+          <div class="native-row"><span>持久化路径</span><span class="mono">~/.dsh/cortex-cv/graph.json</span></div>
         </div>
         <button type="button" class="native-wake mono" data-act="wake-native">[ 唤醒 CORTEX.CV 光学拓扑监视腔 ]</button>
       </div>
@@ -966,7 +966,7 @@ export class LocalVisorView {
           </div>
 
           <div class="cv-sensor-stamp mono">
-            <span class="hi stamp-mount">MOUNT // .dsh-knowledge</span><br/>
+            <span class="hi stamp-mount">MOUNT // ~/.dsh/cortex-cv</span><br/>
             CTX: <span class="stamp-ctx-tok">~620</span> TOK · <span class="lod-pill stamp-lod">LOD:100u</span> · <span class="tier-pill stamp-tier">FOV:MD</span>
           </div>
 
@@ -2147,7 +2147,7 @@ export class LocalVisorView {
       if (mehSlogan) mehSlogan.textContent = 'STANDBY // 尚未 CORTEX 化';
       if (mehTel) mehTel.textContent = '0节点 · 0待定 · 0跨区';
       if (fullBtn) fullBtn.textContent = '星域(0)↗';
-      if (stampMount) stampMount.textContent = 'MOUNT // .dsh-knowledge (0 SECTORS)';
+      if (stampMount) stampMount.textContent = 'MOUNT // ~/.dsh/cortex-cv (0 SECTORS)';
       if (stampTok) stampTok.textContent = '~0';
       stageEl?.classList.remove('signal-lost');
       signalBanner?.classList.remove('show');
@@ -2217,7 +2217,7 @@ export class LocalVisorView {
     if (mehSlogan) mehSlogan.textContent = cl.slogan;
     if (mehTel) mehTel.textContent = `${clusterNodes.length}节点 · ${ephemCount}待定 · ${totalCrossCluster}跨区`;
     if (fullBtn) fullBtn.textContent = `星域(${clusters.length})↗`;
-    if (stampMount) stampMount.textContent = `MOUNT // .dsh-knowledge (${clusters.length} SECTORS)`;
+    if (stampMount) stampMount.textContent = `MOUNT // ~/.dsh/cortex-cv (${clusters.length} SECTORS)`;
     if (stampTok) stampTok.textContent = `~${clusterTotalTokens}`;
     if (stampTier) stampTier.textContent = `FOV:${this.currentTier.toUpperCase()}`;
 

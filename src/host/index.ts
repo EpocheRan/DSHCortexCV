@@ -38,7 +38,7 @@ import {
   saveMessageConceptsToCache,
 } from './concept-cache-store.js';
 import {
-  backupWorkspaceGraph,
+  backupGlobalGraph,
   discoverDshRegisteredWorkspacesFromDisk,
   loadGlobalGraph,
   type LegacyWorkspaceSource,
@@ -51,7 +51,6 @@ export interface CortexHostConfig {
   readonly workspaceRoot?: string;
   readonly dataDir?: string;
   readonly settingsPath?: string;
-  readonly storageMode?: 'global' | 'workspace';
 }
 
 export interface EffectiveExtractLlm {
@@ -404,8 +403,8 @@ export function createCortexHostController(
       if (prevGraph.nodes.length > 0) {
         if (typeof adapter.backupGraph === 'function') {
           await adapter.backupGraph(prevGraph).catch(() => undefined);
-        } else if (adapter.workspaceRoot) {
-          await backupWorkspaceGraph(adapter.workspaceRoot, prevGraph).catch(() => undefined);
+        } else {
+          await backupGlobalGraph(prevGraph, options.dataDir).catch(() => undefined);
         }
       }
       // Archive derived child sessions before clearing graph
@@ -445,8 +444,8 @@ export function createCortexHostController(
       if (prevGraph.nodes.length > 0 || Object.keys(prevGraph.clusters).length > 0) {
         if (typeof adapter.backupGraph === 'function') {
           await adapter.backupGraph(prevGraph).catch(() => undefined);
-        } else if (adapter.workspaceRoot) {
-          await backupWorkspaceGraph(adapter.workspaceRoot, prevGraph).catch(() => undefined);
+        } else {
+          await backupGlobalGraph(prevGraph, options.dataDir).catch(() => undefined);
         }
       }
       const removed = store.deleteSector(clusterId);
@@ -858,19 +857,51 @@ export function apply(
   config?: CortexHostConfig,
 ): CortexHostController {
   const defaultWorkspaceRoot = config?.workspaceRoot ?? process.cwd();
-  const storageMode = config?.storageMode ?? 'global';
   const customDataDir = config?.dataDir;
+
+  const resolveWorkspaceDirFromEntity = (
+    rawReg:
+      | {
+          readonly environments?: { mainDirectory?(envId: string): string | undefined };
+        }
+      | undefined,
+    ws: { readonly path?: string; readonly defaultEnvironmentId?: string } | undefined,
+  ): string | undefined => {
+    if (!ws) return undefined;
+    if (typeof ws.path === 'string' && ws.path.trim()) return ws.path.trim();
+    if (
+      typeof ws.defaultEnvironmentId === 'string' &&
+      ws.defaultEnvironmentId.trim() &&
+      typeof rawReg?.environments?.mainDirectory === 'function'
+    ) {
+      try {
+        const dir = rawReg.environments.mainDirectory(ws.defaultEnvironmentId);
+        if (typeof dir === 'string' && dir.trim()) return dir.trim();
+      } catch {
+        // Ignore missing environment lookup
+      }
+    }
+    return undefined;
+  };
 
   const resolveWorkspaceTitle = (workspacePath: string): string => {
     const clean = workspacePath.trim();
     if (!clean) return 'Workspace';
     const norm = clean.replace(/[\\/]+$/, '').toLowerCase();
     const rawReg = ctx.get?.('workspaceRegistry') as
-      | { list?(): readonly { readonly path?: string; readonly title?: string }[] }
+      | {
+          readonly environments?: { mainDirectory?(envId: string): string | undefined };
+          list?(): readonly {
+            readonly path?: string;
+            readonly defaultEnvironmentId?: string;
+            readonly title?: string;
+          }[];
+        }
       | undefined;
     if (typeof rawReg?.list === 'function') {
       for (const ws of rawReg.list()) {
-        if (ws?.path && ws.path.replace(/[\\/]+$/, '').toLowerCase() === norm) {
+        const wsPath = resolveWorkspaceDirFromEntity(rawReg, ws);
+        if (wsPath && wsPath.replace(/[\\/]+$/, '').toLowerCase() === norm) {
           if (ws.title && ws.title.trim()) return ws.title.trim();
         }
       }
@@ -881,13 +912,21 @@ export function apply(
   const collectLegacyWorkspaceSources = async (): Promise<LegacyWorkspaceSource[]> => {
     const sources: LegacyWorkspaceSource[] = [];
     const rawReg = ctx.get?.('workspaceRegistry') as
-      | { list?(): readonly { readonly path?: string; readonly title?: string }[] }
+      | {
+          readonly environments?: { mainDirectory?(envId: string): string | undefined };
+          list?(): readonly {
+            readonly path?: string;
+            readonly defaultEnvironmentId?: string;
+            readonly title?: string;
+          }[];
+        }
       | undefined;
     if (typeof rawReg?.list === 'function') {
       for (const ws of rawReg.list()) {
-        if (ws?.path) {
+        const wsPath = resolveWorkspaceDirFromEntity(rawReg, ws);
+        if (wsPath) {
           sources.push({
-            path: ws.path,
+            path: wsPath,
             ...(ws.title ? { title: ws.title } : {}),
           });
         }
@@ -908,7 +947,6 @@ export function apply(
 
   const globalController = createCortexHostController(
     new CordisDshHostAdapter(ctx, defaultWorkspaceRoot, {
-      storageMode,
       ...(customDataDir ? { dataDir: customDataDir } : {}),
       legacyWorkspaceSources: collectLegacyWorkspaceSources,
     }),
@@ -1334,6 +1372,6 @@ export function apply(
     return presentation;
   });
 
-  ctx.logger?.info?.(`dsh-cortex-cv: host plugin ready (route ${CORTEX_API_ROUTE}, storage ${storageMode})`);
+  ctx.logger?.info?.(`dsh-cortex-cv: host plugin ready (route ${CORTEX_API_ROUTE}, storage global)`);
   return globalController;
 }

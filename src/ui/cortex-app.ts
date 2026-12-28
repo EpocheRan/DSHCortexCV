@@ -133,7 +133,7 @@ export class CortexApp {
                     <textarea class="dsh-textarea" placeholder="在当前独立节点会话中继续追问（Enter 发送，Shift+Enter 换行）…"></textarea>
                     <div class="dsh-comp-footer">
                       <div class="comp-left">
-                        <span class="comp-ws-pill mono">WS // .dsh-knowledge</span>
+                        <span class="comp-ws-pill mono">GLOBAL // ~/.dsh/cortex-cv</span>
                         <button type="button" class="comp-quick-pill" data-wb-act="quick-ask">一键追问示例</button>
                       </div>
                       <button type="button" class="comp-send" data-wb-act="send" title="发送追问">↑</button>

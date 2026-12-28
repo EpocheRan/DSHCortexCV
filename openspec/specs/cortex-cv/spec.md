@@ -7,7 +7,7 @@
 ## Requirements
 
 ### Requirement: 强类型工作区图谱数据契约
-系统 SHALL 通过 `src/contracts/graph.schema.ts` 使用 TypeBox 声明 `WorkspaceGraphSchema`、`SectorClusterSchema`、`GraphNodeSchema`、`GraphEdgeSchema` 与 `SessionTranscriptSchema`，并导出运行时校验函数；所有落盘至 `.dsh-knowledge/graph.json` 的图谱快照 MUST 通过该 Schema 运行时校验。
+系统 SHALL 通过 `src/contracts/graph.schema.ts` 使用 TypeBox 声明 `WorkspaceGraphSchema`、`SectorClusterSchema`、`GraphNodeSchema`、`GraphEdgeSchema` 与 `SessionTranscriptSchema`，并导出运行时校验函数；所有落盘至 `~/.dsh/cortex-cv/graph.json`（或指定 `dataDir`）的图谱快照 MUST 通过该 Schema 运行时校验。
 
 #### Scenario: 合法图谱快照通过校验
 - **WHEN** 输入包含有效 `clusters`、`nodes`、`edges` 与 `activeNodeId` 的工作区图谱对象
@@ -36,11 +36,11 @@
 - **THEN** `ast-grep scan` 命中 `no-colored-emoji-ui` 规则并返回非零退出码
 
 ### Requirement: 宿主桥接契约与原子化本地持久化
-系统 SHALL 通过 `src/contracts/bridge.schema.ts` 使用 TypeBox 锁死宿主桥接消息、会话切换与提示词输出契约；工作区图谱持久化 MUST 原子写入 `<workspace>/.dsh-knowledge/graph.json`（先写临时文件再替换），读写两侧均执行 Schema 校验；当宿主原生会话或 LLM 接口不可用时，隔离适配层 MUST 无缝降级到本地持久化与确定性回退实现。
+系统 SHALL 通过 `src/contracts/bridge.schema.ts` 使用 TypeBox 锁死宿主桥接消息、会话切换与提示词输出契约；图谱持久化 MUST 仅原子写入全局数据目录 `~/.dsh/cortex-cv/graph.json`（或显式传入的 `dataDir`，先写临时文件再替换），读写两侧均执行 Schema 校验，且代码库中 MUST 不存在任何向普通工作区创建或写入 `.dsh-knowledge/` 的落盘路径；当宿主原生会话或 LLM 接口不可用时，隔离适配层 MUST 无缝降级到本地/内存持久化与确定性回退实现。
 
-#### Scenario: 原子读写工作区图谱快照
-- **WHEN** 将合法的 `WorkspaceGraph` 保存到工作区 `.dsh-knowledge/graph.json` 后重新加载
-- **THEN** 加载结果与保存快照深度一致且不残留临时文件
+#### Scenario: 原子读写全局图谱快照且零污染工作区
+- **WHEN** 将合法的 `WorkspaceGraph` 保存到全局数据目录 `graph.json` 后重新加载
+- **THEN** 加载结果与保存快照深度一致、不残留临时文件，且不会在任何工作区目录创建 `.dsh-knowledge/`
 
 #### Scenario: 宿主不可用时适配层平滑降级
 - **WHEN** 插件在未注入原生 DSH `sessions` 或 `llm` 服务的环境下初始化
@@ -131,7 +131,7 @@
 - **THEN** 系统移除该节点及其全部下属分支，立即自动返回并激活其上一级父节点（并切换 DSH 主会话至该上一级分支且保持右侧监视腔聚焦），同时在图谱落盘后同步归档被切除的子会话
 
 #### Scenario: 自动清扫未入图谱的孤儿衍生子会话以防新建会话被劫持
-- **WHEN** 工作区存在挂在已 CORTEX 化根会话下的未归档 `origin: 'side'` 孤儿子会话（不在 `.dsh-knowledge/graph.json` 节点列表中）
+- **WHEN** 工作区存在挂在已 CORTEX 化根会话下的未归档 `origin: 'side'` 孤儿子会话（不在 `~/.dsh/cortex-cv/graph.json` 节点列表中）
 - **THEN** 宿主自动归档这些孤儿 `side` 子会话而不触碰普通独立会话或图谱内有效节点，确保在工作区新建会话时不会误跳入已有扇区
 
 ### Requirement: 高精度领域概念提取与 DSH 设置页宿主 LLM 路由配置
@@ -152,16 +152,16 @@
 - **WHEN** 用户在代码仓库工作区内的「大型青贮牧场 → 主根 → 不定根」扇区点词分化出子会话「定根」
 - **THEN** 宿主在 DSH 组装该子会话系统提示词时隐式注入扇区、祖先链、来源摘录及防项目污染护栏，前端仍保持简洁的 `什么是定根？` 且仅在宿主登记节点后再触发首问
 
-#### Scenario: 宿主绝不为普通会话、根会话或无图谱工作区注入子会话锚定
-- **WHEN** DSH 为未建区普通会话、CORTEX 根会话或不存在 `.dsh-knowledge/graph.json` 的工作区组装系统提示词
-- **THEN** CORTEX 宿主锚定钩子直接透传不注入上下文，且不创建 `.dsh-knowledge` 目录
+#### Scenario: 宿主绝不为普通会话、根会话或无图谱环境注入子会话锚定
+- **WHEN** DSH 为未建区普通会话、CORTEX 根会话或全局图谱为空的环境组装系统提示词
+- **THEN** CORTEX 宿主锚定钩子直接透传不注入上下文，且绝不创建 `.dsh-knowledge` 目录
 
 ### Requirement: 节点划词笔记、自动展开折叠与随时编辑
 系统 SHALL 在 `GraphNodeSchema` 中支持可选持久化字段 `note`（最大 8000 字符），并在对话划词操作栏（含 DSH 原生 `conversation.chat.selection-actions` 与独立工作台）提供「添加笔记」入口；节点详情底栏（Consciousness Dock）MUST 根据当前选中节点是否存在笔记自动展开或收起笔记抽屉，同时支持用户手动折叠、展开以及对任意节点（无论是否划词添加过笔记）进行自由编辑、保存与清空；在全屏星域（Macro Array）中，当激活扇区存在任意节点笔记时，右侧操作浮窗上方 MUST 自动展示双栏式「扇区笔记本」（左侧切换笔记节点、右侧展示并支持直接编辑与删除），且支持一键向下折叠至底栏上方单行标题条并随时向上展开。
 
 #### Scenario: 划词添加笔记写入当前节点并持久化
 - **WHEN** 用户在已纳入 CORTEX 图谱的会话正文中划选文本并点击 `+ 添加笔记`
-- **THEN** 选中文本追加写入该节点 `note` 字段并持久化至 `.dsh-knowledge/graph.json`，同时自动展开底栏笔记抽屉展示最新内容并在图谱节点卡显示等宽 `NOTE` 标识
+- **THEN** 选中文本追加写入该节点 `note` 字段并持久化至 `~/.dsh/cortex-cv/graph.json`，同时自动展开底栏笔记抽屉展示最新内容并在图谱节点卡显示等宽 `NOTE` 标识
 
 #### Scenario: 切换至含笔记节点自动展开并支持手动折叠与无笔记节点直接编辑
 - **WHEN** 用户点击已有笔记的图谱节点、随后手动点击收起，或点击尚无笔记的节点并点击 `+ 写笔记` 保存自定义内容

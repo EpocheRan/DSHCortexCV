@@ -1018,43 +1018,6 @@ export function apply(ctx: DshClientContextLike): void {
     await sendHostInitialPrompt(targetSessionId, question);
   };
 
-  const forkChildSessionViaClient = async (rootSessionId: string): Promise<string | undefined> => {
-    if (!rootSessionId || rootSessionId.startsWith('sess-')) return undefined;
-    const sessionsSvc = ctx.get?.('sessions') as
-      | {
-          fork?(opts: {
-            sessionId: string;
-            atSeq?: number;
-            origin?: 'side';
-            increaseTitle?: boolean;
-          }): Promise<string>;
-          refresh?(): Promise<void>;
-        }
-      | undefined;
-    if (typeof sessionsSvc?.fork !== 'function') return undefined;
-    try {
-      const childId = await sessionsSvc.fork({
-        sessionId: rootSessionId,
-        origin: 'side',
-        atSeq: 0,
-        increaseTitle: false,
-      });
-      if (typeof childId === 'string' && childId.length > 0) return childId;
-    } catch {
-      try {
-        const childId = await sessionsSvc.fork({
-          sessionId: rootSessionId,
-          origin: 'side',
-          increaseTitle: false,
-        });
-        if (typeof childId === 'string' && childId.length > 0) return childId;
-      } catch {
-        // Fall through to host-side fork/create
-      }
-    }
-    return undefined;
-  };
-
   let closePopoverCleanup: (() => void) | null = null;
 
   const closeConfirmPopover = () => {
@@ -1336,67 +1299,10 @@ export function apply(ctx: DshClientContextLike): void {
     if (spawningTerms.has(cleanTerm)) return;
     spawningTerms.add(cleanTerm);
     try {
-      // Prefer client-side sessions.fork so the child session is immediately catalogued in DSH
-      // and inherits the root session's Workspace automatically (zero "select workspace" prompt!)
-      const rootNode = parentCluster ? store.getNode(parentCluster.rootId) : undefined;
-      const forkRootId =
-        rootNode && !rootNode.sessionId.startsWith('sess-')
-          ? rootNode.sessionId
-          : sourceParent.sessionId;
-      const clientChildId = await forkChildSessionViaClient(forkRootId);
-
-      if (clientChildId) {
-        // Optimistic instant jump without waiting for HTTP persistence round-trip
-        const spawned = store.spawnOrTeleport({
-          term: cleanTerm,
-          spawnKind,
-          parentNodeId: sourceParent.id,
-          sessionId: clientChildId,
-          ...(excerpt ? { sourceExcerpt: excerpt } : {}),
-          skipPersist: true,
-        });
-        if (spawned.node.sessionId !== clientChildId) {
-          // Local store reused an existing node or refused spawn; archive the unused blank fork immediately
-          void archiveHostSessions(sid, [clientChildId]);
-          switchHostSession(spawned.node.sessionId);
-          return;
-        }
-        knownChildSessionIds.add(clientChildId);
-        switchHostSession(clientChildId);
-
-        // Register child node + sourceExcerpt on host BEFORE sending initial question so
-        // host `systemPrompt` / `system-prompt/assemble` injects the domain anchor on turn 1.
-        const hostSnap = await spawnHostChildNode({
-          sessionId: sid,
-          term: cleanTerm,
-          spawnKind,
-          parentNodeId: sourceParent.id,
-          sourceExcerpt: excerpt,
-          childSessionId: clientChildId,
-        });
-        if (hostSnap) {
-          const persistedNode = hostSnap.graph.nodes.find((n) => n.id === cleanTerm);
-          if (persistedNode && persistedNode.sessionId !== clientChildId) {
-            // Host already bound this term to another session; archive the unused blank fork & reconcile
-            knownChildSessionIds.delete(clientChildId);
-            void archiveHostSessions(sid, [clientChildId]);
-            store.hydrate(hostSnap.graph, hostSnap.transcripts);
-            switchHostSession(persistedNode.sessionId);
-            return;
-          }
-          if (!isSameGraphStructure(store.getGraph(), hostSnap.graph)) {
-            const prevActive = store.getActiveNodeOrNull()?.id;
-            store.hydrate(hostSnap.graph, hostSnap.transcripts);
-            if (prevActive && store.getNode(prevActive)) {
-              store.teleportTo(prevActive);
-            }
-          }
-        }
-        void sendInitialQuestionToSession(clientChildId, cleanTerm);
-        return;
-      }
-
-      // Fallback when client sessions.fork is unavailable: create on host, refresh projections, then jump + ask
+      // Always create derived child sessions through the Host (`sessionController.forkSession` with
+      // `meta: { origin: 'side', parentSession }` in DSH 0.4+). Client `ctx.sessions.fork` strips `origin`
+      // since DSH 0.3.0-rc.3 and would leak child sessions as top-level rows in the left sidebar.
+      // Host creation also registers the child node + sourceExcerpt atomically BEFORE turn 1.
       const hostSnap = await spawnHostChildNode({
         sessionId: sid,
         term: cleanTerm,

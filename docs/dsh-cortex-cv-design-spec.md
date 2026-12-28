@@ -237,7 +237,7 @@ export interface GraphEdge {
 建议按以下 4 个阶段解耦推进，每阶段均可独立验收：
 
 1. **阶段一 · 宿主会话托管与存储层**
-   - 落地 `.dsh-knowledge/graph.json` 读写与状态管理 Store；
+   - 落地 `~/.dsh/cortex-cv/graph.json` 全局原子读写、旧工作区 `.dsh-knowledge/` 只读迁移与状态管理 Store；
    - 对接 DSH 会话 API：创建带极简来源锚定的干净子会话、主窗口无闪烁切换活跃 Session、左侧原生会话列表按 `isRoot` 收敛过滤与计数透出；
    - 接入顶部 `CORTEX.CV [ON/OFF]` 开关与右侧流体分栏拖拽（5 档 `data-tier` 与 `48px` 脊柱吸附）。
 2. **阶段二 · 局部光学监视腔与核心交互**

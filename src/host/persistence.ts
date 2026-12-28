@@ -57,14 +57,12 @@ interface MigrationStateFile {
 export function resolveKnowledgePaths(workspaceRoot: string): {
   readonly dirPath: string;
   readonly graphPath: string;
-  readonly graphBackupPath: string;
   readonly sessionsPath: string;
 } {
   const dirPath = path.join(workspaceRoot, KNOWLEDGE_DIR_NAME);
   return {
     dirPath,
     graphPath: path.join(dirPath, GRAPH_FILE_NAME),
-    graphBackupPath: path.join(dirPath, GRAPH_BACKUP_FILE_NAME),
     sessionsPath: path.join(dirPath, SESSIONS_FILE_NAME),
   };
 }
@@ -142,44 +140,24 @@ async function saveTranscriptsToFile(
   await atomicWriteJson(sessionsPath, validated);
 }
 
+/**
+ * Read-only loader for legacy `<workspace>/.dsh-knowledge/graph.json`.
+ * Never creates or writes into any workspace directory.
+ */
 export async function loadWorkspaceGraph(workspaceRoot: string): Promise<WorkspaceGraph | null> {
   const { graphPath } = resolveKnowledgePaths(workspaceRoot);
   return loadGraphFromFile(graphPath);
 }
 
-export async function saveWorkspaceGraph(
-  workspaceRoot: string,
-  graph: WorkspaceGraph,
-): Promise<WorkspaceGraph> {
-  const validated = assertValidWorkspaceGraph(graph);
-  const { graphPath } = resolveKnowledgePaths(workspaceRoot);
-  await atomicWriteJson(graphPath, validated);
-  return validated;
-}
-
-export async function backupWorkspaceGraph(
-  workspaceRoot: string,
-  graph: WorkspaceGraph,
-): Promise<void> {
-  if (graph.nodes.length === 0) return;
-  const validated = assertValidWorkspaceGraph(graph);
-  const { graphBackupPath } = resolveKnowledgePaths(workspaceRoot);
-  await atomicWriteJson(graphBackupPath, validated);
-}
-
+/**
+ * Read-only loader for legacy `<workspace>/.dsh-knowledge/sessions.json`.
+ * Never creates or writes into any workspace directory.
+ */
 export async function loadSessionTranscripts(
   workspaceRoot: string,
 ): Promise<Record<string, SessionTranscript>> {
   const { sessionsPath } = resolveKnowledgePaths(workspaceRoot);
   return loadTranscriptsFromFile(sessionsPath);
-}
-
-export async function saveSessionTranscripts(
-  workspaceRoot: string,
-  transcripts: Readonly<Record<string, SessionTranscript>>,
-): Promise<void> {
-  const { sessionsPath } = resolveKnowledgePaths(workspaceRoot);
-  await saveTranscriptsToFile(sessionsPath, transcripts);
 }
 
 export async function loadGlobalGraph(customDataDir?: string): Promise<WorkspaceGraph | null> {

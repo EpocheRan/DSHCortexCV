@@ -19,10 +19,11 @@ import {
   createSeedWorkspace,
   extractKnowledgeNodeName,
   isEphemeralNode,
+  loadGlobalGraph,
   loadWorkspaceGraph,
-  resolveKnowledgePaths,
+  resolveGlobalKnowledgePaths,
   resolveResponsiveTier,
-  saveWorkspaceGraph,
+  saveGlobalGraph,
 } from '../dist/index.js';
 
 test('Stage 1: seed workspace satisfies WorkspaceGraph TypeBox contract & ORIGIN convergence', () => {
@@ -62,35 +63,39 @@ test('Stage 1: responsive tier & fluid splitter spine snap rules', () => {
   assert.equal(clampLeftPaneWidth(500), 360);
 });
 
-test('Stage 1: atomic persistence to .dsh-knowledge/graph.json with TypeBox validation', async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cortex-cv-s1-'));
+test('Stage 1: atomic persistence to global dataDir graph.json with TypeBox validation', async () => {
+  const tmpDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cortex-cv-s1-'));
   try {
     const { graph } = createSeedWorkspace('persist-ws');
-    await saveWorkspaceGraph(tmpDir, graph);
+    await saveGlobalGraph(graph, tmpDataDir);
 
-    const { dirPath, graphPath } = resolveKnowledgePaths(tmpDir);
+    const { dirPath, graphPath } = resolveGlobalKnowledgePaths(tmpDataDir);
     const files = await fs.readdir(dirPath);
     assert.ok(files.includes('graph.json'));
     assert.ok(!files.some((f) => f.endsWith('.tmp')));
 
-    const loaded = await loadWorkspaceGraph(tmpDir);
+    const loaded = await loadGlobalGraph(tmpDataDir);
     assert.ok(loaded);
     assert.equal(loaded.workspaceId, 'persist-ws');
     assert.equal(loaded.nodes.length, graph.nodes.length);
 
     // Corrupt file must be rejected by runtime TypeBox validation
     await fs.writeFile(graphPath, JSON.stringify({ version: 1, bad: true }), 'utf8');
-    await assert.rejects(() => loadWorkspaceGraph(tmpDir), /WorkspaceGraph contract violation/);
+    await assert.rejects(() => loadGlobalGraph(tmpDataDir), /WorkspaceGraph contract violation/);
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDataDir, { recursive: true, force: true });
   }
 });
 
-test('Stage 1: host adapter fallback & Cordis session hosting lifecycle', async () => {
+test('Stage 1: host adapter fallback & Cordis session hosting lifecycle never write workspace .dsh-knowledge', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cortex-cv-host-'));
+  const tmpDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cortex-cv-host-data-'));
   try {
-    const fallbackAdapter = new LocalFallbackHostAdapter(tmpDir);
-    const controller = createCortexHostController(fallbackAdapter);
+    const fallbackAdapter = new LocalFallbackHostAdapter(tmpDir, {
+      persistToDisk: true,
+      dataDir: tmpDataDir,
+    });
+    const controller = createCortexHostController(fallbackAdapter, { dataDir: tmpDataDir });
 
     const snap = assertValidHostGraphSnapshot(await controller.getSnapshot());
     assert.equal(snap.hostCapabilities.nativeSessionApi, false);
@@ -126,7 +131,7 @@ test('Stage 1: host adapter fallback & Cordis session hosting lifecycle', async 
         return undefined;
       },
     };
-    const cordisAdapter = new CordisDshHostAdapter(mockCtx, tmpDir);
+    const cordisAdapter = new CordisDshHostAdapter(mockCtx, tmpDir, { dataDir: tmpDataDir });
     assert.equal(cordisAdapter.capabilities.nativeSessionApi, true);
     const created = await cordisAdapter.createChildSession({
       parentSessionId: 'sess-c1-root',
@@ -138,8 +143,12 @@ test('Stage 1: host adapter fallback & Cordis session hosting lifecycle', async 
     await cordisAdapter.switchSession(created.sessionId);
     assert.deepEqual(createdTitles, ['史瓦西半径']);
     assert.deepEqual(selectedIds, ['dsh-native-sess-42']);
+
+    // Neither fallback nor Cordis adapter may ever create .dsh-knowledge inside workspace
+    await assert.rejects(() => fs.stat(path.join(tmpDir, '.dsh-knowledge')), { code: 'ENOENT' });
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDataDir, { recursive: true, force: true });
   }
 });
 
@@ -174,6 +183,7 @@ test('Stage 1: knowledge node naming strips question fillers & upgrades generic 
 
 test('Stage 1: explicit cortexify, child badge count, root archive signal-lost, and sector deletion', async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cortex-cv-lifecycle-'));
+  const tmpDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cortex-cv-lifecycle-data-'));
   try {
     const archivedIds = [];
     const forkedCalls = [];
@@ -202,8 +212,8 @@ test('Stage 1: explicit cortexify, child badge count, root archive signal-lost, 
       },
     };
 
-    const adapter = new CordisDshHostAdapter(mockCtx, tmpDir);
-    const controller = createCortexHostController(adapter);
+    const adapter = new CordisDshHostAdapter(mockCtx, tmpDir, { dataDir: tmpDataDir });
+    const controller = createCortexHostController(adapter, { dataDir: tmpDataDir });
 
     // 1. Fresh DSH workspace starts blank (0 sectors); passive getSnapshot never auto-cortexifies
     const initSnap = await controller.getSnapshot({ sessionId: 'dsh-root-99', title: '普通会话' });
@@ -268,28 +278,30 @@ test('Stage 1: explicit cortexify, child badge count, root archive signal-lost, 
     assert.equal(afterLostSnap.graph.nodes.length, 3);
     assert.equal(afterLostSnap.graph.clusters[ctxRes.clusterId]?.signalLost, true);
 
-    // 5. Deleting sector removes sector & nodes cleanly and writes a rolling backup first
+    // 5. Deleting sector removes sector & nodes cleanly and writes a rolling backup in global dataDir only
     const delRes = await controller.deleteSector(ctxRes.clusterId);
     assert.equal(delRes.deleted, true);
     assert.equal(delRes.snapshot.graph.nodes.length, 0);
     assert.equal(Object.keys(delRes.snapshot.graph.clusters).length, 0);
-    const delBackupRaw = JSON.parse(
-      await fs.readFile(path.join(tmpDir, '.dsh-knowledge', 'graph.backup.json'), 'utf8'),
-    );
+    const { graphBackupPath: delBackupPath } = resolveGlobalKnowledgePaths(tmpDataDir);
+    const delBackupRaw = JSON.parse(await fs.readFile(delBackupPath, 'utf8'));
     assert.equal(delBackupRaw.nodes.length, 3);
     assert.ok(delBackupRaw.clusters[ctxRes.clusterId]);
+    await assert.rejects(() => fs.stat(path.join(tmpDir, '.dsh-knowledge')), { code: 'ENOENT' });
 
     // Also verify createBlankWorkspace satisfies TypeBox schema
     const blank = createBlankWorkspace('blank-check');
     assertValidWorkspaceGraph(blank.graph);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
+    await fs.rm(tmpDataDir, { recursive: true, force: true });
   }
 });
 
 test('Stage 1: orphan side-child sweep archives stale CORTEX forks without touching live or standalone sessions', async () => {
   const tmpCortexWs = await fs.mkdtemp(path.join(os.tmpdir(), 'cortex-cv-sweep-ws-'));
   const tmpUnrelatedWs = await fs.mkdtemp(path.join(os.tmpdir(), 'cortex-cv-plain-ws-'));
+  const tmpDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cortex-cv-sweep-data-'));
   try {
     const archivedIds = [];
     const unarchivedIds = [];
@@ -344,8 +356,8 @@ test('Stage 1: orphan side-child sweep archives stale CORTEX forks without touch
       },
     };
 
-    const adapter = new CordisDshHostAdapter(mockCtx, tmpCortexWs);
-    const controller = createCortexHostController(adapter);
+    const adapter = new CordisDshHostAdapter(mockCtx, tmpCortexWs, { dataDir: tmpDataDir });
+    const controller = createCortexHostController(adapter, { dataDir: tmpDataDir });
     await controller.cortexifySession({
       sessionId: 'dsh-root-1',
       rootTerm: '大型青贮牧场',
@@ -375,15 +387,17 @@ test('Stage 1: orphan side-child sweep archives stale CORTEX forks without touch
     assert.deepEqual(swept, ['dsh-orphan-side-1', 'dsh-orphan-side-2']);
     assert.deepEqual(archivedIds, ['dsh-orphan-side-1', 'dsh-orphan-side-2']);
 
-    // Unrelated workspace without .dsh-knowledge/graph.json must never have one created
+    // Neither workspace may ever have .dsh-knowledge created
     const unrelatedGraph = await loadWorkspaceGraph(tmpUnrelatedWs);
     assert.equal(unrelatedGraph, null);
+    await assert.rejects(() => fs.stat(path.join(tmpCortexWs, '.dsh-knowledge')), { code: 'ENOENT' });
+    await assert.rejects(() => fs.stat(path.join(tmpUnrelatedWs, '.dsh-knowledge')), { code: 'ENOENT' });
 
-    // resetWorkspace must write a pre-reset graph.backup.json before clearing graph.json
+    // resetWorkspace must write a pre-reset graph.backup.json in global dataDir before clearing graph.json
     const resetSnap = await controller.resetWorkspace();
     assert.equal(resetSnap.graph.nodes.length, 0);
     assert.equal(Object.keys(resetSnap.graph.clusters).length, 0);
-    const { graphBackupPath } = resolveKnowledgePaths(tmpCortexWs);
+    const { graphBackupPath } = resolveGlobalKnowledgePaths(tmpDataDir);
     const backupRaw = await fs.readFile(graphBackupPath, 'utf8');
     const backupGraph = assertValidWorkspaceGraph(JSON.parse(backupRaw));
     assert.equal(backupGraph.nodes.length, 2);
@@ -391,11 +405,13 @@ test('Stage 1: orphan side-child sweep archives stale CORTEX forks without touch
   } finally {
     await fs.rm(tmpCortexWs, { recursive: true, force: true });
     await fs.rm(tmpUnrelatedWs, { recursive: true, force: true });
+    await fs.rm(tmpDataDir, { recursive: true, force: true });
   }
 });
 
 test('Stage 1: checkSessionAlive detects archived sessions and reconciles offline-deleted root sectors to signalLost without unarchiving children', async () => {
   const tmpWs = await fs.mkdtemp(path.join(os.tmpdir(), 'cortex-cv-dead-sess-'));
+  const tmpDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cortex-cv-dead-data-'));
   try {
     const archivedSet = new Set();
     const unarchivedCalls = [];
@@ -420,8 +436,8 @@ test('Stage 1: checkSessionAlive detects archived sessions and reconciles offlin
       },
     };
 
-    const adapter = new CordisDshHostAdapter(mockCtx, tmpWs);
-    const ctrl = createCortexHostController(adapter);
+    const adapter = new CordisDshHostAdapter(mockCtx, tmpWs, { dataDir: tmpDataDir });
+    const ctrl = createCortexHostController(adapter, { dataDir: tmpDataDir });
     await ctrl.cortexifySession({ sessionId: 'dsh-root-live', rootTerm: '热玛吉' });
     await ctrl.spawnChildNode({
       term: 'FLX',
@@ -450,7 +466,10 @@ test('Stage 1: checkSessionAlive detects archived sessions and reconciles offlin
     assert.equal(deadChildRes.reason, 'archived');
 
     // 2. Cold controller load reconciles offline-deleted 黑洞 root -> signalLost=true and NEVER unarchives its child
-    const coldCtrl = createCortexHostController(new CordisDshHostAdapter(mockCtx, tmpWs));
+    const coldCtrl = createCortexHostController(
+      new CordisDshHostAdapter(mockCtx, tmpWs, { dataDir: tmpDataDir }),
+      { dataDir: tmpDataDir },
+    );
     const snap = await coldCtrl.getSnapshot();
     const deadCluster = Object.values(snap.graph.clusters).find((c) => c.shortName === '黑洞');
     const liveCluster = Object.values(snap.graph.clusters).find((c) => c.shortName === '热玛吉');
@@ -462,7 +481,65 @@ test('Stage 1: checkSessionAlive detects archived sessions and reconciles offlin
     const deadRootRes = await coldCtrl.checkSessionAlive('dsh-root-dead');
     assert.equal(deadRootRes.alive, false);
     assert.equal(deadRootRes.reason, 'archived');
+    await assert.rejects(() => fs.stat(path.join(tmpWs, '.dsh-knowledge')), { code: 'ENOENT' });
   } finally {
     await fs.rm(tmpWs, { recursive: true, force: true });
+    await fs.rm(tmpDataDir, { recursive: true, force: true });
+  }
+});
+
+test('Stage 1: DSH 0.4 createChildSession uses Host sessionController.forkSession with origin=side and parentSession instead of legacy fork', async () => {
+  const tmpWs = await fs.mkdtemp(path.join(os.tmpdir(), 'cortex-cv-fork04-ws-'));
+  const tmpDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cortex-cv-fork04-data-'));
+  try {
+    const forkSessionCalls = [];
+    let legacyForkCalled = false;
+    const renamedCalls = [];
+    const mockCtx = {
+      get(serviceName) {
+        if (serviceName === 'sessionController') {
+          return {
+            async forkSession(sessionId, planFn) {
+              const plan = await planFn({ events: [{ seq: 0 }, { seq: 1 }] });
+              forkSessionCalls.push({ sessionId, plan });
+              return { sessionId: 'dsh-side-child-04' };
+            },
+            async fork() {
+              legacyForkCalled = true;
+              return { sessionId: 'dsh-leaked-ordinary-fork' };
+            },
+            async rename(req) {
+              renamedCalls.push(req);
+              return { ok: true };
+            },
+          };
+        }
+        return undefined;
+      },
+    };
+
+    const adapter = new CordisDshHostAdapter(mockCtx, tmpWs, { dataDir: tmpDataDir });
+    const ctrl = createCortexHostController(adapter, { dataDir: tmpDataDir });
+    await ctrl.cortexifySession({ sessionId: 'dsh-root-04', rootTerm: 'CI 校验' });
+
+    const spawned = await ctrl.spawnChildNode({
+      term: '语义化版本',
+      spawnKind: '点词分化',
+      parentNodeId: 'CI 校验',
+      sourceExcerpt: '遵循 SemVer 语义化版本规范',
+    });
+
+    assert.equal(spawned.sessionId, 'dsh-side-child-04');
+    assert.equal(legacyForkCalled, false);
+    assert.equal(forkSessionCalls.length, 1);
+    assert.equal(forkSessionCalls[0].sessionId, 'dsh-root-04');
+    assert.deepEqual(forkSessionCalls[0].plan, {
+      cut: { kind: 'exact', seq: 0 },
+      meta: { origin: 'side', parentSession: 'dsh-root-04' },
+    });
+    assert.deepEqual(renamedCalls, [{ sessionId: 'dsh-side-child-04', title: '语义化版本' }]);
+  } finally {
+    await fs.rm(tmpWs, { recursive: true, force: true });
+    await fs.rm(tmpDataDir, { recursive: true, force: true });
   }
 });
