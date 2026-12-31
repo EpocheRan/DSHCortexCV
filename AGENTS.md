@@ -24,4 +24,5 @@
 | `cortex.origin-anchor` | 子节点起源来源锚定 | `balanced` | `markdown` | `openspec/specs/cortex-cv/spec.md` | `parentNodeTitle`, `sectorSlogan`, `conceptTerm` |
 | `cortex.concept-extract` | 对话正文异步识词提取 | `fast` | `json` | `openspec/specs/cortex-cv/spec.md` | `currentNodeTitle`, `assistantReply` |
 | `cortex.cross-sector-bridge` | 跨扇区关联桥发现 | `fast` | `json` | `openspec/specs/cortex-cv/spec.md` | `sourceNodeId`, `sourceSummary`, `candidateNodesSummary` |
+| `cortex.edge-relation-infer` | 扇区连线关系自动识别 | `fast` | `json` | `openspec/specs/cortex-cv/spec.md` | `sectorSlogan`, `nodesContext`, `edgesList` |
 <!-- AUTO-GEN:PROMPT-REGISTRY:END -->

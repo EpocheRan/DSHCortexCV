@@ -6,7 +6,7 @@ import {
   resolveResponsiveTier,
   routeClusterEdges,
 } from '../core/layout.js';
-import type { CortexStore } from '../core/store.js';
+import { sanitizeEdgeLabel, type CortexStore } from '../core/store.js';
 import {
   buildWaferBank,
   clusterHasBridge,
@@ -44,6 +44,25 @@ export interface LocalPointerState {
   hoveredExtTarget: string | null;
 }
 
+export interface ManualNodeCreateRequest {
+  readonly parentNodeId: string;
+  readonly term: string;
+  readonly edgeLabel: string;
+}
+
+export interface ManualNodeCreateResult {
+  readonly created: boolean;
+  readonly nodeId?: string;
+  readonly error?: string;
+}
+
+export interface EdgeRelationInferActionResult {
+  readonly updatedCount: number;
+  readonly totalEdges: number;
+  readonly usedFallback: boolean;
+  readonly fallbackReason?: string;
+}
+
 export interface LocalVisorCallbacks {
   readonly onOpenGlobal: (expandAll: boolean) => void;
   readonly onExpandFromSpine?: () => void;
@@ -52,6 +71,12 @@ export interface LocalVisorCallbacks {
   readonly onInteract?: () => void;
   readonly onNodeActivated?: (nodeId: string, prevNodeId: string | null) => void;
   readonly onSessionsArchived?: (sessionIds: readonly string[]) => void;
+  readonly onManualCreateNode?: (
+    req: ManualNodeCreateRequest,
+  ) => Promise<ManualNodeCreateResult>;
+  readonly onInferEdgeRelations?: (
+    clusterId: string,
+  ) => Promise<EdgeRelationInferActionResult>;
 }
 
 interface AnimatedNodeVisual {
@@ -136,6 +161,9 @@ export class LocalVisorView {
   private noteBoundNodeId: string | null = null;
   private noteExpanded = false;
   private noteEditing = false;
+  private inlinePopoverEl: HTMLElement | null = null;
+  private inlinePopoverCleanup: (() => void) | null = null;
+  private inferringRelations = false;
   private currentSvgLod: LocalSvgLodDetail = 'full';
   private isViewportCulled = false;
   private lastCullSafeBounds: { minX: number; maxX: number; minY: number; maxY: number } | null =
@@ -181,6 +209,10 @@ export class LocalVisorView {
     };
     this.onKeyDownBound = (ev) => {
       if (ev.key === 'Escape') {
+        if (this.inlinePopoverEl) {
+          this.closeInlinePopover();
+          return;
+        }
         if (this.noteEditing) {
           this.cancelNoteEdit();
           return;
@@ -924,6 +956,7 @@ export class LocalVisorView {
           </div>
 
           <div class="meh-actions mono">
+            <button type="button" class="meh-btn k-infer" data-act="infer-relations" title="AI 自动识别当前扇区节点间连线关系并更新">识关系</button>
             <button type="button" class="meh-btn" data-act="optimize-topo" title="动态优化连线拓扑与子树排序">理线</button>
             <button type="button" class="meh-btn" data-act="reset-view" title="视野归位 1:1">1:1</button>
             <button type="button" class="meh-btn full" data-act="open-global">星域(32)↗</button>
@@ -1053,6 +1086,9 @@ export class LocalVisorView {
         if (act === 'toggle-drawer') this.toggleDrawer();
         else if (act === 'close-drawer') this.toggleDrawer(false);
         else if (act === 'reset-view') this.resetView(true);
+        else if (act === 'infer-relations') {
+          void this.handleInferEdgeRelations();
+        }
         else if (act === 'optimize-topo') {
           if (this.store.optimizeClusterTopology()) {
             this.frameClusterSmooth();
@@ -1073,6 +1109,7 @@ export class LocalVisorView {
         } else if (act === 'jump-prev') this.handleJumpPrev();
         else if (act === 'pin') this.handleTogglePin();
         else if (act === 'fold') this.handleToggleFold();
+        else if (act === 'add-node') this.openManualNodePopover(actBtn);
         else if (act === 'link') this.handleToggleLinkMode();
         else if (act === 'gc') this.handleAutoGC();
         else if (act === 'prune') this.handlePruneBranch();
@@ -1118,6 +1155,13 @@ export class LocalVisorView {
       const spinePip = target.closest<HTMLElement>('.sp-node-pip[data-node-id]');
       if (spinePip?.dataset.nodeId) {
         this.handleNodeClick(spinePip.dataset.nodeId);
+        return;
+      }
+
+      const edgeLabelHit = target.closest<Element>('.edge-label-hit[data-edge-id]');
+      if (edgeLabelHit) {
+        const edgeId = edgeLabelHit.getAttribute('data-edge-id');
+        if (edgeId) this.openEdgeLabelEditor(edgeId, edgeLabelHit);
         return;
       }
 
@@ -1336,6 +1380,7 @@ export class LocalVisorView {
   }
 
   private handleNodeClick(targetId: string): void {
+    this.closeInlinePopover();
     if (this.linkFromId) {
       if (this.linkFromId !== targetId) {
         const edge = this.store.addManualEdge(this.linkFromId, targetId, '手动连线');
@@ -1956,6 +2001,352 @@ export class LocalVisorView {
     this.callbacks.onToast(`NOTE_CLEARED // 已清空【${cur.id}】笔记`);
   }
 
+  private closeInlinePopover(): void {
+    if (this.inlinePopoverCleanup) {
+      this.inlinePopoverCleanup();
+      this.inlinePopoverCleanup = null;
+    }
+    if (this.inlinePopoverEl) {
+      this.inlinePopoverEl.remove();
+      this.inlinePopoverEl = null;
+    }
+  }
+
+  private positionInlinePopover(
+    pop: HTMLElement,
+    anchorRect: DOMRect,
+    width: number,
+    approxHeight: number,
+    preferAbove = false,
+  ): void {
+    const win = pop.ownerDocument.defaultView;
+    const vw = win?.innerWidth ?? 1280;
+    const vh = win?.innerHeight ?? 800;
+    const left = Math.max(10, Math.min(vw - width - 10, anchorRect.left + anchorRect.width * 0.5 - width * 0.5));
+    let top = preferAbove ? anchorRect.top - approxHeight - 8 : anchorRect.bottom + 8;
+    if (top < 10) top = anchorRect.bottom + 8;
+    if (top + approxHeight > vh - 10) top = Math.max(10, anchorRect.top - approxHeight - 8);
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+  }
+
+  private openEdgeLabelEditor(edgeId: string, anchorEl: Element): void {
+    const edge = this.store.getEdge(edgeId);
+    if (!edge) return;
+    const cur = this.store.getActiveNodeOrNull();
+    const cl = cur ? this.store.getCluster(cur.cluster) : undefined;
+    if (cl?.signalLost) {
+      this.callbacks.onToast('SIGNAL LOST // 只读扇区不可编辑连线关系');
+      return;
+    }
+
+    this.closeInlinePopover();
+    this.callbacks.onInteract?.();
+
+    const doc = this.hostEl.ownerDocument;
+    const pop = doc.createElement('div');
+    pop.className = 'cv-visor-popover';
+    pop.dataset.popoverKind = 'edge-label';
+    pop.innerHTML = `
+      <div class="cv-vp-head mono">
+        <span>EDGE_RELATION // 编辑连线关系</span>
+      </div>
+      <div class="cv-vp-body">
+        <div class="cv-vp-meta mono">${escapeHtml(edge.from)} -&gt; ${escapeHtml(edge.to)}</div>
+        <div class="cv-vp-field">
+          <label class="cv-vp-label mono">关系名称（渲染时自动前置 /）</label>
+          <input type="text" class="cv-vp-input cv-edge-label-input" maxlength="24" placeholder="如：核心原理、技术演进、竞品对比" />
+        </div>
+        <div class="cv-vp-err mono"></div>
+        <div class="cv-vp-actions mono">
+          <button type="button" class="cv-vp-btn" data-vp-act="cancel">ESC 取消</button>
+          <button type="button" class="cv-vp-btn primary" data-vp-act="save">确认保存</button>
+        </div>
+      </div>
+    `;
+
+    const input = pop.querySelector<HTMLInputElement>('.cv-edge-label-input')!;
+    const errEl = pop.querySelector<HTMLElement>('.cv-vp-err')!;
+    const cancelBtn = pop.querySelector<HTMLButtonElement>('[data-vp-act="cancel"]')!;
+    const saveBtn = pop.querySelector<HTMLButtonElement>('[data-vp-act="save"]')!;
+    input.value = edge.label;
+
+    const showErr = (msg: string) => {
+      errEl.textContent = msg;
+      errEl.classList.toggle('show', msg.length > 0);
+    };
+
+    const submit = () => {
+      const cleaned = sanitizeEdgeLabel(input.value);
+      if (!cleaned) {
+        showErr('请输入非空关系名称（将自动去除首尾空白及前导 /）');
+        input.focus();
+        return;
+      }
+      const updated = this.store.updateEdgeLabel(edge.id, input.value);
+      if (!updated) {
+        showErr('更新失败：未找到对应连线或关系名无效');
+        return;
+      }
+      this.closeInlinePopover();
+      this.render(false);
+      this.callbacks.onToast(`EDGE_UPDATED // 连线关系已更新为 /${updated.label}`);
+    };
+
+    input.addEventListener('input', () => showErr(''));
+    input.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        submit();
+      } else if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.closeInlinePopover();
+      }
+    });
+    cancelBtn.addEventListener('click', () => this.closeInlinePopover());
+    saveBtn.addEventListener('click', () => submit());
+
+    doc.body.appendChild(pop);
+    this.positionInlinePopover(pop, anchorEl.getBoundingClientRect(), 286, 152, false);
+    this.inlinePopoverEl = pop;
+
+    const onOutside = (ev: MouseEvent) => {
+      const tgt = ev.target as Node | null;
+      if (tgt && (pop.contains(tgt) || anchorEl.contains(tgt))) return;
+      this.closeInlinePopover();
+    };
+    doc.addEventListener('mousedown', onOutside, true);
+    this.inlinePopoverCleanup = () => {
+      doc.removeEventListener('mousedown', onOutside, true);
+    };
+
+    input.focus();
+    input.select();
+  }
+
+  private openManualNodePopover(anchorEl: HTMLElement): void {
+    const cur = this.store.getActiveNodeOrNull();
+    const cl = cur ? this.store.getCluster(cur.cluster) : undefined;
+    if (!cur || !cl) {
+      this.callbacks.onToast('STANDBY // 当前尚未进入知识区');
+      return;
+    }
+    if (cl.signalLost) {
+      this.callbacks.onToast('SIGNAL LOST // 只读扇区不可新增节点');
+      return;
+    }
+
+    this.closeInlinePopover();
+    this.callbacks.onInteract?.();
+
+    const doc = this.hostEl.ownerDocument;
+    const pop = doc.createElement('div');
+    pop.className = 'cv-visor-popover';
+    pop.dataset.popoverKind = 'manual-node';
+    pop.innerHTML = `
+      <div class="cv-vp-head mono">
+        <span>MANUAL_NODE // 手动新增节点</span>
+      </div>
+      <div class="cv-vp-body">
+        <div class="cv-vp-meta mono">父节点：${escapeHtml(cur.id)} [${escapeHtml(cur.code)}]</div>
+        <div class="cv-vp-field">
+          <label class="cv-vp-label mono">节点名称（必填）</label>
+          <input type="text" class="cv-vp-input cv-manual-node-name" maxlength="48" placeholder="输入新节点名称，如：双极射频" />
+        </div>
+        <div class="cv-vp-field">
+          <label class="cv-vp-label mono">连线关系（可选，默认：手动新增）</label>
+          <input type="text" class="cv-vp-input cv-manual-node-rel" maxlength="24" placeholder="默认：手动新增（如：核心原理、竞品对比）" />
+        </div>
+        <div class="cv-vp-err mono"></div>
+        <div class="cv-vp-actions mono">
+          <button type="button" class="cv-vp-btn" data-vp-act="cancel">ESC 取消</button>
+          <button type="button" class="cv-vp-btn primary" data-vp-act="create">▸ 确认新增</button>
+        </div>
+      </div>
+    `;
+
+    const nameInput = pop.querySelector<HTMLInputElement>('.cv-manual-node-name')!;
+    const relInput = pop.querySelector<HTMLInputElement>('.cv-manual-node-rel')!;
+    const errEl = pop.querySelector<HTMLElement>('.cv-vp-err')!;
+    const cancelBtn = pop.querySelector<HTMLButtonElement>('[data-vp-act="cancel"]')!;
+    const createBtn = pop.querySelector<HTMLButtonElement>('[data-vp-act="create"]')!;
+
+    let submitting = false;
+    const showErr = (msg: string) => {
+      errEl.textContent = msg;
+      errEl.classList.toggle('show', msg.length > 0);
+    };
+
+    const submit = async () => {
+      if (submitting) return;
+      const cleanName = nameInput.value.trim();
+      if (!cleanName) {
+        showErr('请输入节点名称');
+        nameInput.focus();
+        return;
+      }
+      const existing = this.store.getNode(cleanName);
+      if (existing) {
+        if (existing.cluster === cur.cluster) {
+          showErr(`当前扇区已存在同名节点「${cleanName}」，请更换名称`);
+        } else {
+          const exCl = this.store.getCluster(existing.cluster);
+          showErr(`图谱中已存在同名节点「${cleanName}」（${exCl?.code ?? existing.cluster}），请使用区分名称`);
+        }
+        nameInput.focus();
+        nameInput.select();
+        return;
+      }
+
+      const cleanRel = sanitizeEdgeLabel(relInput.value) || '手动新增';
+      submitting = true;
+      createBtn.disabled = true;
+      cancelBtn.disabled = true;
+      createBtn.textContent = '创建中…';
+
+      try {
+        let res: ManualNodeCreateResult;
+        if (this.callbacks.onManualCreateNode) {
+          res = await this.callbacks.onManualCreateNode({
+            parentNodeId: cur.id,
+            term: cleanName,
+            edgeLabel: cleanRel,
+          });
+        } else {
+          const spawned = this.store.spawnOrTeleport({
+            term: cleanName,
+            spawnKind: 'manual',
+            edgeLabel: cleanRel,
+            parentNodeId: cur.id,
+          });
+          res = spawned.created
+            ? { created: true, nodeId: spawned.node.id }
+            : { created: false, error: `节点「${cleanName}」已存在或当前扇区不可写入` };
+        }
+
+        if (res.created) {
+          this.closeInlinePopover();
+          this.render(true);
+          this.callbacks.onToast(`NODE_ADDED // 已新增节点【${res.nodeId ?? cleanName}】`);
+        } else {
+          showErr(res.error ?? '新增节点失败，请重试');
+          nameInput.focus();
+        }
+      } catch (err) {
+        showErr(err instanceof Error ? err.message : '新增节点失败，请重试');
+      } finally {
+        submitting = false;
+        if (this.inlinePopoverEl === pop) {
+          createBtn.disabled = false;
+          cancelBtn.disabled = false;
+          createBtn.textContent = '▸ 确认新增';
+        }
+      }
+    };
+
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        void submit();
+      } else if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (!submitting) this.closeInlinePopover();
+      }
+    };
+
+    nameInput.addEventListener('input', () => showErr(''));
+    relInput.addEventListener('input', () => showErr(''));
+    nameInput.addEventListener('keydown', onKeyDown);
+    relInput.addEventListener('keydown', onKeyDown);
+    cancelBtn.addEventListener('click', () => {
+      if (!submitting) this.closeInlinePopover();
+    });
+    createBtn.addEventListener('click', () => {
+      void submit();
+    });
+
+    doc.body.appendChild(pop);
+    this.positionInlinePopover(pop, anchorEl.getBoundingClientRect(), 286, 206, true);
+    this.inlinePopoverEl = pop;
+
+    const onOutside = (ev: MouseEvent) => {
+      if (submitting) return;
+      const tgt = ev.target as Node | null;
+      if (tgt && (pop.contains(tgt) || anchorEl.contains(tgt))) return;
+      this.closeInlinePopover();
+    };
+    doc.addEventListener('mousedown', onOutside, true);
+    this.inlinePopoverCleanup = () => {
+      doc.removeEventListener('mousedown', onOutside, true);
+    };
+
+    nameInput.focus();
+  }
+
+  private syncInferButtonState(): void {
+    const btn = this.hostEl.querySelector<HTMLButtonElement>('[data-act="infer-relations"]');
+    if (!btn) return;
+    btn.disabled = this.inferringRelations;
+    btn.classList.toggle('is-busy', this.inferringRelations);
+    btn.textContent = this.inferringRelations ? '识别中…' : '识关系';
+  }
+
+  private async handleInferEdgeRelations(): Promise<void> {
+    if (this.inferringRelations) return;
+    const cur = this.store.getActiveNodeOrNull();
+    const cl = cur ? this.store.getCluster(cur.cluster) : undefined;
+    if (!cur || !cl) {
+      this.callbacks.onToast('STANDBY // 当前尚未进入知识区');
+      return;
+    }
+    if (cl.signalLost) {
+      this.callbacks.onToast('SIGNAL LOST // 只读扇区无法自动识别并更新连线关系');
+      return;
+    }
+
+    const clusterNodeIds = new Set(this.store.getClusterNodes(cl.id).map((n) => n.id));
+    const intraEdges = this.store
+      .getGraph()
+      .edges.filter((e) => !e.cross && clusterNodeIds.has(e.from) && clusterNodeIds.has(e.to));
+    if (intraEdges.length === 0) {
+      this.callbacks.onToast('RELATIONS // 当前扇区暂无节点间连线可识别');
+      return;
+    }
+
+    this.closeInlinePopover();
+    this.inferringRelations = true;
+    this.syncInferButtonState();
+    this.callbacks.onInteract?.();
+
+    try {
+      if (!this.callbacks.onInferEdgeRelations) {
+        this.callbacks.onToast('RELATIONS // 未接入连线关系识别服务');
+        return;
+      }
+      const res = await this.callbacks.onInferEdgeRelations(cl.id);
+      if (res.updatedCount > 0) {
+        this.callbacks.onToast(
+          res.usedFallback
+            ? `RELATIONS // 离线规则已更新 ${res.updatedCount}/${res.totalEdges} 条连线关系`
+            : `RELATIONS // AI 已识别并更新 ${res.updatedCount}/${res.totalEdges} 条连线关系`,
+        );
+      } else if (res.fallbackReason) {
+        this.callbacks.onToast(`RELATIONS // 未更新连线关系（${res.fallbackReason}）`);
+      } else {
+        this.callbacks.onToast(`RELATIONS // 当前 ${res.totalEdges} 条连线关系均已是合适标签`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.callbacks.onToast(`RELATIONS // 识别连线关系失败：${msg}`);
+    } finally {
+      this.inferringRelations = false;
+      this.syncInferButtonState();
+      this.render(false);
+    }
+  }
+
   private renderDock(forceNoteRedraw = false): void {
     const cur = this.store.getActiveNodeOrNull();
     const prevBtn = this.hostEl.querySelector<HTMLButtonElement>('.prev-shell-btn');
@@ -2114,6 +2505,9 @@ export class LocalVisorView {
           ? `<button type="button" class="ed-key" data-act="fold">${cur.folded ? (isCompact ? '▼解封' : '▼ 解封下级') : isCompact ? '▲封装' : '▲ 封装下级'}</button>`
           : '',
         !cl?.signalLost
+          ? `<button type="button" class="ed-key k-bio" data-act="add-node" title="手动输入名称新增子节点（无需正文画词）">${isCompact ? '+节点' : '+ 新增节点'}</button>`
+          : '',
+        !cl?.signalLost
           ? `<button type="button" class="ed-key k-acid ${this.linkFromId ? 'active' : ''}" data-act="link">${this.linkFromId ? '选目标…' : isCompact ? '+连线' : '+ 手动连线'}</button>`
           : '',
         !cl?.signalLost
@@ -2220,6 +2614,7 @@ export class LocalVisorView {
     if (stampMount) stampMount.textContent = `MOUNT // ~/.dsh/cortex-cv (${clusters.length} SECTORS)`;
     if (stampTok) stampTok.textContent = `~${clusterTotalTokens}`;
     if (stampTier) stampTier.textContent = `FOV:${this.currentTier.toUpperCase()}`;
+    this.syncInferButtonState();
 
     this.renderTopologyOutline(cl, cur.id);
     this.renderDock();
@@ -2389,7 +2784,11 @@ export class LocalVisorView {
       );
     });
 
-    const topoSig = `${cl.id}|${this.currentTier}|${lodDetail}|${cssW}x${cssH}|${renderedNodes.map((n) => `${n.id}@${n.lx},${n.ly}:${n.userTurns}:${n.pinned ? 1 : 0}:${n.folded ? 1 : 0}:${n.note ? 1 : 0}`).join(';')}|${graph.edges.length}|${stubsMarkup.length}`;
+    const edgesSig = graph.edges
+      .filter((e) => !e.cross && renderedIds.has(e.from) && renderedIds.has(e.to))
+      .map((e) => `${e.id}:${e.label}`)
+      .join(',');
+    const topoSig = `${cl.id}|${this.currentTier}|${lodDetail}|${cssW}x${cssH}|${renderedNodes.map((n) => `${n.id}@${n.lx},${n.ly}:${n.userTurns}:${n.pinned ? 1 : 0}:${n.folded ? 1 : 0}:${n.note ? 1 : 0}`).join(';')}|${graph.edges.length}|${edgesSig}|${stubsMarkup.length}`;
     const existingVpG = svg.querySelector<SVGGElement>('.local-viewport-g');
     const existingEdgesLayer = svg.querySelector<SVGGElement>('.local-edges-layer');
 
@@ -2486,6 +2885,7 @@ export class LocalVisorView {
   }
 
   destroy(): void {
+    this.closeInlinePopover();
     if (this.cullRenderTimerId !== null) {
       clearTimeout(this.cullRenderTimerId);
       this.cullRenderTimerId = null;

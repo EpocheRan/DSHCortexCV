@@ -207,3 +207,36 @@ DSH 宿主模式下，系统 SHALL 将跨全部工作区的知识区（`SectorCl
 #### Scenario: 空图谱导出与工具栏下拉菜单关闭交互
 - **WHEN** 图谱为空时触发导出，或展开导出下拉菜单后按 `ESC` / 选择导出项 / 点击外部区域
 - **THEN** 空图谱导出被拦截并通过 Toast 提示无数据可导出；按 `ESC`、选择项或点击外部区域时仅收起导出菜单而不误关全屏星域阵列，且下拉菜单不被顶栏容器裁切
+
+### Requirement: 局部光学监视腔连线关系内联编辑
+系统 SHALL 在 `CortexStore` 中导出边标签更新方法 `updateEdgeLabel(edgeId, label)` 与批量更新方法 `updateEdgeLabelsBatch(updates)`，对输入关系名执行非空校验、首尾空白清理及前导 `/` 剥离（渲染时统一前置 `/` 展示以避免 `//` 重复）；局部光学监视腔（`LocalVisorView`）中每条连线的关系标签 MUST 支持点击交互（悬停高亮、`pointer` 光标与可编辑提示），点击后在画布内弹出与 CORTEX.CV 风格一致的轻量内联编辑框（严禁使用 `window.prompt`），支持回显当前关系名、Enter 保存、ESC 或点击外部取消，保存后立即重绘、落盘持久化并给出 Toast 反馈。
+
+#### Scenario: 点击连线标签修改关系名并立即持久化
+- **WHEN** 用户在非 `signalLost` 扇区中点击某条连线的关系标签，将关系名修改为 `/核心机制 ` 并按下 Enter
+- **THEN** `updateEdgeLabel` 清理为 `核心机制` 并更新边数据，监视腔立即重绘展示 `/核心机制`，触发图谱持久化并提示更新成功
+
+#### Scenario: 空白关系名被拦截且不覆盖原标签
+- **WHEN** 用户在连线编辑框中输入纯空白或仅 `/` 后提交
+- **THEN** 编辑框展示内联校验提示并拒绝保存，原边 `label` 保持不变
+
+### Requirement: 局部光学监视腔免画词手动新增节点
+系统 SHALL 在局部光学监视腔底部意识迁移坞操作区提供 `+ 新增节点` 按钮（窄屏自适应为 `+节点`，`signalLost` 扇区自动隐藏），点击后打开与 CORTEX.CV 风格一致的轻量内联输入浮层（严禁使用 `window.prompt`），包含必填的节点名称输入框（自动聚焦，校验非空及同扇区/全局重名提示）与可选的连线关系输入框（默认 `手动新增`）；确认后 MUST 复用真实子节点创建链路（经客户端与宿主创建 DSH 衍生子会话、在图谱中以 `spawnKind: 'manual'` 写入节点与父子连线并持久化至 `graph.json`），无需正文画词即可完成节点创建并自动聚焦切换至新节点。
+
+#### Scenario: 输入节点名称与自定义关系名直接创建子节点
+- **WHEN** 用户点击底栏 `+ 新增节点`，输入节点名称「双极射频」与关系名「技术对比」并确认
+- **THEN** 系统创建真实衍生子会话与对应图谱节点（`spawnKind === 'manual'`）及标签为 `技术对比` 的父子连线，持久化图谱并聚焦至新节点「双极射频」
+
+#### Scenario: 重名节点在提交前被内联拦截
+- **WHEN** 用户在手动新增浮层中输入当前扇区已存在的节点名称
+- **THEN** 浮层展示明确的重名提示且不创建重复节点或多余子会话
+
+### Requirement: 一键 AI 自动识别并更新连线关系
+系统 SHALL 注册受控提示词 `cortex.edge-relation-infer`（`fast` / `json`，同步至 `AGENTS.md`）与 TypeBox 契约 `InferredEdgeRelationSchema`，经 `renderPrompt` 实现 `inferEdgeRelations` 管线及离线确定性回退；监视腔 `.meh-actions` 须提供 `识关系` 按钮（含忙碌态与防重入），完成后批量更新当前扇区边 `label`、持久化、重绘并汇报更新条数。
+
+#### Scenario: AI 识别当前扇区连线关系并批量更新
+- **WHEN** 用户点击顶部 `识关系` 按钮且当前扇区存在节点间连线
+- **THEN** 宿主通过 `cortex.edge-relation-infer` 提示词管线推断简洁中文语义关系短标签（2~8 字），校验 JSON 契约后批量更新边 `label`、持久化并重绘，Toast 汇报更新条数
+
+#### Scenario: 离线模式或无连线扇区平滑处理
+- **WHEN** 插件处于 `offline` 模式、宿主 LLM 不可用，或当前扇区无连线/`signalLost`
+- **THEN** 离线/无 LLM 时回退至确定性语义关系推断并提示状态；无连线或 `signalLost` 时直接给出清晰 Toast 提示且不触发异常

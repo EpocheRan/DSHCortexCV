@@ -13,7 +13,7 @@ import {
 import type { SessionTranscript, WorkspaceGraph } from '../contracts/graph.schema.js';
 import { createBlankWorkspace } from '../core/seed.js';
 import { CortexStore, extractKnowledgeNodeName } from '../core/store.js';
-import { runConceptExtractPrompt } from '../host/prompt-pipeline.js';
+import { inferEdgeRelations, runConceptExtractPrompt } from '../host/prompt-pipeline.js';
 import { ConceptBranchController } from '../ui/concept-engine.js';
 import { CortexApp } from '../ui/cortex-app.js';
 import {
@@ -266,6 +266,7 @@ async function spawnHostChildNode(params: {
   sessionId?: string;
   term: string;
   spawnKind: string;
+  edgeLabel?: string;
   parentNodeId?: string;
   sourceExcerpt?: string;
   childSessionId?: string;
@@ -281,6 +282,7 @@ async function spawnHostChildNode(params: {
         term: params.term,
         spawnKind: params.spawnKind,
         lightweight: true,
+        ...(params.edgeLabel ? { edgeLabel: params.edgeLabel } : {}),
         ...(params.parentNodeId ? { parentNodeId: params.parentNodeId } : {}),
         ...(params.sourceExcerpt ? { sourceExcerpt: params.sourceExcerpt } : {}),
         ...(params.childSessionId ? { childSessionId: params.childSessionId } : {}),
@@ -290,6 +292,59 @@ async function spawnHostChildNode(params: {
     const data = (await res.json()) as { ok?: boolean; result?: { snapshot?: unknown } };
     if (!data.ok || !data.result?.snapshot) return null;
     return assertValidHostGraphSnapshot(data.result.snapshot);
+  } catch {
+    return null;
+  }
+}
+
+interface HostInferEdgeRelationsPayload {
+  readonly updatedCount: number;
+  readonly totalEdges: number;
+  readonly usedFallback: boolean;
+  readonly fallbackReason?: string;
+  readonly snapshot?: HostGraphSnapshot;
+}
+
+async function inferHostEdgeRelations(
+  sessionId: string | undefined,
+  clusterId: string,
+): Promise<HostInferEdgeRelationsPayload | null> {
+  try {
+    const res = await fetch(CORTEX_API_ROUTE, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        action: 'infer-edge-relations',
+        sessionId,
+        clusterId,
+        lightweight: true,
+      }),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      ok?: boolean;
+      result?: {
+        updatedCount?: number;
+        totalEdges?: number;
+        usedFallback?: boolean;
+        fallbackReason?: string;
+        snapshot?: unknown;
+      };
+    };
+    if (!data.ok || !data.result) return null;
+    const snapshot = data.result.snapshot
+      ? assertValidHostGraphSnapshot(data.result.snapshot)
+      : undefined;
+    return {
+      updatedCount: typeof data.result.updatedCount === 'number' ? data.result.updatedCount : 0,
+      totalEdges: typeof data.result.totalEdges === 'number' ? data.result.totalEdges : 0,
+      usedFallback: data.result.usedFallback === true,
+      ...(typeof data.result.fallbackReason === 'string' && data.result.fallbackReason
+        ? { fallbackReason: data.result.fallbackReason }
+        : {}),
+      ...(snapshot ? { snapshot } : {}),
+    };
   } catch {
     return null;
   }
@@ -826,6 +881,13 @@ export function apply(ctx: DshClientContextLike): void {
         m.folded !== n.folded ||
         (m.note ?? '') !== (n.note ?? '')
       ) {
+        return false;
+      }
+    }
+    for (let i = 0; i < a.edges.length; i++) {
+      const e = a.edges[i]!;
+      const f = b.edges[i];
+      if (!f || f.id !== e.id || f.from !== e.from || f.to !== e.to || f.label !== e.label || f.cross !== e.cross) {
         return false;
       }
     }
@@ -1511,6 +1573,121 @@ export function apply(ctx: DshClientContextLike): void {
             syncHighlightManagerState(targetSid);
             if (enabled) wakeSessionAnchors(targetSid);
             notifyUi();
+          },
+          onManualCreateNode: async ({ parentNodeId, term, edgeLabel }) => {
+            const cleanTerm = term.trim();
+            const parentNode = store.getNode(parentNodeId) ?? store.getActiveNodeOrNull();
+            if (!parentNode) return { created: false, error: '当前尚未进入有效知识区' };
+            const parentCl = store.getCluster(parentNode.cluster);
+            if (parentCl?.signalLost) {
+              return { created: false, error: '只读扇区不可新增节点' };
+            }
+            if (store.getNode(cleanTerm)) {
+              return { created: false, error: `已存在同名节点「${cleanTerm}」` };
+            }
+            if (spawningTerms.has(cleanTerm)) {
+              return { created: false, error: '节点正在创建中' };
+            }
+            spawningTerms.add(cleanTerm);
+            try {
+              await inFlightSavePromise.catch(() => undefined);
+              const reqSid =
+                parentNode.sessionId && !parentNode.sessionId.startsWith('sess-')
+                  ? parentNode.sessionId
+                  : singletonSessionIdRef.current;
+              const hostSnap = await spawnHostChildNode({
+                ...(reqSid ? { sessionId: reqSid } : {}),
+                term: cleanTerm,
+                spawnKind: 'manual',
+                edgeLabel,
+                parentNodeId: parentNode.id,
+              });
+              if (hostSnap) {
+                store.hydrate(hostSnap.graph, hostSnap.transcripts);
+                const spawned = store.getNode(cleanTerm);
+                if (spawned) {
+                  knownChildSessionIds.add(spawned.sessionId);
+                  store.teleportTo(spawned.id);
+                  const sessionsSvc = ctx.get?.('sessions') as
+                    | { refreshProjections?(id: string): Promise<void> }
+                    | undefined;
+                  await sessionsSvc?.refreshProjections?.(spawned.sessionId).catch(() => undefined);
+                  switchHostSession(spawned.sessionId);
+                  return { created: true, nodeId: spawned.id };
+                }
+              }
+              const localRes = store.spawnOrTeleport({
+                term: cleanTerm,
+                spawnKind: 'manual',
+                edgeLabel,
+                parentNodeId: parentNode.id,
+              });
+              if (localRes.created) {
+                const snap = store.getSnapshot();
+                const saveP = saveHostState(reqSid, snap.graph, snap.transcripts);
+                inFlightSavePromise = saveP;
+                void saveP;
+                return { created: true, nodeId: localRes.node.id };
+              }
+              return { created: false, error: '创建节点失败' };
+            } finally {
+              spawningTerms.delete(cleanTerm);
+            }
+          },
+          onInferEdgeRelations: async (clusterId) => {
+            const anchorSid = store.getActiveNodeOrNull()?.sessionId;
+            const reqSid =
+              anchorSid && !anchorSid.startsWith('sess-')
+                ? anchorSid
+                : singletonSessionIdRef.current;
+            const flushP = saveHostState(reqSid, store.getGraphSnapshot(), {});
+            inFlightSavePromise = flushP;
+            await flushP.catch(() => undefined);
+
+            const hostRes = await inferHostEdgeRelations(reqSid, clusterId);
+            if (hostRes) {
+              if (hostRes.snapshot) {
+                store.hydrate(hostRes.snapshot.graph, hostRes.snapshot.transcripts);
+              }
+              return {
+                updatedCount: hostRes.updatedCount,
+                totalEdges: hostRes.totalEdges,
+                usedFallback: hostRes.usedFallback,
+                ...(hostRes.fallbackReason ? { fallbackReason: hostRes.fallbackReason } : {}),
+              };
+            }
+
+            const cl = store.getCluster(clusterId);
+            const clusterNodes = store.getClusterNodes(clusterId);
+            const nodeIds = new Set(clusterNodes.map((n) => n.id));
+            const edges = store
+              .getGraph()
+              .edges.filter((e) => !e.cross && nodeIds.has(e.from) && nodeIds.has(e.to));
+            const orderedNodes = [...clusterNodes].sort((a, b) =>
+              a.id === cl?.rootId ? -1 : b.id === cl?.rootId ? 1 : 0,
+            );
+            const out = await inferEdgeRelations({
+              sectorSlogan: cl?.slogan ?? clusterId,
+              nodes: orderedNodes.map((n) => ({
+                id: n.id,
+                title: n.title,
+                ...(n.note ? { note: n.note } : {}),
+                ...(n.sourceExcerpt ? { sourceExcerpt: n.sourceExcerpt } : {}),
+              })),
+              edges: edges.map((e) => ({
+                edgeId: e.id,
+                from: e.from,
+                to: e.to,
+                currentLabel: e.label,
+              })),
+            });
+            const updated = store.updateEdgeLabelsBatch(out.relations);
+            return {
+              updatedCount: updated.length,
+              totalEdges: edges.length,
+              usedFallback: out.usedFallback,
+              ...(out.fallbackReason ? { fallbackReason: out.fallbackReason } : {}),
+            };
           },
           onPersist: (graph, transcripts) => {
             const anchorSid = store.getActiveNodeOrNull()?.sessionId;
