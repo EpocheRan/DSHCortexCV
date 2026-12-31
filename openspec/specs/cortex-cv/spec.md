@@ -193,6 +193,21 @@ DSH 宿主模式下，系统 SHALL 将跨全部工作区的知识区（`SectorCl
 - **WHEN** 用户当前位于工作区 B，并在右侧光学监视腔或全屏星域中查看或点击源自工作区 A 的扇区节点
 - **THEN** 所有来自工作区 A 与工作区 B 的知识区及其笔记均可见且可按工作区名检索，点击目标节点直接触发 DSH `openSession(sessionId)` 切换至对应会话，且不再向普通代码工作区写入 `.dsh-knowledge/` 目录
 
+### Requirement: 宏观星域标准图谱导出（GraphML 与 JSON Canvas）
+系统 SHALL 在全屏宏观星域阵列（Macro Array）顶部工具栏「适屏」按钮右侧提供紧凑型导出下拉控件（无彩色卡通 Emoji），支持通过纯函数引擎 `src/core/graph-export.ts` 将工作区图谱导出为标准 GraphML 1.0（`.graphml`，完整 `<key>` 声明与 XML 转义，保留扇区/节点/跨区桥元数据与二维坐标）与 Obsidian JSON Canvas 1.0（`.canvas`，扇区 `group` 与非重叠 `text` 卡片及跨区桥区分色边）；下载触发 MUST 兼容宿主 `ownerDocument` 并及时释放对象 URL，导出后经 Toast 反馈规模，空图谱时提示无数据可导出。
+
+#### Scenario: 导出包含跨区桥与特殊字符的 GraphML 1.0 文件
+- **WHEN** 对包含多扇区、节点笔记、来源摘录、XML 特殊字符（`<`、`>`、`&`、`"`、`'`）以及 `cross: true` 跨区关联桥的图谱调用 `serializeGraphToGraphML`
+- **THEN** 输出合法的 GraphML 1.0 XML，包含标准命名空间与完整 `<key>` 声明、正确转义的节点与边数据、`edgeKind` 区分衍生边与跨区关联桥，以及完整的扇区与二维坐标元数据，兼容 Gephi / Cytoscape / yEd / NetworkX 导入
+
+#### Scenario: 导出符合 Obsidian JSON Canvas 1.0 且零重叠的画布文件
+- **WHEN** 对多扇区含笔记与跨区桥的图谱调用 `buildJsonCanvasDocument` 或 `serializeGraphToJsonCanvas`
+- **THEN** 每个扇区生成 `type: "group"` 节点且任意两个分组互不重叠，所有 `type: "text"` 卡片采用干净 Markdown 呈现并严格位于所属分组矩形内部且两两零重叠，衍生边与跨区桥均保留 `label` 且跨区桥带有独立区分色
+
+#### Scenario: 空图谱导出与工具栏下拉菜单关闭交互
+- **WHEN** 图谱为空时触发导出，或展开导出下拉菜单后按 `ESC` / 选择导出项 / 点击外部区域
+- **THEN** 空图谱导出被拦截并通过 Toast 提示无数据可导出；按 `ESC`、选择项或点击外部区域时仅收起导出菜单而不误关全屏星域阵列，且下拉菜单不被顶栏容器裁切
+
 ### Requirement: 局部光学监视腔连线关系内联编辑
 系统 SHALL 在 `CortexStore` 中导出边标签更新方法 `updateEdgeLabel(edgeId, label)` 与批量更新方法 `updateEdgeLabelsBatch(updates)`，对输入关系名执行非空校验、首尾空白清理及前导 `/` 剥离（渲染时统一前置 `/` 展示以避免 `//` 重复）；局部光学监视腔（`LocalVisorView`）中每条连线的关系标签 MUST 支持点击交互（悬停高亮、`pointer` 光标与可编辑提示），点击后在画布内弹出与 CORTEX.CV 风格一致的轻量内联编辑框（严禁使用 `window.prompt`），支持回显当前关系名、Enter 保存、ESC 或点击外部取消，保存后立即重绘、落盘持久化并给出 Toast 反馈。
 
@@ -225,4 +240,3 @@ DSH 宿主模式下，系统 SHALL 将跨全部工作区的知识区（`SectorCl
 #### Scenario: 离线模式或无连线扇区平滑处理
 - **WHEN** 插件处于 `offline` 模式、宿主 LLM 不可用，或当前扇区无连线/`signalLost`
 - **THEN** 离线/无 LLM 时回退至确定性语义关系推断并提示状态；无连线或 `signalLost` 时直接给出清晰 Toast 提示且不触发异常
-

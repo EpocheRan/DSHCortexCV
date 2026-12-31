@@ -113,6 +113,27 @@ export {
 } from './core/wafer.js';
 
 export {
+  buildExportFilename,
+  buildGraphExportPayload,
+  buildJsonCanvasDocument,
+  escapeXml,
+  serializeGraphToGraphML,
+  serializeGraphToJsonCanvas,
+  type GraphExportFormat,
+  type GraphExportOptions,
+  type GraphExportPayload,
+  type GraphExportStats,
+  type JsonCanvasColor,
+  type JsonCanvasDocument,
+  type JsonCanvasEdge,
+  type JsonCanvasEnd,
+  type JsonCanvasGroupNode,
+  type JsonCanvasNode,
+  type JsonCanvasSide,
+  type JsonCanvasTextNode,
+} from './core/graph-export.js';
+
+export {
   createBlankWorkspace,
   createEmptyWorkspace,
   createSeedWorkspace,

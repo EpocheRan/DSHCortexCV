@@ -1,5 +1,6 @@
 import type { MacroTopologyMode } from '../contracts/bridge.schema.js';
 import type { SectorCluster } from '../contracts/graph.schema.js';
+import { buildGraphExportPayload, type GraphExportFormat } from '../core/graph-export.js';
 import {
   COLLAPSED_CLUSTER_H,
   COLLAPSED_CLUSTER_W,
@@ -73,7 +74,9 @@ export class MacroArrayView implements GlobalOpticSource {
   private dragLastX = 0;
   private dragLastY = 0;
   private mounted = false;
+  private exportMenuOpen = false;
   private readonly onWindowMouseUpBound: () => void;
+  private readonly onDocMouseDownBound: (ev: MouseEvent) => void;
   private readonly onKeyDownBound: (ev: KeyboardEvent) => void;
 
   constructor(overlayEl: HTMLElement, store: CortexStore, callbacks: MacroArrayCallbacks) {
@@ -85,8 +88,18 @@ export class MacroArrayView implements GlobalOpticSource {
     this.onWindowMouseUpBound = () => {
       this.dragging = false;
     };
+    this.onDocMouseDownBound = (ev) => {
+      if (!this.exportMenuOpen) return;
+      const target = ev.target as Element | null;
+      if (target?.closest('.gl-export-wrap')) return;
+      this.setExportMenuOpen(false);
+    };
     this.onKeyDownBound = (ev) => {
       if (ev.key === 'Escape' && this.isOpen()) {
+        if (this.exportMenuOpen) {
+          this.setExportMenuOpen(false);
+          return;
+        }
         if (this.pendingDeleteClusterId) {
           this.pendingDeleteClusterId = null;
           this.renderDeleteModal();
@@ -156,6 +169,7 @@ export class MacroArrayView implements GlobalOpticSource {
     this.callbacks.onInteract();
     this.selectedNodeId = this.store.getActiveNodeOrNull()?.id ?? '';
     this.pendingDeleteClusterId = null;
+    this.setExportMenuOpen(false);
     this.overlayEl.classList.add('open');
     this.recomputeLayout(true);
     requestAnimationFrame(() => {
@@ -170,6 +184,7 @@ export class MacroArrayView implements GlobalOpticSource {
 
   close(): void {
     this.clearWaveTimers();
+    this.setExportMenuOpen(false);
     this.overlayEl.classList.remove('open');
   }
 
@@ -199,6 +214,20 @@ export class MacroArrayView implements GlobalOpticSource {
               <button type="button" class="gl-tool-btn" data-gl-topo="constellation">引力星团</button>
               <button type="button" class="gl-tool-btn em-sweep" data-gl-act="sweep">◈ 跨区脉冲巡检</button>
               <button type="button" class="gl-tool-btn" data-gl-act="fit">适屏</button>
+              <span class="gl-divider"></span>
+              <div class="gl-export-wrap" data-interactive="1">
+                <button type="button" class="gl-tool-btn em-export" data-gl-act="export-toggle" aria-haspopup="menu" aria-expanded="false" title="导出宏观星域图谱 (GraphML / JSON Canvas)">导出 ▾</button>
+                <div class="gl-export-menu" role="menu" hidden>
+                  <button type="button" class="gl-export-item mono" role="menuitem" data-gl-export="graphml">
+                    <span class="gl-export-item-title">GraphML</span>
+                    <span class="gl-export-item-ext">.graphml</span>
+                  </button>
+                  <button type="button" class="gl-export-item mono" role="menuitem" data-gl-export="json-canvas">
+                    <span class="gl-export-item-title">JSON Canvas</span>
+                    <span class="gl-export-item-ext">.canvas</span>
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
           <div class="gl-top-right mono">
@@ -235,6 +264,20 @@ export class MacroArrayView implements GlobalOpticSource {
       const target = ev.target as Element | null;
       if (!target) return;
 
+      if (this.exportMenuOpen && !target.closest('.gl-export-wrap')) {
+        this.setExportMenuOpen(false);
+      }
+
+      const exportEl = target.closest<HTMLElement>('[data-gl-export]');
+      if (exportEl) {
+        const fmt = exportEl.dataset.glExport;
+        this.setExportMenuOpen(false);
+        if (fmt === 'graphml' || fmt === 'json-canvas') {
+          this.exportGraph(fmt);
+        }
+        return;
+      }
+
       const actEl = target.closest<HTMLElement>('[data-gl-act]');
       if (actEl) {
         const act = actEl.dataset.glAct;
@@ -243,6 +286,7 @@ export class MacroArrayView implements GlobalOpticSource {
         else if (act === 'collapse-all') this.triggerWaveCollapseAll();
         else if (act === 'sweep') this.triggerNeuralSweep();
         else if (act === 'fit') this.autoFitCamera(true);
+        else if (act === 'export-toggle') this.setExportMenuOpen(!this.exportMenuOpen);
         else if (act === 'teleport') {
           this.tryTeleportNode(this.selectedNodeId);
         }
@@ -511,6 +555,7 @@ export class MacroArrayView implements GlobalOpticSource {
     const doc = this.overlayEl.ownerDocument;
     const win = doc.defaultView ?? window;
     win.addEventListener('mouseup', this.onWindowMouseUpBound);
+    doc.addEventListener('mousedown', this.onDocMouseDownBound);
     doc.addEventListener('keydown', this.onKeyDownBound);
   }
 
@@ -1388,12 +1433,83 @@ export class MacroArrayView implements GlobalOpticSource {
     `;
   }
 
+  private setExportMenuOpen(open: boolean): void {
+    this.exportMenuOpen = open;
+    const toggleBtn = this.overlayEl.querySelector<HTMLButtonElement>('[data-gl-act="export-toggle"]');
+    const menuEl = this.overlayEl.querySelector<HTMLElement>('.gl-export-menu');
+    if (toggleBtn) {
+      toggleBtn.classList.toggle('act', open);
+      toggleBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    }
+    if (menuEl) {
+      menuEl.hidden = !open;
+    }
+  }
+
+  exportGraph(format: GraphExportFormat): void {
+    this.callbacks.onInteract();
+    this.store.syncAllClusterMacroGeometry();
+    const graph = this.store.getGraph();
+    const clusterCount = Object.keys(graph.clusters).length;
+    if (graph.nodes.length === 0 && clusterCount === 0) {
+      this.callbacks.onToast('EXPORT_EMPTY // 当前星域图谱为空，暂无数据可导出', 'warn');
+      return;
+    }
+
+    const payload = buildGraphExportPayload(graph, format, {
+      topologyMode: this.topologyMode,
+    });
+
+    const doc = this.overlayEl.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
+    const win = doc?.defaultView ?? (typeof window !== 'undefined' ? window : null);
+    const urlApi = win?.URL ?? (typeof URL !== 'undefined' ? URL : null);
+    const BlobCtor = win?.Blob ?? (typeof Blob !== 'undefined' ? Blob : null);
+
+    if (!doc || !urlApi || !BlobCtor || typeof urlApi.createObjectURL !== 'function') {
+      this.callbacks.onToast('EXPORT_FAILED // 当前宿主环境暂不支持触发文件下载', 'warn');
+      return;
+    }
+
+    try {
+      const blob = new BlobCtor([payload.content], { type: payload.mimeType });
+      const objectUrl = urlApi.createObjectURL(blob);
+      const link = doc.createElement('a');
+      link.href = objectUrl;
+      link.download = payload.filename;
+      link.rel = 'noopener';
+      link.style.display = 'none';
+      const hostParent = doc.body ?? doc.documentElement;
+      hostParent?.appendChild(link);
+      link.click();
+      link.remove();
+      const schedule = win?.setTimeout ?? setTimeout;
+      schedule(() => {
+        try {
+          urlApi.revokeObjectURL(objectUrl);
+        } catch {
+          // Ignore revocation errors if host window has detached
+        }
+      }, 1000);
+    } catch {
+      this.callbacks.onToast('EXPORT_FAILED // 当前宿主环境暂不支持触发文件下载', 'warn');
+      return;
+    }
+
+    const fmtLabel = format === 'graphml' ? 'GraphML (.graphml)' : 'JSON Canvas (.canvas)';
+    const bridgeInfo =
+      payload.stats.crossEdgeCount > 0 ? ` · ${payload.stats.crossEdgeCount} 跨区桥` : '';
+    this.callbacks.onToast(
+      `EXPORT_DONE // 已导出 ${fmtLabel} · ${payload.stats.clusterCount} 扇区 / ${payload.stats.nodeCount} 节点 / ${payload.stats.edgeCount} 连线${bridgeInfo}`,
+    );
+  }
+
   destroy(): void {
     this.clearWaveTimers();
     if (!this.mounted) return;
     const doc = this.overlayEl.ownerDocument;
     const win = doc.defaultView ?? window;
     win.removeEventListener('mouseup', this.onWindowMouseUpBound);
+    doc.removeEventListener('mousedown', this.onDocMouseDownBound);
     doc.removeEventListener('keydown', this.onKeyDownBound);
   }
 }
