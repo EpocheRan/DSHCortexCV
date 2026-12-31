@@ -1118,18 +1118,6 @@ export class CortexStore {
     return edge;
   }
 
-  optimizeClusterTopology(clusterId?: string): boolean {
-    const active = this.getActiveNodeOrNull();
-    const targetCluster = clusterId ?? active?.cluster;
-    if (!targetCluster || !this.graph.clusters[targetCluster]) return false;
-    this.relayoutCluster(targetCluster);
-    this.emit({
-      kind: 'edge',
-      activeNodeId: this.graph.activeNodeId,
-    });
-    return true;
-  }
-
   runAutoGC(clusterId?: string): string[] {
     const targetCluster = clusterId ?? this.getActiveNode().cluster;
     const victims = this.graph.nodes

@@ -367,17 +367,17 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
 .ck-item { display: inline-flex; align-items: center; gap: 3px; }
 .ck-pip { width: 5px; height: 5px; display: inline-block; flex-shrink: 0; }
 
-.meh-actions { display: flex; align-items: stretch; border-left: 1px solid var(--cv-line-dim); }
+.meh-actions { display: flex; align-items: stretch; flex-shrink: 0; border-left: 1px solid var(--cv-line-dim); }
 .meh-btn {
   border: none; border-right: 1px solid var(--cv-line-dim);
   background: #080c10; color: var(--cv-ink-sec);
   padding: 0 9px; font-size: 9px; font-weight: 800; cursor: pointer;
-  transition: background 0.08s, color 0.08s; white-space: nowrap;
+  transition: background 0.08s, color 0.08s; white-space: nowrap; flex-shrink: 0;
 }
 .meh-btn:last-child { border-right: none; }
 .meh-btn:hover:not(:disabled) { background: var(--ch-bone); color: #05080b; }
 .meh-btn:disabled { opacity: 0.56; cursor: wait; }
-.meh-btn.k-infer { color: var(--ch-bio); }
+.meh-btn.k-infer { color: var(--ch-bio); letter-spacing: 0.02em; }
 .meh-btn.k-infer:hover:not(:disabled) { background: var(--ch-bio); color: #04120c; }
 .meh-btn.k-infer.is-busy { background: rgba(44, 230, 168, 0.16); color: var(--ch-acid); }
 .meh-btn.full { color: var(--ch-bone); background: #0e151c; position: relative; }
@@ -733,12 +733,14 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
 .dsh-right[data-tier="sm"] .topology-outline.force-open { display: block; }
 .dsh-right[data-tier="sm"] .vcr-line-2 { display: none; }
 .dsh-right[data-tier="sm"] .meh-btn { padding: 0 6px; font-size: 8.4px; }
+.dsh-right[data-tier="sm"] .meh-btn.k-infer { letter-spacing: 0; }
 .dsh-right[data-tier="sm"] .dock-big-name { font-size: 18px; }
 .dsh-right[data-tier="sm"] .ed-key { font-size: 8.5px; padding: 8px 2px; }
 
 .dsh-right[data-tier="xs"] .meh-manifesto { display: none; }
 .dsh-right[data-tier="xs"] .m-editorial-head { grid-template-columns: 1fr auto; }
 .dsh-right[data-tier="xs"] .meh-btn { padding: 0 5px; font-size: 8px; }
+.dsh-right[data-tier="xs"] .meh-btn.k-infer { letter-spacing: 0; }
 .dsh-right[data-tier="xs"] .topo-toggle-chip { display: block; }
 .dsh-right[data-tier="xs"] .topology-outline { display: none; top: 42px; right: 6px; left: 20px; }
 .dsh-right[data-tier="xs"] .topology-outline.force-open { display: block; }
