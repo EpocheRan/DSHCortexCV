@@ -259,3 +259,44 @@ test('Local Visor header: removes optimize-topo button and renames infer-relatio
   assert.ok(CORTEX_STYLES.includes('.dsh-right[data-tier="sm"] .meh-btn.k-infer { letter-spacing: 0; }'));
   assert.ok(CORTEX_STYLES.includes('.dsh-right[data-tier="xs"] .meh-btn.k-infer { letter-spacing: 0; }'));
 });
+
+test('Local Visor header: vertically centers .meh-telemetry alongside stacked slogan and channel key', async () => {
+  const localVisorSrc = await fs.readFile(
+    path.resolve(process.cwd(), 'src/ui/local-visor.ts'),
+    'utf8',
+  );
+  assert.equal(localVisorSrc.includes('meh-row-top'), false);
+  assert.equal(CORTEX_STYLES.includes('.meh-row-top'), false);
+
+  const manifestoMatch = localVisorSrc.match(
+    /<div class="meh-manifesto">([\s\S]*?)<\/div>\s*<div class="meh-actions mono">/,
+  );
+  assert.ok(manifestoMatch, 'expected .meh-manifesto block before .meh-actions');
+  const manifestoHtml = manifestoMatch[1];
+  assert.ok(manifestoHtml.includes('<div class="meh-manifesto-main">'));
+  assert.ok(manifestoHtml.includes('<span class="meh-slogan disp">'));
+  assert.ok(manifestoHtml.includes('<div class="cv-channel-key mono">'));
+  assert.ok(
+    manifestoHtml.indexOf('<div class="cv-channel-key mono">')
+      < manifestoHtml.indexOf('<span class="meh-telemetry mono"></span>'),
+    'expected .meh-telemetry to be a direct right-side sibling after .meh-manifesto-main',
+  );
+
+  assert.ok(
+    CORTEX_STYLES.includes(
+      '.meh-manifesto {\n  padding: 5px 10px; display: flex; align-items: center;\n  justify-content: space-between; min-width: 0; gap: 10px;\n}',
+    ),
+  );
+  assert.ok(
+    CORTEX_STYLES.includes(
+      '.meh-manifesto-main {\n  flex: 1; min-width: 0; display: flex; flex-direction: column;\n  justify-content: center; gap: 3px;\n}',
+    ),
+  );
+  assert.ok(
+    CORTEX_STYLES.includes(
+      '.meh-telemetry {\n  font-size: 8px; line-height: 1; color: var(--cv-ink-sec);\n  white-space: nowrap; flex-shrink: 0; display: inline-flex; align-items: center;\n}',
+    ),
+  );
+  assert.ok(CORTEX_STYLES.includes('.dsh-right[data-tier="sm"] .meh-telemetry { display: none; }'));
+  assert.ok(CORTEX_STYLES.includes('.dsh-right[data-tier="xs"] .meh-manifesto { display: none; }'));
+});

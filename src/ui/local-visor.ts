@@ -942,17 +942,17 @@ export class LocalVisorView {
           </button>
 
           <div class="meh-manifesto">
-            <div class="meh-row-top">
+            <div class="meh-manifesto-main">
               <span class="meh-slogan disp">GRAVITY // 广义相对论</span>
-              <span class="meh-telemetry mono"></span>
+              <div class="cv-channel-key mono">
+                <span class="ck-item"><i class="ck-pip" style="background:var(--ch-bone)"></i><span class="ck-txt">起源</span></span>
+                <span class="ck-item"><i class="ck-pip" style="background:var(--ch-acid)"></i><span class="ck-txt">栖居</span></span>
+                <span class="ck-item"><i class="ck-pip" style="background:var(--ch-bio)"></i><span class="ck-txt">存活</span></span>
+                <span class="ck-item"><i class="ck-pip" style="background:var(--ch-decay)"></i><span class="ck-txt">0轮</span></span>
+                <span class="ck-item"><i class="ck-pip" style="background:var(--ch-bridge)"></i><span class="ck-txt">跨区</span></span>
+              </div>
             </div>
-            <div class="cv-channel-key mono">
-              <span class="ck-item"><i class="ck-pip" style="background:var(--ch-bone)"></i><span class="ck-txt">起源</span></span>
-              <span class="ck-item"><i class="ck-pip" style="background:var(--ch-acid)"></i><span class="ck-txt">栖居</span></span>
-              <span class="ck-item"><i class="ck-pip" style="background:var(--ch-bio)"></i><span class="ck-txt">存活</span></span>
-              <span class="ck-item"><i class="ck-pip" style="background:var(--ch-decay)"></i><span class="ck-txt">0轮</span></span>
-              <span class="ck-item"><i class="ck-pip" style="background:var(--ch-bridge)"></i><span class="ck-txt">跨区</span></span>
-            </div>
+            <span class="meh-telemetry mono"></span>
           </div>
 
           <div class="meh-actions mono">

@@ -350,15 +350,21 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
 .meh-sub { font-size: 7.4px; font-weight: 900; letter-spacing: 0.04em; opacity: 0.82; }
 
 .meh-manifesto {
-  padding: 5px 10px; display: flex; flex-direction: column;
-  justify-content: center; min-width: 0; gap: 3px;
+  padding: 5px 10px; display: flex; align-items: center;
+  justify-content: space-between; min-width: 0; gap: 10px;
 }
-.meh-row-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
+.meh-manifesto-main {
+  flex: 1; min-width: 0; display: flex; flex-direction: column;
+  justify-content: center; gap: 3px;
+}
 .meh-slogan {
   font-size: 11px; font-weight: 900; color: var(--ch-bone);
   letter-spacing: 0.04em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.meh-telemetry { font-size: 8px; color: var(--cv-ink-sec); white-space: nowrap; flex-shrink: 0; }
+.meh-telemetry {
+  font-size: 8px; line-height: 1; color: var(--cv-ink-sec);
+  white-space: nowrap; flex-shrink: 0; display: inline-flex; align-items: center;
+}
 .cv-channel-key {
   display: flex; align-items: center; gap: 7px;
   font-size: 7.4px; font-weight: 800; color: var(--cv-ink-muted);
