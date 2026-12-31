@@ -956,8 +956,7 @@ export class LocalVisorView {
           </div>
 
           <div class="meh-actions mono">
-            <button type="button" class="meh-btn k-infer" data-act="infer-relations" title="AI 自动识别当前扇区节点间连线关系并更新">识关系</button>
-            <button type="button" class="meh-btn" data-act="optimize-topo" title="动态优化连线拓扑与子树排序">理线</button>
+            <button type="button" class="meh-btn k-infer" data-act="infer-relations" title="AI 自动透视当前扇区节点间连线关系并更新">关系透视</button>
             <button type="button" class="meh-btn" data-act="reset-view" title="视野归位 1:1">1:1</button>
             <button type="button" class="meh-btn full" data-act="open-global">星域(32)↗</button>
           </div>
@@ -1088,12 +1087,6 @@ export class LocalVisorView {
         else if (act === 'reset-view') this.resetView(true);
         else if (act === 'infer-relations') {
           void this.handleInferEdgeRelations();
-        }
-        else if (act === 'optimize-topo') {
-          if (this.store.optimizeClusterTopology()) {
-            this.frameClusterSmooth();
-            this.callbacks.onToast('TOPOLOGY // 已动态重排子树并优化连线轨道');
-          }
         }
         else if (act === 'open-global') this.callbacks.onOpenGlobal(false);
         else if (act === 'spine-expand') this.callbacks.onExpandFromSpine?.();
@@ -2290,7 +2283,7 @@ export class LocalVisorView {
     if (!btn) return;
     btn.disabled = this.inferringRelations;
     btn.classList.toggle('is-busy', this.inferringRelations);
-    btn.textContent = this.inferringRelations ? '识别中…' : '识关系';
+    btn.textContent = this.inferringRelations ? '透视中…' : '关系透视';
   }
 
   private async handleInferEdgeRelations(): Promise<void> {

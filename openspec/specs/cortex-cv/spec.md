@@ -231,10 +231,10 @@ DSH 宿主模式下，系统 SHALL 将跨全部工作区的知识区（`SectorCl
 - **THEN** 浮层展示明确的重名提示且不创建重复节点或多余子会话
 
 ### Requirement: 一键 AI 自动识别并更新连线关系
-系统 SHALL 注册受控提示词 `cortex.edge-relation-infer`（`fast` / `json`，同步至 `AGENTS.md`）与 TypeBox 契约 `InferredEdgeRelationSchema`，经 `renderPrompt` 实现 `inferEdgeRelations` 管线及离线确定性回退；监视腔 `.meh-actions` 须提供 `识关系` 按钮（含忙碌态与防重入），完成后批量更新当前扇区边 `label`、持久化、重绘并汇报更新条数。
+系统 SHALL 注册受控提示词 `cortex.edge-relation-infer`（`fast` / `json`，同步至 `AGENTS.md`）与 TypeBox 契约 `InferredEdgeRelationSchema`，经 `renderPrompt` 实现 `inferEdgeRelations` 管线及离线确定性回退；监视腔 `.meh-actions` 须提供 `关系透视` 按钮（含忙碌态 `透视中…` 与防重入，且不再保留独立的 `理线` 按钮），完成后批量更新当前扇区边 `label`、持久化、重绘并汇报更新条数。
 
 #### Scenario: AI 识别当前扇区连线关系并批量更新
-- **WHEN** 用户点击顶部 `识关系` 按钮且当前扇区存在节点间连线
+- **WHEN** 用户点击顶部 `关系透视` 按钮且当前扇区存在节点间连线
 - **THEN** 宿主通过 `cortex.edge-relation-infer` 提示词管线推断简洁中文语义关系短标签（2~8 字），校验 JSON 契约后批量更新边 `label`、持久化并重绘，Toast 汇报更新条数
 
 #### Scenario: 离线模式或无连线扇区平滑处理

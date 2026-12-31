@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import {
+  CORTEX_STYLES,
   CortexStore,
   LocalFallbackHostAdapter,
   assertValidInferredEdgeRelations,
@@ -237,4 +238,24 @@ test('Feature 3: prompt registration, TypeBox contract, inferEdgeRelations pipel
     await fs.rm(tmpDir, { recursive: true, force: true });
     await fs.rm(tmpDataDir, { recursive: true, force: true });
   }
+});
+
+test('Local Visor header: removes optimize-topo button and renames infer-relations to 关系透视 with nowrap styles', async () => {
+  const localVisorSrc = await fs.readFile(
+    path.resolve(process.cwd(), 'src/ui/local-visor.ts'),
+    'utf8',
+  );
+  assert.equal(localVisorSrc.includes('data-act="optimize-topo"'), false);
+  assert.equal(localVisorSrc.includes('>理线<'), false);
+  assert.equal(localVisorSrc.includes('>识关系<'), false);
+  assert.equal(localVisorSrc.includes("'识关系'"), false);
+  assert.ok(localVisorSrc.includes('data-act="infer-relations"'));
+  assert.ok(localVisorSrc.includes('>关系透视</button>'));
+  assert.ok(localVisorSrc.includes("this.inferringRelations ? '透视中…' : '关系透视'"));
+
+  assert.ok(CORTEX_STYLES.includes('.meh-actions { display: flex; align-items: stretch; flex-shrink: 0;'));
+  assert.ok(CORTEX_STYLES.includes('white-space: nowrap; flex-shrink: 0;'));
+  assert.ok(CORTEX_STYLES.includes('.meh-btn.k-infer { color: var(--ch-bio); letter-spacing: 0.02em; }'));
+  assert.ok(CORTEX_STYLES.includes('.dsh-right[data-tier="sm"] .meh-btn.k-infer { letter-spacing: 0; }'));
+  assert.ok(CORTEX_STYLES.includes('.dsh-right[data-tier="xs"] .meh-btn.k-infer { letter-spacing: 0; }'));
 });
