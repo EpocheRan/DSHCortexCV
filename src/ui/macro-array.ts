@@ -885,7 +885,7 @@ export class MacroArrayView implements GlobalOpticSource {
               ${
                 beaconMode
                   ? ''
-                  : `<text x="${(x0 + 11).toFixed(1)}" y="${(y0 + 56).toFixed(1)}" font-family="JetBrains Mono, monospace" font-size="8.2" fill="${isSignalLost ? '#ff6b7d' : '#8297a8'}">${isSignalLost ? '丢失信号 · 根会话已归档或删除，无法返回' : `ORIGIN: ${escapeHtml(cl.rootId)}`}</text>`
+                  : `<text x="${(x0 + 11).toFixed(1)}" y="${(y0 + 56).toFixed(1)}" font-family="JetBrains Mono, monospace" font-size="8.2" fill="${isSignalLost ? '#ff6b7d' : '#8297a8'}">${isSignalLost ? '丢失信号 · 根会话已归档或删除' : `ORIGIN: ${escapeHtml(cl.rootId)}`}</text>`
               }
               ${
                 brCnt > 0
@@ -1091,7 +1091,7 @@ export class MacroArrayView implements GlobalOpticSource {
     }
     if (cardEl) {
       const primaryBtn = isSignalLost
-        ? `<span class="gls-signal-lost-pill mono">SIGNAL LOST · 根会话已归档或删除，无法返回</span>`
+        ? `<span class="gls-signal-lost-pill mono">SIGNAL LOST · 根会话已归档或删除</span>`
         : `<button type="button" class="gls-teleport-btn mono" data-gl-act="teleport">迁入此独立会话 ↗</button>`;
       const deleteBtn = `<button type="button" class="gls-del-btn mono" data-gl-del-req="${escapeHtml(cl.id)}">删除此区</button>`;
 
