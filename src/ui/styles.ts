@@ -792,7 +792,7 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
 .gl-top {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
   padding: 6px 10px; background: var(--cv-bezel); border-bottom: 1px solid var(--cv-line-dim);
-  flex-shrink: 0; flex-wrap: wrap;
+  flex-shrink: 0; flex-wrap: wrap; position: relative; z-index: 30; overflow: visible;
 }
 .gl-brand {
   display: flex; align-items: center; gap: 6px;
@@ -818,6 +818,32 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
 .gl-tool-btn.em-sweep { border-color: rgba(255, 136, 26, 0.65); color: var(--ch-bridge); }
 .gl-tool-btn.em-sweep:hover, .gl-tool-btn.em-sweep.sweeping { background: var(--ch-bridge); color: #090500; border-color: var(--ch-bridge); }
 .gl-divider { width: 1px; height: 16px; background: var(--cv-line-mid); display: inline-block; margin: 0 2px; }
+.gl-export-wrap { position: relative; display: inline-flex; align-items: center; }
+.gl-tool-btn.em-export { border-color: rgba(191, 255, 0, 0.35); color: var(--ch-bone); }
+.gl-tool-btn.em-export:hover { border-color: var(--ch-acid); color: var(--ch-acid); }
+.gl-tool-btn.em-export.act { background: var(--ch-acid); color: var(--ch-acid-ink); border-color: var(--ch-acid); }
+.gl-export-menu {
+  position: absolute; top: calc(100% + 5px); right: 0; z-index: 40;
+  min-width: 172px; padding: 4px;
+  background: rgba(8, 13, 19, 0.98);
+  border: 1px solid #2b4156; border-top: 2px solid var(--ch-acid);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.72);
+  display: flex; flex-direction: column; gap: 3px;
+}
+.gl-export-menu[hidden] { display: none; }
+.gl-export-item {
+  width: 100%; height: 26px; padding: 0 8px;
+  background: #0b1219; border: 1px solid transparent;
+  color: var(--ch-bone); font-size: 9px; font-weight: 800;
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  cursor: pointer; text-align: left; white-space: nowrap;
+}
+.gl-export-item:hover {
+  background: #13212f; border-color: var(--ch-acid); color: var(--ch-acid);
+}
+.gl-export-item-title { letter-spacing: 0.03em; }
+.gl-export-item-ext { font-size: 8px; color: var(--ch-bio); font-weight: 700; }
+.gl-export-item:hover .gl-export-item-ext { color: var(--ch-acid); }
 .gl-top-right { display: flex; align-items: center; gap: 10px; font-size: 8.5px; color: var(--cv-ink-sec); }
 .gl-close-btn {
   height: 24px; padding: 0 9px; background: #18090d; border: 1px solid var(--ch-decay);
