@@ -40,6 +40,18 @@ export const CrossSectorBridgeListSchema = Type.Array(CrossSectorBridgeSuggestio
   maxItems: 4,
 });
 
+export const InferredEdgeRelationSchema = Type.Object(
+  {
+    edgeId: Type.String({ minLength: 1, maxLength: 120 }),
+    label: Type.String({ minLength: 1, maxLength: 24 }),
+  },
+  { additionalProperties: false },
+);
+
+export const InferredEdgeRelationListSchema = Type.Array(InferredEdgeRelationSchema, {
+  maxItems: 120,
+});
+
 export const HostGraphSnapshotSchema = Type.Object(
   {
     graph: WorkspaceGraphSchema,
@@ -157,6 +169,7 @@ export type ResponsiveTier = Static<typeof ResponsiveTierSchema>;
 export type MacroTopologyMode = Static<typeof MacroTopologyModeSchema>;
 export type ExtractedConcept = Static<typeof ExtractedConceptSchema>;
 export type CrossSectorBridgeSuggestion = Static<typeof CrossSectorBridgeSuggestionSchema>;
+export type InferredEdgeRelation = Static<typeof InferredEdgeRelationSchema>;
 export type HostGraphSnapshot = Static<typeof HostGraphSnapshotSchema>;
 export type BridgeEvent = Static<typeof BridgeEventSchema>;
 export type ExtractLlmMode = Static<typeof ExtractLlmModeSchema>;
@@ -221,6 +234,16 @@ export function assertValidBridgeSuggestions(input: unknown): CrossSectorBridgeS
     .map((err) => `${err.path || '/'}: ${err.message}`)
     .join('; ');
   throw new Error(`CrossSectorBridgeList contract violation: ${issues}`);
+}
+
+export function assertValidInferredEdgeRelations(input: unknown): InferredEdgeRelation[] {
+  if (Value.Check(InferredEdgeRelationListSchema, input)) {
+    return input;
+  }
+  const issues = [...Value.Errors(InferredEdgeRelationListSchema, input)]
+    .map((err) => `${err.path || '/'}: ${err.message}`)
+    .join('; ');
+  throw new Error(`InferredEdgeRelationList contract violation: ${issues}`);
 }
 
 export function assertValidHostGraphSnapshot(input: unknown): HostGraphSnapshot {

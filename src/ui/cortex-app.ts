@@ -1,14 +1,19 @@
 import type { ResponsiveTier } from '../contracts/bridge.schema.js';
 import type { SessionTranscript, WorkspaceGraph } from '../contracts/graph.schema.js';
 import type { CortexStore } from '../core/store.js';
-import type { LlmInvokeFn } from '../host/prompt-pipeline.js';
+import { inferEdgeRelations, type LlmInvokeFn } from '../host/prompt-pipeline.js';
 import {
   bindSelectionActionPill,
   ConceptBranchController,
   renderHighlightedTextHtml,
   type SelectionPillController,
 } from './concept-engine.js';
-import { LocalVisorView } from './local-visor.js';
+import {
+  LocalVisorView,
+  type EdgeRelationInferActionResult,
+  type ManualNodeCreateRequest,
+  type ManualNodeCreateResult,
+} from './local-visor.js';
 import { MacroArrayView } from './macro-array.js';
 import { OpticalFieldEngine } from './optical-field.js';
 import { mountFluidSplitters, type SplitterController } from './shell-splitters.js';
@@ -34,6 +39,12 @@ export interface CortexAppOptions {
   readonly onArchiveSessions?: (sessionIds: readonly string[]) => void;
   readonly onDeleteSector?: (clusterId: string) => void;
   readonly onPowerChange?: (enabled: boolean) => void;
+  readonly onManualCreateNode?: (
+    req: ManualNodeCreateRequest,
+  ) => Promise<ManualNodeCreateResult>;
+  readonly onInferEdgeRelations?: (
+    clusterId: string,
+  ) => Promise<EdgeRelationInferActionResult>;
 }
 
 export class CortexApp {
@@ -210,6 +221,78 @@ export class CortexApp {
         }
         this.renderWorkbenchChrome(true);
       },
+      onManualCreateNode: async (req) => {
+        if (this.options.onManualCreateNode) {
+          const res = await this.options.onManualCreateNode(req);
+          if (res.created) {
+            this.renderWorkbenchChrome(true);
+          }
+          return res;
+        }
+        const res = this.store.spawnOrTeleport({
+          term: req.term,
+          spawnKind: 'manual',
+          edgeLabel: req.edgeLabel,
+          parentNodeId: req.parentNodeId,
+        });
+        if (res.created) {
+          this.renderWorkbenchChrome(true);
+          return { created: true, nodeId: res.node.id };
+        }
+        return { created: false, error: `节点「${req.term}」已存在或当前扇区不可写入` };
+      },
+      onInferEdgeRelations: async (clusterId) => {
+        if (this.options.onInferEdgeRelations) {
+          return this.options.onInferEdgeRelations(clusterId);
+        }
+        const cl = this.store.getCluster(clusterId);
+        const clusterNodes = this.store.getClusterNodes(clusterId);
+        const nodeIds = new Set(clusterNodes.map((n) => n.id));
+        const edges = this.store
+          .getGraph()
+          .edges.filter((e) => !e.cross && nodeIds.has(e.from) && nodeIds.has(e.to));
+        if (edges.length === 0) {
+          return { updatedCount: 0, totalEdges: 0, usedFallback: false };
+        }
+        const orderedNodes = [...clusterNodes].sort((a, b) =>
+          a.id === cl?.rootId ? -1 : b.id === cl?.rootId ? 1 : 0,
+        );
+        const out = await inferEdgeRelations(
+          {
+            sectorSlogan: cl?.slogan ?? clusterId,
+            nodes: orderedNodes.map((n) => {
+              const tr = this.store.getTranscript(n.sessionId);
+              const summary = tr.messages
+                .slice(-4)
+                .map((m) => m.text.trim())
+                .filter(Boolean)
+                .join(' ')
+                .slice(0, 180);
+              return {
+                id: n.id,
+                title: n.title,
+                ...(n.note ? { note: n.note } : {}),
+                ...(n.sourceExcerpt ? { sourceExcerpt: n.sourceExcerpt } : {}),
+                ...(summary ? { summary } : {}),
+              };
+            }),
+            edges: edges.map((e) => ({
+              edgeId: e.id,
+              from: e.from,
+              to: e.to,
+              currentLabel: e.label,
+            })),
+          },
+          this.options.invokeLlm,
+        );
+        const updated = this.store.updateEdgeLabelsBatch(out.relations);
+        return {
+          updatedCount: updated.length,
+          totalEdges: edges.length,
+          usedFallback: out.usedFallback,
+          ...(out.fallbackReason ? { fallbackReason: out.fallbackReason } : {}),
+        };
+      },
     });
 
     this.macroArray = new MacroArrayView(this.overlayEl, this.store, {
@@ -268,7 +351,7 @@ export class CortexApp {
             this.options.onPersist?.(snap.graph, snap.transcripts);
           }
         };
-        if (ev.kind === 'prune' || ev.kind === 'gc' || ev.kind === 'note') {
+        if (ev.kind === 'prune' || ev.kind === 'gc' || ev.kind === 'note' || ev.kind === 'edge') {
           this.persistTimer = null;
           flushPersist();
         } else {
@@ -309,12 +392,13 @@ export class CortexApp {
         if (next) this.localVisor.launchReticleTo(prev, next);
       }
       if (
-        ev.kind === 'spawn' ||
-        ev.kind === 'edge' ||
-        ev.kind === 'fold' ||
-        ev.kind === 'prune' ||
-        ev.kind === 'gc' ||
-        ev.kind === 'sector-create'
+        !ev.preserveCamera &&
+        (ev.kind === 'spawn' ||
+          ev.kind === 'edge' ||
+          ev.kind === 'fold' ||
+          ev.kind === 'prune' ||
+          ev.kind === 'gc' ||
+          ev.kind === 'sector-create')
       ) {
         this.localVisor.frameClusterSmooth();
       }

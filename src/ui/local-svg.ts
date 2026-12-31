@@ -120,7 +120,7 @@ export function renderPhysicalCVEdgeSvg(
   const mainStrokeW = touchesCur ? 1.5 : isSecondary ? 1.05 : 1.1;
 
   if (lodDetail === 'compact' && !touchesCur) {
-    return `<g class="edge-group" data-from="${escapeHtml(edge.from)}" data-to="${escapeHtml(edge.to)}" opacity="${baseOp}"><path class="cv-trace-hi" d="${fullPoly}" fill="none" stroke="${col}" stroke-width="${mainStrokeW}" stroke-linejoin="miter" ${dashAttr}/></g>`;
+    return `<g class="edge-group" data-edge-id="${escapeHtml(edge.id)}" data-from="${escapeHtml(edge.from)}" data-to="${escapeHtml(edge.to)}" opacity="${baseOp}"><path class="cv-trace-hi" d="${fullPoly}" fill="none" stroke="${col}" stroke-width="${mainStrokeW}" stroke-linejoin="miter" ${dashAttr}/></g>`;
   }
 
   const hotCore = touchesCur
@@ -131,10 +131,10 @@ export function renderPhysicalCVEdgeSvg(
         ? '#d6f4ff'
         : '#d6fff0';
   const safeLabel = escapeHtml(edge.label);
-  const tagW = Math.max(46, edge.label.length * 8.4 + 12);
+  const tagW = Math.max(48, edge.label.length * 8.4 + 14);
   const tagX = isSecondary ? labelPos[0] - tagW * 0.5 : labelPos[0] + 6;
-  const tagY = labelPos[1] - 5.5;
-  const textX = isSecondary ? labelPos[0] : tagX + 4;
+  const tagY = labelPos[1] - 6;
+  const textX = isSecondary ? labelPos[0] : tagX + 5;
   const textAnchor = isSecondary ? 'middle' : 'start';
 
   // Per-edge deterministic seed for organic fractured thickness/luminance contrast
@@ -187,7 +187,7 @@ export function renderPhysicalCVEdgeSvg(
   const secondKnot = pts.length >= 6 ? pts[pts.length - 3]! : null;
 
   return `
-    <g class="edge-group" data-edge-kind="${isSecondary ? 'secondary' : 'tree'}" data-from="${escapeHtml(edge.from)}" data-to="${escapeHtml(edge.to)}" opacity="${baseOp}">
+    <g class="edge-group" data-edge-id="${escapeHtml(edge.id)}" data-edge-kind="${isSecondary ? 'secondary' : 'tree'}" data-from="${escapeHtml(edge.from)}" data-to="${escapeHtml(edge.to)}" opacity="${baseOp}">
       <path class="cv-trace-hi" d="${fullPoly}" fill="none" stroke="${col}" stroke-width="${touchesCur ? 0.62 : 0.5}" stroke-dasharray="${ghostDash}" opacity="${touchesCur ? 0.58 : 0.44}"/>
       ${shardAAligned ? `<line class="cv-trace-hi" x1="${sa0x.toFixed(1)}" y1="${sa0y.toFixed(1)}" x2="${sa1x.toFixed(1)}" y2="${sa1y.toFixed(1)}" stroke="${col}" stroke-width="${touchesCur ? 1.7 : 1.35}" opacity="${touchesCur ? 0.88 : 0.78}"/>` : ''}
       ${shardBAligned ? `<line class="cv-trace-hi" x1="${sb0x.toFixed(1)}" y1="${sb0y.toFixed(1)}" x2="${sb1x.toFixed(1)}" y2="${sb1y.toFixed(1)}" stroke="${col}" stroke-width="${touchesCur ? 2.45 : 2.05}" opacity="${touchesCur ? 0.98 : 0.9}"/>` : ''}
@@ -208,8 +208,11 @@ export function renderPhysicalCVEdgeSvg(
       <rect x="${(debrisAX - 1.4).toFixed(1)}" y="${(debrisAY - 1.4).toFixed(1)}" width="2.8" height="2.8" fill="${col}" opacity="0.92"/>
       <rect x="${(p3[0] - 2.4).toFixed(1)}" y="${(p3[1] - 1.6).toFixed(1)}" width="4.8" height="3.2" fill="${col}"/>
       <rect x="${(p3[0] - 0.85).toFixed(1)}" y="${(p3[1] - 0.85).toFixed(1)}" width="1.7" height="1.7" fill="${hotCore}"/>
-      <rect x="${tagX.toFixed(1)}" y="${tagY.toFixed(1)}" width="${tagW.toFixed(0)}" height="11" fill="rgba(6,10,14,0.88)" ${isSecondary ? `stroke="${col}" stroke-width="0.55" stroke-opacity="0.48"` : ''}/>
-      <text class="edge-lbl-txt" x="${textX.toFixed(1)}" y="${(tagY + 8.1).toFixed(1)}" text-anchor="${textAnchor}" font-family="JetBrains Mono, monospace" font-size="7.1" font-weight="800" fill="${col}">/${safeLabel}</text>
+      <g class="edge-label-hit" data-interactive="edge-label" data-edge-id="${escapeHtml(edge.id)}" data-from="${escapeHtml(edge.from)}" data-to="${escapeHtml(edge.to)}">
+        <title>点击编辑连线关系：/${safeLabel}</title>
+        <rect class="edge-lbl-bg" x="${tagX.toFixed(1)}" y="${tagY.toFixed(1)}" width="${tagW.toFixed(0)}" height="12" fill="rgba(6,10,14,0.9)" stroke="${col}" stroke-width="${isSecondary ? '0.55' : '0.45'}" stroke-opacity="${isSecondary ? '0.52' : '0.3'}"/>
+        <text class="edge-lbl-txt" x="${textX.toFixed(1)}" y="${(tagY + 8.6).toFixed(1)}" text-anchor="${textAnchor}" font-family="JetBrains Mono, monospace" font-size="7.1" font-weight="800" fill="${col}">/${safeLabel}</text>
+      </g>
     </g>
   `;
 }

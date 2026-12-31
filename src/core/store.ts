@@ -42,11 +42,13 @@ export interface CortexStoreChangeEvent {
   readonly activeNodeId: string;
   readonly affectedIds?: readonly string[];
   readonly skipPersist?: boolean;
+  readonly preserveCamera?: boolean;
 }
 
 export interface SpawnNodeOptions {
   readonly term: string;
   readonly spawnKind: string;
+  readonly edgeLabel?: string;
   readonly parentNodeId?: string;
   readonly initialAssistantText?: string;
   readonly quickAsk?: string;
@@ -60,6 +62,17 @@ export interface SpawnNodeResult {
   readonly created: boolean;
   readonly node: GraphNode;
   readonly prevNodeId: string;
+}
+
+export function sanitizeEdgeLabel(rawLabel: string): string {
+  const cleaned = rawLabel
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^\/+/, '')
+    .trim();
+  if (!cleaned) return '';
+  return cleaned.length > 24 ? cleaned.slice(0, 24).trim() : cleaned;
 }
 
 const GENERIC_PLACEHOLDER_RE = /^(?:待探索主题|当前会话|新会话|未命名会话|New Session|会话-\d+(?:-\d+)?)$/i;
@@ -849,11 +862,17 @@ export class CortexStore {
       updatedAt: now,
     };
 
+    const fallbackEdgeLabel = options.spawnKind === 'manual' ? '手动新增' : options.spawnKind;
+    const edgeLabel =
+      sanitizeEdgeLabel(options.edgeLabel ?? '') ||
+      sanitizeEdgeLabel(fallbackEdgeLabel) ||
+      '手动新增';
+
     const newEdge: GraphEdge = {
       id: `e-${String(this.edgeSeq++).padStart(3, '0')}`,
       from: prev.id,
       to: newNode.id,
-      label: options.spawnKind,
+      label: edgeLabel,
       cross: false,
     };
 
@@ -974,7 +993,11 @@ export class CortexStore {
     node.updatedAt = Date.now();
     const pe = this.graph.edges.find((e) => e.to === node.id && !e.cross);
     if (pe) {
-      pe.label = node.pinned ? '钉住留存' : (node.spawnKind ?? '0轮速查');
+      pe.label = node.pinned
+        ? '钉住留存'
+        : node.spawnKind === 'manual'
+          ? '手动新增'
+          : (node.spawnKind ?? '0轮速查');
     }
     this.emit({ kind: 'pin', activeNodeId: this.graph.activeNodeId, affectedIds: [node.id] });
     return node.pinned;
@@ -1017,6 +1040,53 @@ export class CortexStore {
     return node;
   }
 
+  getEdge(edgeId: string): GraphEdge | undefined {
+    return this.graph.edges.find((e) => e.id === edgeId);
+  }
+
+  updateEdgeLabel(edgeId: string, label: string): GraphEdge | null {
+    const edge = this.graph.edges.find((e) => e.id === edgeId);
+    const cleaned = sanitizeEdgeLabel(label);
+    if (!edge || !cleaned) return null;
+    if (edge.label === cleaned) return edge;
+    edge.label = cleaned;
+    this.emit({
+      kind: 'edge',
+      activeNodeId: this.graph.activeNodeId,
+      affectedIds: [edge.id, edge.from, edge.to],
+      preserveCamera: true,
+    });
+    return edge;
+  }
+
+  updateEdgeLabelsBatch(
+    updates: readonly { readonly edgeId: string; readonly label: string }[],
+  ): GraphEdge[] {
+    if (updates.length === 0) return [];
+    const edgeById = new Map(this.graph.edges.map((e) => [e.id, e]));
+    const updated: GraphEdge[] = [];
+    const affected = new Set<string>();
+    for (const item of updates) {
+      const edge = edgeById.get(item.edgeId);
+      const cleaned = sanitizeEdgeLabel(item.label);
+      if (!edge || !cleaned || edge.label === cleaned) continue;
+      edge.label = cleaned;
+      updated.push(edge);
+      affected.add(edge.id);
+      affected.add(edge.from);
+      affected.add(edge.to);
+    }
+    if (updated.length > 0) {
+      this.emit({
+        kind: 'edge',
+        activeNodeId: this.graph.activeNodeId,
+        affectedIds: [...affected],
+        preserveCamera: true,
+      });
+    }
+    return updated;
+  }
+
   addManualEdge(fromId: string, toId: string, label = '手动连线'): GraphEdge | null {
     if (fromId === toId) return null;
     const a = this.getNode(fromId);
@@ -1028,11 +1098,12 @@ export class CortexStore {
     );
     if (exists) return null;
 
+    const cleanLabel = sanitizeEdgeLabel(label) || '手动连线';
     const edge: GraphEdge = {
       id: `e-${String(this.edgeSeq++).padStart(3, '0')}`,
       from: fromId,
       to: toId,
-      label,
+      label: cleanLabel,
       cross: a.cluster !== b.cluster,
     };
     this.graph.edges.push(edge);

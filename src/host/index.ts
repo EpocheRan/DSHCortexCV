@@ -7,6 +7,7 @@ import {
   type ExtractLlmMode,
   type HostGraphSnapshot,
   type HostModelCatalog,
+  type InferredEdgeRelation,
 } from '../contracts/bridge.schema.js';
 import {
   assertValidSessionTranscript,
@@ -17,6 +18,7 @@ import {
 import { createBlankWorkspace } from '../core/seed.js';
 import { CortexStore } from '../core/store.js';
 import {
+  inferEdgeRelations,
   renderOriginAnchorSystemContext,
   runConceptExtractPrompt,
   runCrossSectorBridgePrompt,
@@ -71,6 +73,16 @@ export interface ExtractLlmTestResult {
   readonly error?: string;
 }
 
+export interface ClusterEdgeRelationInferResult {
+  readonly clusterId: string;
+  readonly updatedCount: number;
+  readonly totalEdges: number;
+  readonly usedFallback: boolean;
+  readonly fallbackReason?: string;
+  readonly relations: InferredEdgeRelation[];
+  readonly snapshot: HostGraphSnapshot;
+}
+
 export interface CortexHostController {
   readonly adapter: DshSessionHostAdapter;
   getSnapshot(sessionMeta?: { sessionId?: string; title?: string }): Promise<HostGraphSnapshot>;
@@ -117,6 +129,7 @@ export interface CortexHostController {
   spawnChildNode(params: {
     term: string;
     spawnKind: string;
+    edgeLabel?: string;
     parentNodeId?: string;
     sourceExcerpt?: string;
     childSessionId?: string;
@@ -126,6 +139,9 @@ export interface CortexHostController {
     anchor: OriginAnchorOutput;
     snapshot: HostGraphSnapshot;
   }>;
+  inferClusterEdgeRelations(params?: {
+    clusterId?: string;
+  }): Promise<ClusterEdgeRelationInferResult>;
   extractConceptsForReply(params: {
     sessionId?: string;
     nodeId: string;
@@ -691,7 +707,7 @@ export function createCortexHostController(
       await adapter.persistGraphOnly(graph);
     },
 
-    async spawnChildNode({ term, spawnKind, parentNodeId, sourceExcerpt, childSessionId }) {
+    async spawnChildNode({ term, spawnKind, edgeLabel, parentNodeId, sourceExcerpt, childSessionId }) {
       const store = await ensureStore();
       const cleanTerm = term.trim();
       const existing = store.getNode(cleanTerm);
@@ -752,6 +768,7 @@ export function createCortexHostController(
       const result = store.spawnOrTeleport({
         term: cleanTerm,
         spawnKind,
+        ...(edgeLabel ? { edgeLabel } : {}),
         parentNodeId: parent.id,
         sessionId,
         ...(sourceExcerpt ? { sourceExcerpt } : {}),
@@ -834,6 +851,106 @@ export function createCortexHostController(
     async getRuntimeAnchorForSession(sessionId) {
       const store = await ensureStore();
       return renderAnchorForStoreSession(store, sessionId);
+    },
+
+    async inferClusterEdgeRelations(params) {
+      const [store, settings] = await Promise.all([
+        ensureStore(),
+        loadCortexSettings(options.settingsPath, options.dataDir),
+      ]);
+      const activeNode = store.getActiveNodeOrNull();
+      const targetClusterId = params?.clusterId?.trim() || activeNode?.cluster || '';
+      const cluster = targetClusterId ? store.getCluster(targetClusterId) : undefined;
+      if (!cluster) {
+        return {
+          clusterId: targetClusterId,
+          updatedCount: 0,
+          totalEdges: 0,
+          usedFallback: false,
+          fallbackReason: '未找到目标知识扇区',
+          relations: [],
+          snapshot: buildSnapshot(store),
+        };
+      }
+      if (cluster.signalLost) {
+        return {
+          clusterId: cluster.id,
+          updatedCount: 0,
+          totalEdges: 0,
+          usedFallback: false,
+          fallbackReason: '当前扇区处于只读信号丢失状态',
+          relations: [],
+          snapshot: buildSnapshot(store),
+        };
+      }
+
+      const clusterNodes = store.getClusterNodes(cluster.id);
+      const nodeIdSet = new Set(clusterNodes.map((n) => n.id));
+      const targetEdges = store
+        .getGraph()
+        .edges.filter((e) => !e.cross && nodeIdSet.has(e.from) && nodeIdSet.has(e.to));
+
+      if (targetEdges.length === 0) {
+        return {
+          clusterId: cluster.id,
+          updatedCount: 0,
+          totalEdges: 0,
+          usedFallback: false,
+          relations: [],
+          snapshot: buildSnapshot(store),
+        };
+      }
+
+      // Place root node first so fallback heuristics can identify root edges reliably
+      const orderedNodes = [...clusterNodes].sort((a, b) =>
+        a.id === cluster.rootId ? -1 : b.id === cluster.rootId ? 1 : 0,
+      );
+      const nodeContexts = orderedNodes.map((n) => {
+        const tr = store.getTranscript(n.sessionId);
+        const summary = tr.messages
+          .slice(-4)
+          .map((m) => m.text.trim())
+          .filter(Boolean)
+          .join(' ')
+          .slice(0, 180);
+        return {
+          id: n.id,
+          title: n.title,
+          ...(n.note ? { note: n.note } : {}),
+          ...(n.sourceExcerpt ? { sourceExcerpt: n.sourceExcerpt } : {}),
+          ...(summary ? { summary } : {}),
+        };
+      });
+
+      const output = await inferEdgeRelations(
+        {
+          sectorSlogan: cluster.slogan,
+          nodes: nodeContexts,
+          edges: targetEdges.map((e) => ({
+            edgeId: e.id,
+            from: e.from,
+            to: e.to,
+            currentLabel: e.label,
+          })),
+        },
+        resolveExtractInvoker(settings),
+      );
+
+      const updated = store.updateEdgeLabelsBatch(output.relations);
+      if (updated.length > 0) {
+        const { graph, transcripts } = store.getSnapshot();
+        await adapter.persistSnapshot(graph, transcripts);
+      }
+
+      return {
+        clusterId: cluster.id,
+        updatedCount: updated.length,
+        totalEdges: targetEdges.length,
+        usedFallback: output.usedFallback,
+        ...(output.fallbackReason ? { fallbackReason: output.fallbackReason } : {}),
+        relations: output.relations,
+        snapshot: buildSnapshot(store),
+      };
     },
 
     async suggestCrossSectorBridges(nodeId) {
@@ -1224,6 +1341,8 @@ export function apply(
               case 'spawn': {
                 const term = typeof body.term === 'string' ? body.term : '';
                 const spawnKind = typeof body.spawnKind === 'string' ? body.spawnKind : '点词分化';
+                const edgeLabel =
+                  typeof body.edgeLabel === 'string' ? body.edgeLabel : undefined;
                 const parentNodeId =
                   typeof body.parentNodeId === 'string' ? body.parentNodeId : undefined;
                 const sourceExcerpt =
@@ -1241,6 +1360,7 @@ export function apply(
                 const result = await ctrl.spawnChildNode({
                   term,
                   spawnKind,
+                  ...(edgeLabel ? { edgeLabel } : {}),
                   ...(parentNodeId ? { parentNodeId } : {}),
                   ...(sourceExcerpt ? { sourceExcerpt } : {}),
                   ...(childSessionId ? { childSessionId } : {}),
@@ -1325,6 +1445,24 @@ export function apply(
                 const nodeId = typeof body.nodeId === 'string' ? body.nodeId : '';
                 const result = await ctrl.suggestCrossSectorBridges(nodeId);
                 return jsonResponse({ ok: true, result });
+              }
+              case 'infer-edge-relations': {
+                const clusterId =
+                  typeof body.clusterId === 'string' && body.clusterId.trim()
+                    ? body.clusterId.trim()
+                    : undefined;
+                const result = await ctrl.inferClusterEdgeRelations(
+                  clusterId ? { clusterId } : undefined,
+                );
+                if (result.usedFallback && result.fallbackReason) {
+                  ctx.logger?.warn?.(
+                    `dsh-cortex-cv: infer-edge-relations fell back (${result.fallbackReason})`,
+                  );
+                }
+                return jsonResponse({
+                  ok: true,
+                  result: { ...result, snapshot: shapeSnap(result.snapshot) },
+                });
               }
               default:
                 return jsonResponse({ ok: false, error: 'Unknown action' }, 400);

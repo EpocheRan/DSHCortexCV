@@ -1,10 +1,13 @@
 import {
   assertValidBridgeSuggestions,
   assertValidExtractedConcepts,
+  assertValidInferredEdgeRelations,
   type CrossSectorBridgeSuggestion,
   type ExtractedConcept,
+  type InferredEdgeRelation,
 } from '../contracts/bridge.schema.js';
 import type { GraphNode } from '../contracts/graph.schema.js';
+import { sanitizeEdgeLabel } from '../core/store.js';
 import { getPromptById } from '../prompts/registry.js';
 import { renderPrompt, type RenderedPrompt } from '../prompts/render.js';
 
@@ -50,6 +53,34 @@ export interface CrossSectorBridgeOutput {
   readonly rendered: RenderedPrompt;
   readonly suggestions: CrossSectorBridgeSuggestion[];
   readonly usedFallback: boolean;
+}
+
+export interface EdgeRelationNodeContext {
+  readonly id: string;
+  readonly title: string;
+  readonly note?: string;
+  readonly sourceExcerpt?: string;
+  readonly summary?: string;
+}
+
+export interface EdgeRelationItemInput {
+  readonly edgeId: string;
+  readonly from: string;
+  readonly to: string;
+  readonly currentLabel: string;
+}
+
+export interface EdgeRelationInferInput {
+  readonly sectorSlogan: string;
+  readonly nodes: readonly EdgeRelationNodeContext[];
+  readonly edges: readonly EdgeRelationItemInput[];
+}
+
+export interface EdgeRelationInferOutput {
+  readonly rendered: RenderedPrompt;
+  readonly relations: InferredEdgeRelation[];
+  readonly usedFallback: boolean;
+  readonly fallbackReason?: string;
 }
 
 function stripJsonFences(raw: string): string {
@@ -440,5 +471,175 @@ export async function runCrossSectorBridgePrompt(
     rendered,
     suggestions: assertValidBridgeSuggestions(suggestions),
     usedFallback: true,
+  };
+}
+
+const OPERATIONAL_EDGE_LABELS = new Set([
+  '点词分化',
+  '划词分化',
+  '手动连线',
+  '手动新增',
+  'manual',
+  '0轮速查',
+  '点词固化',
+  '钉住留存',
+]);
+
+function inferDeterministicRelationLabel(
+  edge: EdgeRelationItemInput,
+  fromNode: EdgeRelationNodeContext | undefined,
+  toNode: EdgeRelationNodeContext | undefined,
+  rootNodeId: string | undefined,
+): string {
+  const current = sanitizeEdgeLabel(edge.currentLabel);
+  if (current && !OPERATIONAL_EDGE_LABELS.has(current)) {
+    return current;
+  }
+
+  const targetCorpus = [
+    toNode?.id ?? edge.to,
+    toNode?.title ?? '',
+    toNode?.note ?? '',
+    toNode?.sourceExcerpt ?? '',
+    toNode?.summary ?? '',
+  ].join(' ');
+
+  if (/(?:原理|机制|射频|效应|热力学|定理|定律|方程|公式|算法)/.test(targetCorpus)) {
+    return '核心原理';
+  }
+  if (/(?:演进|历史|代际|迭代|版本|升级|发展|FLX|CPT|\bv\d+)/i.test(targetCorpus)) {
+    return '技术演进';
+  }
+  if (/(?:对比|比较|竞品|差异|优缺点|区别|替代|优玛吉)/.test(targetCorpus)) {
+    return '竞品对比';
+  }
+  if (/(?:应用|场景|临床|案例|实践|方案|治疗|紧致|抗衰|部署)/.test(targetCorpus)) {
+    return '应用场景';
+  }
+  if (/(?:周期|代谢|参数|阈值|指标|半径|频率|温度|能量|量化)/.test(targetCorpus)) {
+    return '关键机制';
+  }
+  if (/(?:医疗|公司|厂商|品牌|机构|平台|生态|企业)/.test(targetCorpus)) {
+    return '关联主体';
+  }
+  if (/(?:组成|结构|模块|组件|架构|体系|分层|构成)/.test(targetCorpus)) {
+    return '组成结构';
+  }
+  if (/(?:问题|风险|局限|副作用|悖论|故障|冲突|挑战)/.test(targetCorpus)) {
+    return '衍生问题';
+  }
+  if (
+    fromNode &&
+    ((toNode?.sourceExcerpt && toNode.sourceExcerpt.includes(fromNode.id)) ||
+      (toNode?.note && toNode.note.includes(fromNode.id)))
+  ) {
+    return '细分延展';
+  }
+  if (rootNodeId && edge.from === rootNodeId) {
+    return '核心分支';
+  }
+  return '概念关联';
+}
+
+export function fallbackInferEdgeRelations(
+  input: EdgeRelationInferInput,
+): InferredEdgeRelation[] {
+  const nodeMap = new Map(input.nodes.map((n) => [n.id, n]));
+  const rootNodeId = input.nodes[0]?.id;
+  const out: InferredEdgeRelation[] = [];
+  for (const edge of input.edges) {
+    const label = sanitizeEdgeLabel(
+      inferDeterministicRelationLabel(
+        edge,
+        nodeMap.get(edge.from),
+        nodeMap.get(edge.to),
+        rootNodeId,
+      ),
+    );
+    if (!label) continue;
+    out.push({ edgeId: edge.edgeId, label });
+  }
+  return assertValidInferredEdgeRelations(out);
+}
+
+export async function inferEdgeRelations(
+  input: EdgeRelationInferInput,
+  invokeLlm?: LlmInvokeFn,
+): Promise<EdgeRelationInferOutput> {
+  const def = getPromptById('cortex.edge-relation-infer');
+  const nodesContext =
+    input.nodes
+      .slice(0, 40)
+      .map((n) => {
+        const parts: string[] = [`- [${n.id}] ${n.title}`];
+        if (n.note?.trim()) parts.push(`笔记: ${n.note.trim().replace(/\s+/g, ' ').slice(0, 120)}`);
+        if (n.sourceExcerpt?.trim()) {
+          parts.push(`摘录: ${n.sourceExcerpt.trim().replace(/\s+/g, ' ').slice(0, 100)}`);
+        }
+        if (n.summary?.trim()) {
+          parts.push(`摘要: ${n.summary.trim().replace(/\s+/g, ' ').slice(0, 140)}`);
+        }
+        return parts.join(' | ');
+      })
+      .join('\n')
+      .slice(0, 6000) || '(none)';
+
+  const edgesList =
+    input.edges
+      .slice(0, 80)
+      .map((e) => `- edgeId=${e.edgeId} | ${e.from} -> ${e.to} | 当前标签=${e.currentLabel}`)
+      .join('\n')
+      .slice(0, 4000) || '(none)';
+
+  const rendered = renderPrompt(def, {
+    sectorSlogan: (input.sectorSlogan || '当前知识扇区').slice(0, 160),
+    nodesContext,
+    edgesList,
+  });
+
+  if (input.edges.length === 0) {
+    return { rendered, relations: [], usedFallback: false };
+  }
+
+  let fallbackReason: string | undefined;
+  if (invokeLlm) {
+    try {
+      const raw = await invokeLlm(rendered);
+      if (raw.trim().length > 0) {
+        const parsed: unknown = JSON.parse(extractJsonArrayText(raw));
+        const validated = assertValidInferredEdgeRelations(parsed);
+        const validEdgeIds = new Set(input.edges.map((e) => e.edgeId));
+        const seen = new Set<string>();
+        const cleaned: InferredEdgeRelation[] = [];
+        for (const item of validated) {
+          if (!validEdgeIds.has(item.edgeId) || seen.has(item.edgeId)) continue;
+          const label = sanitizeEdgeLabel(item.label);
+          if (!label) continue;
+          seen.add(item.edgeId);
+          cleaned.push({ edgeId: item.edgeId, label });
+        }
+        if (cleaned.length > 0) {
+          return {
+            rendered,
+            relations: assertValidInferredEdgeRelations(cleaned),
+            usedFallback: false,
+          };
+        }
+        fallbackReason = '宿主 LLM 未返回可匹配的连线关系';
+      } else {
+        fallbackReason = '宿主 LLM 返回空文本';
+      }
+    } catch (err) {
+      fallbackReason = err instanceof Error ? err.message : String(err);
+    }
+  } else {
+    fallbackReason = '未配置宿主 LLM 或已切换离线模式';
+  }
+
+  return {
+    rendered,
+    relations: fallbackInferEdgeRelations(input),
+    usedFallback: true,
+    ...(fallbackReason ? { fallbackReason } : {}),
   };
 }

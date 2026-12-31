@@ -34,6 +34,8 @@ export {
   HostModelCatalogItemSchema,
   HostModelCatalogSchema,
   HostModelProviderGroupSchema,
+  InferredEdgeRelationListSchema,
+  InferredEdgeRelationSchema,
   MacroTopologyModeSchema,
   ResponsiveTierSchema,
   SessionConceptCacheSchema,
@@ -43,6 +45,7 @@ export {
   assertValidExtractedConcepts,
   assertValidHostGraphSnapshot,
   assertValidHostModelCatalog,
+  assertValidInferredEdgeRelations,
   assertValidSessionConceptCache,
   type BridgeEvent,
   type CortexSettings,
@@ -53,6 +56,7 @@ export {
   type HostModelCatalog,
   type HostModelCatalogItem,
   type HostModelProviderGroup,
+  type InferredEdgeRelation,
   type MacroTopologyMode,
   type ResponsiveTier,
   type SessionConceptCache,
@@ -119,6 +123,7 @@ export {
   CortexStore,
   extractKnowledgeNodeName,
   isGenericNodeName,
+  sanitizeEdgeLabel,
   type CortexStoreChangeEvent,
   type CortexStoreListener,
   type SpawnNodeOptions,
@@ -149,6 +154,8 @@ export {
 
 export {
   fallbackExtractConcepts,
+  fallbackInferEdgeRelations,
+  inferEdgeRelations,
   isValidDomainTerm,
   runConceptExtractPrompt,
   runCrossSectorBridgePrompt,
@@ -157,6 +164,10 @@ export {
   type ConceptExtractOutput,
   type CrossSectorBridgeInput,
   type CrossSectorBridgeOutput,
+  type EdgeRelationInferInput,
+  type EdgeRelationInferOutput,
+  type EdgeRelationItemInput,
+  type EdgeRelationNodeContext,
   type LlmInvokeFn,
   type OriginAnchorInput,
   type OriginAnchorOutput,
@@ -196,6 +207,7 @@ export {
   createCortexHostController,
   name,
   name as HOST_PLUGIN_NAME,
+  type ClusterEdgeRelationInferResult,
   type CortexHostConfig,
   type CortexHostController,
   type EffectiveExtractLlm,
@@ -234,9 +246,12 @@ export {
 
 export {
   LocalVisorView,
+  type EdgeRelationInferActionResult,
   type LocalPointerState,
   type LocalViewportState,
   type LocalVisorCallbacks,
+  type ManualNodeCreateRequest,
+  type ManualNodeCreateResult,
 } from './ui/local-visor.js';
 
 export {
